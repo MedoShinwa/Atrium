@@ -1,0 +1,115 @@
+/// Prints pages of a PDF to pictures and times it, for comparing with other readers:
+/// press <file> <pixels per point> <out folder or -> [first] [last] [text]
+namespace atrium.press
+
+const FILES: [(u8, str); 12] = [(0, "soft-r"), (1, "soft-b"), (2, "soft-x"), (3, "soft-i"), (4, "soft-z"), (5, "book-r"), (6, "book-b"), (7, "book-i"), (8, "book-z"), (9, "mono-r"), (10, "mono-b"), (11, "math")]
+
+fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? () }
+
+/// The file with a few bytes changed, digits often into other digits so that structure survives.
+@overflow(wrap)
+fn harm(d: Vec<u8>, seed: u64) -> Vec<u8> {
+    let o = d.clone()
+    let r = seed * 0x9E3779B97F4A7C15 + 77
+    for _ in 0..1 + seed % 12 {
+        r = r ^ (r << 13)
+        r = r ^ (r >> 7)
+        r = r ^ (r << 17)
+        let i = (r >> 8) % o.len()
+        let v = (r >> 48).to_u8()
+        if o[i] >= '0' && o[i] <= '9' && r % 4 != 0 { o[i] = '0' + v % 10 } else if r % 3 == 0 { o[i] = b"-0/<>[]()9 e."[v.to_u64() % 13] } else { o[i] = v }
+    }
+    o
+}
+
+/// Fonts of this system by the names Windows has for them, from a list made beforehand: name|style|file.
+fn guests(mut t: vein.Fonts) -> bool needs { std.sys.Fs } {
+    if t.need.len() == 0 { return false }
+    let map = std.text.from_utf8_lossy(std.sys.Fs.read("/tmp/fonts.map") catch { std.sys.IoError { .. } => Vec.new<u8>() })
+    for s in t.need.clone() {
+        let (n, k): (str, u64) = if s.to_u64() >= vein.FACES { let g = s.to_u64() - vein.FACES; (t.guests[g].name.clone(), t.guests[g].style.to_u64()) } else if s >= 20 { (match (s - 20) / 4 { 0 => "arial", 1 => "times new roman", _ => "courier new" }, (s % 4).to_u64()) } else if s == 12 { ("dejavu sans", 0) } else { ("", 0) }
+        let got: Vec<u8> = []
+        for l in map.split("\n") { if l.starts_with("$n|$k|") && got.len() == 0 { got = std.sys.Fs.read(l["$n|$k|".len()..l.len()]) catch { std.sys.IoError { .. } => Vec.new<u8>() } } }
+        if got.len() > 0 { let _ = t.load(s, got) } else { t.missing(s) }
+    }
+    true
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, std.Malformed, image.Error } {
+    let a = std.os.args()
+    let k = std.num.parse_f64(a[1])?
+    let t = vein.Fonts.new()
+    for x in FILES { let _ = t.load(x.0, std.sys.Fs.read("fonts/${x.1}.ttf")?) }
+    if a[2] == "fuzz" {
+        let d = std.sys.Fs.read(a[0])?
+        for seed in std.num.parse_f64(a[3])?.to_u64()..std.num.parse_f64(a[4])?.to_u64() {
+            say("$seed\n")
+            let x = harm(d, seed)
+            let b = lens.Book.open(x)
+            for p in 0..std.num.min(b.count(), 2) { let _ = b.render(mut t, p, k, vein.Box.new(0, 0, 300, 400)); let _ = b.read(mut t, p); let _ = b.links(p) }
+            let _ = b.outline()
+        }
+        return 0
+    }
+    // press <file> 1 sweep <steps> <seed> [bare]: draws pages at many sizes with one open book, as
+    // zooming does, and compares each with what a book draws that remembers nothing.
+    if a.len() > 4 && a[2] == "sweep" {
+        let fd = std.sys.Fs.open(a[0], .Read)?
+        let n = std.sys.Fs.size(fd) ?? 0
+        std.sys.Fs.close_quiet(move fd)
+        let (b, c) = (lens.Book.at(a[0], n), lens.Book.at(a[0], n))
+        let steps = std.num.parse_f64(a[3])?.to_u64()
+        let x = std.num.parse_f64(a[4])?.to_u64()
+        let wrong: u64 = 0
+        // Or in a given order: a file with a page and a size on each line.
+        let given: Vec<str> = if a.len() > 5 && a[5] != "bare" { [l.clone() for l in std.text.from_utf8_lossy(std.sys.Fs.read(a[5])?).split("\n") if !l.is_empty()] } else { [] }
+        for i in 0..(if given.len() > 0 { given.len() } else { steps }) {
+            x = (x * 1103515245 + 12345) % 2147483648
+            let p = x / 65536 % b.count()
+            x = (x * 1103515245 + 12345) % 2147483648
+            let z = 0.15 + (x / 65536 % 1000).to_f64() / 1000.0 * 1.3
+            if i < given.len() { let q = given[i].split(" "); p = std.num.parse_f64(q[0])?.to_u64() - 1; z = std.num.parse_f64(q[1])? }
+            let (w, h) = b.size(p)
+            let win = vein.Box.new(0, 0, std.f64.ceil(w * z).to_i64(), std.f64.ceil(h * z).to_i64())
+            let s = b.render(mut t, p, z, win)
+            for _ in 0..6u8 { if guests(mut t) { b.refit(); c.refit(); s = b.render(mut t, p, z, win) } }
+            if a.len() > 5 && a[5] == "bare" { continue }
+            c.rest()
+            let q = c.render(mut t, p, z, win)
+            let d: u64 = 0
+            for k in 0..s.px.len() { if s.px[k] != q.px[k] { d += 1 } }
+            if d > 0 { wrong += 1; say("  step $i, page ${p + 1} at ${std.text.fmt_f64_fixed(z, 3)}: $d of ${s.px.len()} pixels are of another picture\n") }
+        }
+        say("$steps steps, $wrong wrong\n")
+        return 0
+    }
+    let t0 = std.perf.now_ns()
+    // Large files stay on disk, as in the app; ATRIUM_DISK=1 does that with every file.
+    let fd = std.sys.Fs.open(a[0], .Read)?
+    let n = std.sys.Fs.size(fd) ?? 0
+    std.sys.Fs.close_quiet(move fd)
+    let b = if n > lens.HOLD || std.sys.Env.var("ATRIUM_DISK") is .Some(_) { lens.Book.at(a[0], n) } else { lens.Book.open(std.sys.Fs.read(a[0])?) }
+    let ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+    say("${a[0]}: ${b.count()} pages, open ${ms} ms ${b.why()}\n")
+    let from: u64 = if a.len() > 3 { std.num.parse_f64(a[3])?.to_u64() } else { 1 }
+    let to: u64 = if a.len() > 4 { std.num.parse_f64(a[4])?.to_u64() } else { b.count() }
+    for p in from..std.num.min(to, b.count()) + 1 {
+        let (w, h) = b.size(p - 1)
+        let win = vein.Box.new(0, 0, std.f64.ceil(w * k - 0.01).to_i64(), std.f64.ceil(h * k - 0.01).to_i64())
+        let t1 = std.perf.now_ns()
+        let s = b.render(mut t, p - 1, k, win)
+        for _ in 0..6u8 { if guests(mut t) { b.refit(); t1 = std.perf.now_ns(); s = b.render(mut t, p - 1, k, win) } }
+        let t2 = std.perf.now_ns()
+        let q = b.read(mut t, p - 1)
+        let t3 = std.perf.now_ns()
+        say("  page $p ${s.w}x${s.h} draw ${(t2 - t1).to_f64() / 1000000.0} ms, read ${(t3 - t2).to_f64() / 1000000.0} ms, ${q.chars.len()} letters, ${b.links_with(mut t, p - 1).len()} links ${b.lack}\n")
+        if a.len() > 5 { say(q.text); say("\n") }
+        if a[2] != "-" {
+            let v: Vec<u8> = Vec.with_capacity(s.w * s.h * 4)
+            for x in s.px { v.push((x >> 16 & 255).to_u8()); v.push((x >> 8 & 255).to_u8()); v.push((x & 255).to_u8()); v.push(255u8) }
+            std.sys.Fs.write("${a[2]}/p$p.png", image.png_encode(image.Image { w: s.w.to_u32(), h: s.h.to_u32(), pixels: v })?)?
+        }
+    }
+    for x in b.outline() { say("    ${"  ".repeat(x.depth)}${x.title} -> ${x.page + 1}\n") }
+    0
+}

@@ -1,0 +1,573 @@
+/// Text on slides: what each letter should look like, worked out from up to six places that may say
+/// something about it, then broken into lines and drawn under any turn the shape has.
+namespace lens
+
+/// `line` as in `vein.Sty`; `caps`: 1 all, 2 small. Fonts are places in the deck's list of names.
+@derive(Copy)
+struct Look { size: f64, ink: u32, bold: bool, slant: bool, line: u8, caps: u8, lift: f64, track: f64, back: u32, latin: u64, ea: u64, cs: u64, sym: u64, way: u32, drop: u32, trim: u32 }
+
+/// How a paragraph is set. Distances are points. Spacing is a share of the line when it is not
+/// negative and points when it is.
+@derive(Copy)
+struct Manner { align: u8, left: f64, right: f64, first: f64, rtl: bool, tab: f64, line: f64, before: f64, after: f64, mark: u8, mark_at: At, mark_font: u64, mark_ink: u32, mark_size: f64 }
+
+/// What a shape's or a table's style says about its text, between the file's defaults and the rest.
+/// `font`: 1 the theme's heading font, 2 its text font. `bold`, `slant`: 1 yes, 2 no.
+@derive(Copy)
+struct Over { ink: u32, font: u8, bold: u8, slant: u8 }
+
+const PLAINLY: Over = Over { ink: 0, font: 0, bold: 0, slant: 0 }
+
+struct Par { text: str, spans: Vec<vein.Span>, set: Manner, mark: str, sty: vein.Sty, size: f64 }
+
+@derive(Copy)
+struct Row { par: u64, line: u64, x: f64, base: f64, up: f64, down: f64, col: u64, spread: f64 }
+
+/// `ink` is where the last words end; empty lines after them do not count.
+struct Setting { laid: Vec<vein.Laid>, rows: Vec<Row>, w: f64, h: f64, ink: f64 }
+
+/// The box text goes in.
+@derive(Copy)
+struct Frame { x: f64, y: f64, w: f64, h: f64, anchor: u8, wrap: bool, cols: u64, gutter: f64, fit: bool, scale: f64, less: f64, mid: bool, spread: bool = false }
+
+const JUST: u8 = 3
+
+fn Look.new(size: f64, ink: u32) -> Look { Look { size, ink, bold: false, slant: false, line: 0, caps: 0, lift: 0.0, track: 0.0, back: 0, latin: 0, ea: 0, cs: 0, sym: 0, way: 0, drop: 0, trim: 0 } }
+
+fn Manner.new() -> Manner { Manner { align: 0, left: 0.0, right: 0.0, first: 0.0, rtl: false, tab: 72.0, line: 1.0, before: 0.0, after: 0.0, mark: 0, mark_at: NONE, mark_font: 0, mark_ink: 0, mark_size: 1.0 } }
+
+/// A font name, `+mj-lt` and its like looked up in the theme, as a number.
+fn Deck.name(mut d: Deck, n0: str) -> u64 {
+    let n = match n0 { "+mj-lt" => 0u64, "+mj-ea" => 1, "+mj-cs" => 2, "+mn-lt" => 3, "+mn-ea" => 4, "+mn-cs" => 5, _ => 9 }
+    let s: str = if n < 9 { if n < d.faces.len() { d.faces[n].clone() } else { "" } } else { n0.clone() }
+    if d.names.find_index({ x => x == s }) is .Some(i) { return i }
+    d.names.push(s)
+    d.names.len() - 1
+}
+
+/// Lets run properties (`rPr`, `defRPr`) have their say.
+fn Book.look_on(mut b: Book, mut l: Look, a: At, ph: u32) {
+    if !a.some() { return }
+    let z = b.d.num(a, "sz", 0.0)
+    if z > 0.0 { l.size = vein.within64(z / 100.0, 1.0, 4000.0) }
+    l.bold = b.d.yes(a, "b", l.bold)
+    l.slant = b.d.yes(a, "i", l.slant)
+    if b.d.has(a, "u") { l.line = if b.d.attr(a, "u") == "none" { l.line & 0xFE } else { l.line | vein.UNDER } }
+    if b.d.has(a, "strike") { l.line = if b.d.attr(a, "strike") == "noStrike" { l.line & 0xFD } else { l.line | vein.STRIKE } }
+    if b.d.has(a, "cap") { l.caps = match b.d.attr(a, "cap") { "all" => 1, "small" => 2, _ => 0 } }
+    if b.d.has(a, "baseline") { l.lift = b.d.num(a, "baseline", 0.0) / 100000.0 }
+    if b.d.has(a, "spc") { l.track = vein.within64(b.d.num(a, "spc", 0.0) / 100.0, -40.0, 400.0) }
+    for k in b.d.kids(a) {
+        match b.d.tag(k) {
+            "solidFill" => l.ink = b.d.ink_in(k, ph) ?? l.ink,
+            "gradFill" => { let v = b.d.kids(b.d.kid(k, "gsLst")); if v.len() > 0 { l.ink = b.d.ink_in(v[v.len() / 2], ph) ?? l.ink } },
+            "pattFill" => l.ink = b.d.ink_in(b.d.kid(k, "fgClr"), ph) ?? l.ink,
+            "noFill" => l.ink = 0,
+            "ln" => { l.trim = 0; let e = b.d.kid(k, "solidFill"); if e.some() && b.d.trims.len() < 4000 { b.d.trims.push((b.d.ink_in(e, ph) ?? 0xFF000000, b.d.num(k, "w", 9525.0) / 12700.0)); l.trim = b.d.trims.len().to_u32() } },
+            "highlight" => l.back = b.d.ink_in(k, ph) ?? 0,
+            "latin" => { let n = b.d.attr(k, "typeface"); if !n.is_empty() { l.latin = b.d.name(n); l.sym = 0 } },
+            "ea" => { let n = b.d.attr(k, "typeface"); if !n.is_empty() { l.ea = b.d.name(n) } },
+            "cs" => { let n = b.d.attr(k, "typeface"); if !n.is_empty() { l.cs = b.d.name(n) } },
+            "sym" => { let n = b.d.attr(k, "typeface"); if !n.is_empty() { l.sym = b.d.name(n) } },
+            "effectLst" => { let s = b.d.kid(k, "outerShdw"); l.drop = if s.some() { b.d.ink_in(s, ph) ?? 0 } else { 0 } },
+            _ => (),
+        }
+    }
+}
+
+fn Deck.space(d: Deck, a: At, or: f64) -> f64 {
+    let p = d.kid(a, "spcPct")
+    if p.some() { return std.f64.max(d.num(p, "val", 100000.0), 0.0) / 100000.0 }
+    let q = d.kid(a, "spcPts")
+    if q.some() { -std.f64.max(d.num(q, "val", 0.0), 0.0) / 100.0 } else { or }
+}
+
+/// Lets paragraph properties (`pPr`, `lvl1pPr`) have their say.
+fn Book.set_on(mut b: Book, mut s: Manner, a: At, ph: u32) {
+    if !a.some() { return }
+    let e = 12700.0
+    s.left = b.d.num(a, "marL", s.left * e) / e
+    s.right = b.d.num(a, "marR", s.right * e) / e
+    s.first = b.d.num(a, "indent", s.first * e) / e
+    s.tab = std.f64.max(b.d.num(a, "defTabSz", s.tab * e) / e, 4.0)
+    s.rtl = b.d.yes(a, "rtl", s.rtl)
+    if b.d.has(a, "algn") { s.align = match b.d.attr(a, "algn") { "ctr" => 1, "r" => 2, "just" | "justLow" | "dist" | "thaiDist" => JUST, _ => 0 } }
+    for k in b.d.kids(a) {
+        match b.d.tag(k) {
+            "lnSpc" => s.line = b.d.space(k, s.line),
+            "spcBef" => s.before = b.d.space(k, s.before),
+            "spcAft" => s.after = b.d.space(k, s.after),
+            "buNone" => s.mark = 0,
+            "buChar" => { s.mark = 1; s.mark_at = k },
+            "buAutoNum" => { s.mark = 2; s.mark_at = k },
+            "buBlip" => { s.mark = 3; s.mark_at = k },
+            "buFont" => s.mark_font = b.d.name(b.d.attr(k, "typeface")),
+            "buFontTx" => s.mark_font = 0,
+            "buClr" => s.mark_ink = b.d.ink_in(k, ph) ?? 0,
+            "buClrTx" => s.mark_ink = 0,
+            "buSzPct" => s.mark_size = vein.within64(b.d.num(k, "val", 100000.0) / 100000.0, 0.2, 4.0),
+            "buSzPts" => s.mark_size = -b.d.num(k, "val", 1200.0) / 100.0,
+            "buSzTx" => s.mark_size = 1.0,
+            "tabLst" => { let v = b.d.kids(k); if v.len() == 1 { let p = b.d.num(v[0], "pos", 0.0) / e; if p > 4.0 { s.tab = p } } },
+            _ => (),
+        }
+    }
+}
+
+/// 0 Latin and whatever goes along with its neighbours, 1 scripts that join or stack, 2 East Asian,
+/// 3 signs from a font of signs.
+fn script_of(c: u32) -> u8 {
+    if c < 0x590 { return if c > 0x40 { 0 } else { 9 } }
+    if (c < 0x1100) || (c >= 0x1780 && c < 0x1800) || (c >= 0xFB1D && c < 0xFE00) || (c >= 0xFE70 && c < 0xFEFF) { return 1 }
+    if (c >= 0x2E80 && c < 0xD800) || (c >= 0xF900 && c < 0xFB00) || (c >= 0xFF00 && c < 0xFFF0) || (c >= 0x1100 && c < 0x1200) { return 2 }
+    if c >= 0xF000 && c < 0xF100 { return 3 }
+    if c >= 0x2000 && c < 0x2070 { 9 } else { 0 }
+}
+
+/// Signs of Wingdings and Symbol as ordinary characters, for when the font is not there.
+fn sign_of(font: str, c: u32) -> u32 {
+    let n = std.text.lower(font)
+    let k = c & 0xFF
+    let from: str = if n == "symbol" { "B7 2022 A7 25AA AE 2192 AC 2190 DE 21D2 B0 B0 B1 B1 A3 2264 B3 2265 61 3B1 62 3B2 67 3B3 64 3B4 6D 3BC 70 3C0 44 394 57 3A9 A5 221E B9 2260 BB 2248 B4 D7 2D 2D AD 2191 AF 2193" } else if n.starts_with("wingdings 2") { "97 25CF 9E 2022 A1 25AA A3 25FB 50 2713 4F 2717 95 25CF" } else if n.starts_with("wingdings 3") { "7D 25B6 84 25C0 70 25B2 71 25BC 67 2192 66 2190 68 2191 69 2193" } else if n.starts_with("wingdings") { "A7 25AA FC 2713 FB 2717 D8 27A2 76 2756 71 2751 6E 25A0 6C 25CF 6F 25A1 A8 25FB 75 25C6 9F 2022 9E B7 E0 2192 DF 2190 E1 2191 E2 2193 F0 21E8 E8 2794 46 261E 4A 263A 4C 2639 AB 2605 B6 2606 FE 2611 A1 25CB 73 2B27 77 2B25 7E 2318 28 260E 2A 2709 AA 2726 A4 25C9" } else if n == "webdings" { "6E 25CF 67 25A0 63 25A1 61 2713 72 2717 34 25B6 33 25C0 35 25B2 36 25BC 59 2665 3D 2039 7E 26A1" } else if n.contains("sorts") || n.contains("dingbats") { "6E 25A0 6C 25CF 75 25C6 73 25B2 74 25BC 34 2714 33 2713 38 2718 48 2605 71 2751 76 2756 E8 2794 D8 27A2" } else { "" }
+    let hit = false
+    for w in from.split(" ") { let v = from_hex(std.bytes.of_str(w)); if hit { return v }; hit = false; if v == k && !w.is_empty() { hit = true } }
+    if n == "symbol" || n.starts_with("wingdings") || n == "webdings" || n == "monotype sorts" { if c >= 0xF000 { 0x2022 } else { c } } else { c }
+}
+
+/// Adds a run of text to a paragraph, split wherever another font has to take over.
+fn Book.say(mut b: Book, mut t: vein.Fonts, mut p: Par, s0: str, l: Look) {
+    let s: str = if l.caps > 0 { std.text.upper(s0) } else { s0.clone() }
+    let cs: Vec<u32> = []
+    for c in s.chars() { let k: u32 = c; cs.push(k) }
+    let small: Vec<bool> = if l.caps == 2 { let o: Vec<u32> = []; for c in s0.chars() { let k: u32 = c; o.push(k) }; if o.len() == cs.len() { [cs[i] != o[i] for i in 0..o.len()] } else { Vec.filled(cs.len(), true) } } else { [] }
+    let now: u8 = 0
+    for c in cs { let k = script_of(c); if k != 9 { now = k; break } }
+    let i: u64 = 0
+    while i < cs.len() {
+        let e = i
+        let tiny = small.len() > 0 && small[i]
+        let first = script_of(cs[i])
+        if first != 9 { now = first }
+        while e < cs.len() { let k = script_of(cs[e]); if (k != 9 && k != now) || (small.len() > 0 && small[e] != tiny) { break }; e += 1 }
+        let id = match now { 1 => if l.cs > 0 { l.cs } else { l.latin }, 2 => if l.ea > 0 { l.ea } else { l.latin }, 3 => if l.sym > 0 { l.sym } else { l.latin }, _ => l.latin }
+        let name = b.d.names[id].clone()
+        if name.is_empty() { name = if now == 1 { "Arial" } else { b.d.names[l.latin].clone() } }
+        if name.is_empty() && b.d.faces.len() > 3 { name = b.d.faces[3].clone() }
+        let face = t.guest(name, l.bold, l.slant)
+        let o = std.bytes.Bytes.new()
+        let away = t.seat(face) != face
+        for k in i..e { let _ = o.push_scalar(if away { sign_of(name, cs[k]) } else { cs[k] }) }
+        let size = l.size * (if l.lift != 0.0 { 0.667 } else { 1.0 }) * (if tiny { 0.8 } else { 1.0 })
+        let at = p.text.len()
+        p.text.push(text(o.view_of()))
+        let y = vein.Sty.new(face, size.to_f32(), l.ink)
+        y.back = l.back
+        y.line = l.line
+        y.link = l.way | (l.trim << 20)
+        y.lift = (l.lift * l.size).to_f32()
+        y.track = l.track.to_f32()
+        p.spans.push(vein.Span.text(at, p.text.len(), y))
+        i = std.num.max(e, i + 1)
+    }
+    p.size = std.f64.max(p.size, l.size)
+}
+
+/// `n` in the numbering a list asks for.
+fn count_as(kind: str, n: u64) -> str {
+    let core: str = if kind.starts_with("alphaLc") || kind.starts_with("alphaUc") {
+        let o = std.bytes.Bytes.new()
+        let c: u8 = (if kind.starts_with("alphaLc") { 'a' } else { 'A' }) + ((n - 1) % 26).to_u8()
+        for _ in 0..(n - 1) / 26 + 1 { o.push_byte(c) }
+        text(o.view_of())
+    } else if kind.starts_with("roman") {
+        let o: str = ""
+        let v = std.num.min(n, 3999)
+        for x in [(1000u64, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")] { while v >= x.0 { o.push(x.1); v -= x.0 } }
+        if kind.starts_with("romanUc") { std.text.upper(o) } else { o }
+    } else if kind.starts_with("circleNum") && n <= 20 { let o = std.bytes.Bytes.new(); let _ = o.push_scalar(0x245F + n.to_u32()); return text(o.view_of()) } else { "$n" }
+    if kind.ends_with("ParenBoth") { "($core)" } else if kind.ends_with("ParenR") { "$core)" } else if kind.ends_with("Period") { "$core." } else if kind.ends_with("Minus") { "- $core -" } else { core }
+}
+
+/// The paragraphs of a text body with everything settled but the line breaks. `chain` holds the
+/// lists of level styles that apply, from the most distant to the shape's own.
+fn Book.paras(mut b: Book, mut t: vein.Fonts, body: At, chain: Vec<At>, over: Over, ph: u32) -> Vec<Par> {
+    let out: Vec<Par> = []
+    let base = Look.new(18.0, 0xFF000000)
+    base.latin = b.d.name("+mn-lt")
+    base.ea = b.d.name("+mn-ea")
+    base.cs = b.d.name("+mn-cs")
+    let (hl, he, hc) = (b.d.name("+mj-lt"), b.d.name("+mj-ea"), b.d.name("+mj-cs"))
+    let count: Vec<(u64, str)> = Vec.from_fn(10, { i => (0u64, "") })
+    for p in b.d.kids(body) {
+        if !b.d.is(p, "p") { continue }
+        let pp = b.d.kid(p, "pPr")
+        let lv = vein.within64(b.d.num(pp, "lvl", 0.0), 0.0, 8.0).to_u64()
+        let l = base
+        let s = Manner.new()
+        for i in 0..chain.len() {
+            let c = chain[i]
+            if i + 1 == chain.len() {
+                if over.ink > 0 { l.ink = over.ink }
+                if over.font == 1 { l.latin = hl; l.ea = he; l.cs = hc } else if over.font == 2 { l.latin = base.latin; l.ea = base.ea; l.cs = base.cs }
+                if over.bold > 0 { l.bold = over.bold == 1 }
+                if over.slant > 0 { l.slant = over.slant == 1 }
+            }
+            for w in ["defPPr", "lvl${lv + 1}pPr"] { let q = b.d.kid(c, w); if q.some() { b.set_on(mut s, q, ph); let r = b.d.kid(q, "defRPr"); b.look_on(mut l, r, ph) } }
+        }
+        b.set_on(mut s, pp, ph)
+        let r = Par { text: "", spans: [], set: s, mark: "", sty: vein.Sty.new(0, 1.0, 0), size: 0.0 }
+        let first: Option<Look> = .None
+        for x in b.d.kids(p) {
+            match b.d.tag(x) {
+                "r" | "fld" => {
+                    let q = l
+                    let rp = b.d.kid(x, "rPr")
+                    let h = b.d.kid(rp, "hlinkClick")
+                    if h.some() { if !b.d.sub(h, "extLst/ext/hlinkClr").some() { for z in b.d.inks { if z.0 == "hlink" { q.ink = z.1 } } }; q.line = q.line | vein.UNDER }
+                    b.look_on(mut q, rp, ph)
+                    if h.some() { if b.goes(h) is .Some(w) { b.d.ways.push(w); q.way = b.d.ways.len().to_u32() } }
+                    let words = b.d.text(b.d.kid(x, "t"))
+                    if b.d.is(x, "fld") && b.d.attr(x, "type") == "slidenum" { words = "${b.d.first + b.d.page.to_i64()}" }
+                    if first is .None && !words.is_empty() { first = .Some(q) }
+                    b.say(mut t, mut r, words, q)
+                },
+                "br" => { let q = l; b.look_on(mut q, b.d.kid(x, "rPr"), ph); b.say(mut t, mut r, "\n", q) },
+                "endParaRPr" => if r.text.is_empty() { let q = l; b.look_on(mut q, x, ph); r.size = q.size; let f = t.guest(b.d.names[q.latin].clone(), q.bold, q.slant); r.sty = vein.Sty.new(f, q.size.to_f32(), q.ink) },
+                "m" => { let q = l; b.say(mut t, mut r, b.sums(x), q) },
+                _ => (),
+            }
+        }
+        if r.size == 0.0 { r.size = l.size; let f = t.guest(b.d.names[l.latin].clone(), l.bold, l.slant); r.sty = vein.Sty.new(f, l.size.to_f32(), l.ink) }
+        // The bullet looks like the first letters after it, unless it was told otherwise.
+        for k in lv + 1..10 { count[k] = (0, "") }
+        let shown = !r.text.is_empty()
+        if s.mark == 2 && shown {
+            let kind = b.d.attr(s.mark_at, "type")
+            let from = b.d.num(s.mark_at, "startAt", 1.0).to_u64()
+            let n = if count[lv].1 == kind && count[lv].0 > 0 { count[lv].0 + 1 } else { std.num.max(from, 1) }
+            r.mark = count_as(kind, n)
+            count[lv] = (n, kind)
+        } else if shown || s.mark != 2 { if s.mark != 2 && shown { count[lv] = (0, "") } }
+        if s.mark == 1 && shown { r.mark = b.d.attr(s.mark_at, "char") }
+        if s.mark == 3 && shown { r.mark = "\u{2022}" }
+        if !r.mark.is_empty() {
+            let q = first ?? l
+            let name = b.d.names[if s.mark_font > 0 && s.mark != 2 { s.mark_font } else { q.latin }].clone()
+            let f = t.guest(name, q.bold, q.slant && s.mark == 2)
+            if t.seat(f) != f { let o = std.bytes.Bytes.new(); for c in r.mark.chars() { let _ = o.push_scalar(sign_of(name, c)) }; r.mark = text(o.view_of()) }
+            r.sty = vein.Sty.new(f, (if s.mark_size < 0.0 { -s.mark_size } else { q.size * s.mark_size }).to_f32(), if s.mark_ink != 0 { s.mark_ink } else { q.ink })
+        }
+        out.push(r)
+    }
+    out
+}
+
+/// A formula written as text, when there is no picture of it.
+fn Book.sums(b: Book, a: At) -> str {
+    let o: str = ""
+    for k in b.d.kids(a) { if b.d.is(k, "t") { o.push(b.d.text(k)) } else { o.push(b.sums(k)) } }
+    o
+}
+
+/// Where a link on a slide goes: another slide, or an address.
+fn Book.goes(b: Book, h: At) -> Option<(i64, str)> {
+    let act = b.d.attr(h, "action")
+    let n = b.d.leaves.len().to_i64()
+    if act.contains("jump=nextslide") { return .Some((std.num.min(b.d.page.to_i64() + 1, n - 1), "")) }
+    if act.contains("jump=previousslide") { return .Some((std.num.max(b.d.page.to_i64() - 1, 0), "")) }
+    if act.contains("jump=firstslide") { return .Some((0, "")) }
+    if act.contains("jump=lastslide") { return .Some((n - 1, "")) }
+    let .Some(q) = b.d.tie(h, "id") else { return .None }
+    if !q.1 { if b.d.leaves.find_index({ l => l.path == q.0 }) is .Some(i) { return .Some((i.to_i64(), "")) }; return .None }
+    .Some((-1, q.0))
+}
+
+// ── Breaking into lines ─────────────────────────────────────────────────────────────────────
+
+fn Book.compose(b: Book, mut t: vein.Fonts, pars: Vec<Par>, f: Frame, k: f64, less: f64) -> Setting {
+    let out = Setting { laid: [], rows: [], w: 0.0, h: 0.0, ink: 0.0 }
+    let cols = std.num.max(f.cols, 1)
+    let width = std.f64.max((f.w - f.gutter * (cols - 1).to_f64()) / cols.to_f64(), 1.0)
+    let y: f64 = 0.0
+    let col: u64 = 0
+    let owed: f64 = 0.0
+    for i in 0..pars.len() {
+        let s = pars[i].set
+        let size = pars[i].size * k
+        // The room a bullet takes, and where the first letter comes after it.
+        let lead = s.first
+        if !pars[i].mark.is_empty() { let w = t.width(pars[i].sty.face, pars[i].sty.size * k.to_f32(), pars[i].mark).to_f64() + size * 0.12; lead = std.f64.max(s.first + w, 0.0) }
+        let from = std.f64.max(s.left + std.f64.min(lead, 0.0), 0.0)
+        let room = std.f64.max(width - from - s.right, size * 0.5)
+        let spans: Vec<vein.Span> = []
+        if lead > 0.0 { let q = vein.Span.text(0, 0, vein.Sty.new(pars[i].sty.face, 1.0, 0)); q.obj = 1; q.w = lead.to_f32(); spans.push(q) }
+        for x in pars[i].spans { let q = x; q.sty.size = (x.sty.size.to_f64() * k).to_f32(); q.sty.lift = (x.sty.lift.to_f64() * k).to_f32(); spans.push(q) }
+        let how = vein.How.new(room.to_f32())
+        how.lead = 1.0
+        how.wrap = f.wrap
+        how.hang = std.f64.max(-lead, 0.0).to_f32()
+        how.tab = (s.tab / std.f64.max(size, 1.0)).to_f32()
+        how.page = from.to_f32()
+        how.rtl = if s.rtl { 1 } else { 0 }
+        how.align = if s.align == 1 { vein.CENTRE } else if (s.align == 2) != s.rtl { vein.END } else { vein.START }
+        if s.align == JUST { how.align = vein.START }
+        if !f.wrap { how.width = 1.0e6 }
+        let l = vein.lay(mut t, pars[i].text, spans, how)
+        let line = if s.line < 0.0 { s.line } else { std.f64.max(s.line - less, 0.2) }
+        for j in 0..l.lines.len() {
+            let z = l.lines[j]
+            let (up, down, gap): (f64, f64, f64) = (0.0, 0.0, 0.0)
+            let last: u64 = 9999
+            for p in z.p0..z.p1 {
+                let q = l.pieces[p].span
+                if q == last || l.spans[q].obj >= 0 { continue }
+                last = q
+                let st = l.spans[q].sty
+                let e = t.reach(st.face)
+                let zs = st.size.to_f64()
+                up = std.f64.max(up, e.0.to_f64() * zs + st.lift.to_f64())
+                down = std.f64.max(down, e.1.to_f64() * zs - st.lift.to_f64())
+                gap = std.f64.max(gap, e.2.to_f64() * zs)
+            }
+            if up == 0.0 { let e = t.reach(if l.spans.len() > 0 && l.spans[l.spans.len() - 1].obj < 0 { l.spans[l.spans.len() - 1].sty.face } else { pars[i].sty.face }); up = e.0.to_f64() * size; down = e.1.to_f64() * size; gap = e.2.to_f64() * size }
+            let whole = up + down + gap
+            if j == 0 && (y > 0.0 || col > 0) { y += std.f64.max(owed, if s.before < 0.0 { -s.before * (if k < 1.0 { k } else { 1.0 }) } else { s.before * size * 1.2 }) } 
+            let h = if line < 0.0 { -line * (if k < 1.0 { k } else { 1.0 }) } else { whole * line }
+            // Tight lines lose their room above; loose ones gain it there, but not at the very top.
+            let base = if line < 0.0 { h - (h - up - down) / 2.0 - down } else if line < 1.0 { up - (whole - h) } else if y == 0.0 { up } else { up + (h - whole) }
+            if y == 0.0 && line >= 1.0 { h = whole }
+            if y + base + down > f.h + 0.5 && col + 1 < cols { col += 1; y = 0.0; base = up; h = whole }
+            let x = (width + f.gutter) * col.to_f64() + (if s.rtl { s.right } else { from })
+            let spread: f64 = 0.0
+            if s.align == JUST && j + 1 < l.lines.len() && f.wrap { let from_ = if j == 0 { 0.0 } else { how.hang.to_f64() }; let g: f64 = 0.0; for p in z.p0..z.p1 { if blank_piece(pars[i].text, l.pieces[p]) && p + 1 < z.p1 { g += 1.0 } }; let slack = room - z.w.to_f64(); if g > 0.0 && slack > 0.0 && slack < room * 0.4 { spread = slack / g }; let _ = from_ }
+            if !f.wrap {
+                let wide = z.w.to_f64()
+                x = if s.align == 1 { (f.w - wide) / 2.0 } else if s.align == 2 { f.w - wide - s.right } else { from }
+            }
+            out.rows.push(Row { par: i, line: j, x, base: y + base, up, down, col, spread })
+            out.w = std.f64.max(out.w, z.w.to_f64() + from)
+            y += h
+            out.h = std.f64.max(out.h, y)
+            if !pars[i].text.is_empty() { out.ink = std.f64.max(out.ink, y) }
+        }
+        out.laid.push(l)
+        owed = if s.after < 0.0 { -s.after } else { s.after * size * 1.2 }
+        if i + 1 < pars.len() { y += owed; owed = 0.0 }
+    }
+    out
+}
+
+fn blank_piece(s: str, p: vein.Piece) -> bool { let b: [u8] = s; if p.to <= p.from { return false }; for i in p.from..p.to { if b[i] != ' ' { return false } }; true }
+
+// ── Drawing ─────────────────────────────────────────────────────────────────────────────────
+
+/// Sets text into a frame under `m` and draws it. Answers how tall it came out.
+fn Book.prose(mut b: Book, mut t: vein.Fonts, pars: Vec<Par>, f: Frame, m0: [f64; 6]) -> f64 needs { std.sys.Fs } {
+    if pars.len() == 0 { return 0.0 }
+    let (k, less) = (f.scale, f.less)
+    let c = b.compose(mut t, pars, f, k, less)
+    if f.fit && f.h > 8.0 { while c.ink > f.h * 1.06 + 1.0 && k > 0.4 { k -= 0.05; if less < 0.15 { less += 0.05 }; c = b.compose(mut t, pars, f, k, less) } }
+    let top = f.y + (if f.anchor == 1 { (f.h - c.h) / 2.0 } else if f.anchor == 2 { f.h - c.h } else { 0.0 })
+    let side: f64 = 0.0
+    if f.mid && f.wrap && c.w < f.w - 0.5 {
+        // The block of text is centred, whatever its lines do.
+        let g = f
+        g.w = c.w + 0.05
+        g.fit = false
+        side = (f.w - g.w) / 2.0
+        c = b.compose(mut t, pars, g, k, less)
+    }
+    let m = times6([1.0, 0.0, 0.0, 1.0, f.x + side, top], m0)
+    if f.spread && c.w > 0.5 && c.h > 0.5 {
+        // Letters stretched to fill their box, as in old headings.
+        let g = f
+        g.wrap = false
+        g.w = c.w
+        g.fit = false
+        c = b.compose(mut t, pars, g, 1.0, 0.0)
+        g.w = c.w
+        c = b.compose(mut t, pars, g, 1.0, 0.0)
+        m = times6([f.w / std.f64.max(c.w, 0.5), 0.0, 0.0, f.h / std.f64.max(c.h, 0.5), f.x, f.y], m0)
+    }
+    for r in c.rows {
+        let p = r.par
+        if b.quiet { if b.words.chars.len() > 0 { b.pen.0 = 2.0 } }
+        if r.line == 0 && !pars[p].mark.is_empty() && !b.quiet {
+            let s = pars[p].set
+            let z = pars[p].sty.size.to_f64() * k
+            let key = t.shape(pars[p].sty.face, pars[p].mark)
+            let ink: Vec<vein.Ink> = if t.shapes.get_view(key) is .Some(q) { q.ink.clone() } else { [] }
+            let w: f64 = 0.0
+            for g in ink { w += g.adv.to_f64() * z }
+            // Before the first letters, wherever the paragraph's setting has put them.
+            let l0 = c.laid[p].lines[0]
+            let lead: f64 = 0.0
+            let (near, far): (f64, f64) = (1.0e9, -1.0e9)
+            for q in l0.p0..l0.p1 { let e = c.laid[p].pieces[q]; if c.laid[p].spans[e.span].obj >= 0 { lead = e.w.to_f64(); continue }; near = std.f64.min(near, e.x.to_f64()); far = std.f64.max(far, (e.x + e.w).to_f64()) }
+            let x = if s.rtl { r.x + far + lead - s.first - w } else { r.x + near - lead + s.first }
+            for g in ink { b.sign(mut t, g.face, g.gid, z, x + g.dx.to_f64() * z, r.base - g.dy.to_f64() * z, m, pars[p].sty.color, t.fake(pars[p].sty.face)); x += g.adv.to_f64() * z }
+        }
+        b.row(mut t, c.laid[p], pars[p].text, r, m)
+    }
+    c.h
+}
+
+fn Book.row(mut b: Book, mut t: vein.Fonts, l: vein.Laid, s: str, r: Row, m: [f64; 6]) needs { std.sys.Fs } {
+    let z = l.lines[r.line]
+    let src: [u8] = s
+    if b.quiet {
+        for i in z.p0..z.p1 {
+            let p = l.pieces[i]
+            if l.spans[p.span].obj >= 0 { continue }
+            let st = l.spans[p.span].sty
+            if blank_piece(s, p) { if b.pen.0 < 1.0 && b.words.chars.len() > 0 { b.pen.0 = 1.0 }; continue }
+            if p.ink1 == p.ink0 && p.to > p.from && src[p.from] == '\t' { b.pen.0 = std.f32.max(b.pen.0, 1.0); continue }
+            let g = p.ink0
+            let (lx, hx): (f64, f64) = (1.0e9, -1.0e9)
+            while g < p.ink1 {
+                // One character may be several glyphs, and one glyph several characters.
+                let at = l.ink[g].at
+                let (x0, x1): (f64, f64) = (1.0e9, -1.0e9)
+                while g < p.ink1 && l.ink[g].at == at { x0 = std.f64.min(x0, l.ink[g].x.to_f64()); x1 = std.f64.max(x1, (l.ink[g].x + l.ink[g].adv).to_f64()); g += 1 }
+                let next = if g < p.ink1 { std.num.max(l.ink[g].at, at) } else { p.to.to_u32() }
+                if next.to_u64() > src.len() || next <= at { continue }
+                let a0 = times6([1.0, 0.0, 0.0, 1.0, r.x + x0, r.base - r.up], m)
+                let (cx, cy): (f64, f64) = (x1 - x0, r.up + r.down)
+                let (x, y) = (a0[4], a0[5])
+                let (dx, dy, ex, ey) = (m[0] * cx, m[1] * cx, m[2] * cy, m[3] * cy)
+                let left = x + std.f64.min(dx, 0.0) + std.f64.min(ex, 0.0)
+                let top = y + std.f64.min(dy, 0.0) + std.f64.min(ey, 0.0)
+                let gap: u8 = if b.words.chars.len() == 0 { 0 } else if b.pen.0 > 1.5 { 2 } else if b.pen.0 > 0.5 { 1 } else { 0 }
+                if gap == 1 { b.words.text.push(" ") } else if gap == 2 { b.words.text.push("\n") }
+                b.pen.0 = 0.0
+                let from = b.words.text.len().to_u32()
+                let say = text(src[at.to_u64()..next.to_u64()])
+                b.words.text.push(say)
+                b.words.chars.push(Char { x0: left.to_f32(), y0: top.to_f32(), x1: (left + std.f64.abs(dx) + std.f64.abs(ex)).to_f32(), y1: (top + std.f64.abs(dy) + std.f64.abs(ey)).to_f32(), base: (y + m[3] * r.up).to_f32(), at: from, len: say.len().to_u32(), gap })
+                lx = std.f64.min(lx, left)
+                hx = std.f64.max(hx, left + std.f64.abs(dx) + std.f64.abs(ex))
+                if st.link & 0xFFFFF > 0 { let w = b.d.ways[((st.link & 0xFFFFF) - 1).to_u64()]; b.d.hrefs.push(Link { box: [left.to_f32(), top.to_f32(), (left + std.f64.abs(dx) + std.f64.abs(ex)).to_f32(), (top + std.f64.abs(dy) + std.f64.abs(ey)).to_f32()], page: w.0, y: 0.0, url: w.1.clone() }) }
+            }
+        }
+        return
+    }
+    let push: f64 = 0.0
+    // In the order they stand in, so that stretching moves everything after a gap.
+    let order: Vec<u64> = [i for i in z.p0..z.p1]
+    if r.spread > 0.0 { for i in 1..order.len() { let j = i; while j > 0 && l.pieces[order[j]].x < l.pieces[order[j - 1]].x { order.swap(j, j - 1); j -= 1 } } }
+    for i in order {
+        let p = l.pieces[i]
+        let st = l.spans[p.span].sty
+        if l.spans[p.span].obj >= 0 { continue }
+        let gap = r.spread > 0.0 && blank_piece(s, p)
+        let x0 = r.x + p.x.to_f64() + push
+        let w = p.w.to_f64() + (if gap { r.spread } else { 0.0 })
+        if st.back >> 24 > 0 { b.bar(mut t, x0, r.base - r.up, w, r.up + r.down, m, st.back) }
+        let solid = st.color >> 24
+        if solid > 0 { for g in p.ink0..p.ink1 { let q = l.ink[g]; b.sign(mut t, q.face, q.gid, st.size.to_f64(), r.x + q.x.to_f64() + push, r.base + q.y.to_f64(), m, st.color, if q.face == st.face { t.fake(st.face) } else { 0 }) } }
+        if st.link >> 20 > 0 { let e = b.d.trims[((st.link >> 20) - 1).to_u64()]; for g in p.ink0..p.ink1 { let q = l.ink[g]; b.rim_sign(mut t, q.face, q.gid, st.size.to_f64(), r.x + q.x.to_f64() + push, r.base + q.y.to_f64(), m, e.0, e.1) } }
+        // Nothing is drawn under the space a line ends with.
+        if p.to >= z.to && blank_piece(s, p) { continue }
+        let zs = st.size.to_f64()
+        if st.line & vein.UNDER != 0 { b.bar(mut t, x0, r.base + zs * 0.1 - st.lift.to_f64(), w, std.f64.max(zs * 0.055, 0.5), m, st.color) }
+        if st.line & vein.STRIKE != 0 { b.bar(mut t, x0, r.base - zs * 0.29 - st.lift.to_f64(), w, std.f64.max(zs * 0.055, 0.5), m, st.color) }
+        if gap { push += r.spread }
+    }
+}
+
+/// A filled rectangle in the shape's own space.
+fn Book.bar(mut b: Book, mut t: vein.Fonts, x: f64, y: f64, w: f64, h: f64, m: [f64; 6], ink: u32) needs { std.sys.Fs } {
+    let was = b.g
+    b.g.m = m
+    b.g.fill = ink | 0xFF000000
+    b.g.fa = (ink >> 24).to_f64() / 255.0 * was.fa
+    b.g.fp = 0
+    b.shape = Shape.new()
+    b.shape.go(x, y)
+    b.shape.line(x + w, y)
+    b.shape.line(x + w, y + h)
+    b.shape.line(x, y + h)
+    b.shape.close()
+    b.fill(mut t, false)
+    b.shape = Shape.new()
+    b.g = was
+}
+
+/// One letter with its foot at `x, y`.
+fn Book.sign(mut b: Book, mut t: vein.Fonts, face: u8, gid: u16, size: f64, x: f64, y: f64, m0: [f64; 6], ink: u32, fake: u8) needs { std.sys.Fs } {
+    let em = size * (std.f64.hypot(m0[0], m0[1]) + std.f64.hypot(m0[2], m0[3]))
+    let o = times6([1.0, 0.0, 0.0, 1.0, x, y], m0)
+    if em < 0.4 || o[4] + em * 2.0 < b.g.box.x.to_f64() || o[4] - em * 2.0 > b.g.box.right().to_f64() || o[5] + em * 2.0 < b.g.box.y.to_f64() || o[5] - em * 2.0 > b.g.box.bottom().to_f64() { return }
+    if !t.ripe(face, gid.to_u64()) { t.deep = true; return }
+    let upem: f64 = 1000.0
+    let layers: Vec<(u64, u32)> = []
+    if t.faces[face.to_u64()] is .Some(f) { upem = f.upem.to_f64(); if face == vein.SYS_EMOJI { layers = f.layers(gid.to_u64()) } } else { return }
+    let was = b.g
+    b.g.fp = 0
+    b.g.fa = (ink >> 24).to_f64() / 255.0 * was.fa
+    let k = size / upem
+    let m = times6([k, 0.0, (if fake & 2 != 0 { k * 0.2126 } else { 0.0 }), -k, x, y], m0)
+    if layers.len() > 0 { for l in layers { if !t.ripe(face, l.0) { t.deep = true; continue }; b.g.fill = 0xFF000000 | (if l.1 == 0 { ink } else { l.1 }); b.stamp(mut t, face, l.0, m, em) } } else {
+        b.g.fill = ink | 0xFF000000
+        b.stamp(mut t, face, gid.to_u64(), m, em)
+        if fake & 1 != 0 { let n = times6([1.0, 0.0, 0.0, 1.0, upem * 0.024, 0.0], m); b.stamp(mut t, face, gid.to_u64(), n, em) }
+    }
+    b.g = was
+}
+
+/// The edge of a letter drawn as a line.
+fn Book.rim_sign(mut b: Book, mut t: vein.Fonts, face: u8, gid: u16, size: f64, x: f64, y: f64, m0: [f64; 6], ink: u32, w: f64) needs { std.sys.Fs } {
+    if !t.ripe(face, gid.to_u64()) { t.deep = true; return }
+    let .Some(f) = t.faces[face.to_u64()] else { return }
+    let k = size / f.upem.to_f64()
+    let m = times6([k, 0.0, 0.0, -k, x, y], m0)
+    b.path.clear()
+    f.outline_in(gid.to_u64(), [m[0].to_f32(), m[1].to_f32(), m[2].to_f32(), m[3].to_f32(), m[4].to_f32(), m[5].to_f32()], mut b.path)
+    if b.path.ends.len() == 0 { return }
+    let was = b.g
+    b.g.m = m0
+    b.g.w = w
+    b.g.join = 1
+    b.g.dash = 0
+    b.g.sp = 0
+    b.g.line = ink | 0xFF000000
+    b.g.sa = was.sa * (ink >> 24).to_f64() / 255.0
+    b.stroke_path(mut t)
+    b.g = was
+}
+
+fn Book.stamp(mut b: Book, mut t: vein.Fonts, face: u8, gid: u64, m: [f64; 6], em: f64) needs { std.sys.Fs } {
+    let small = em < 500.0
+    let (fx, fy) = (std.f64.floor(m[4]), std.f64.floor(m[5]))
+    let (sx, sy) = (((m[4] - fx) * 4.0).to_u64(), ((m[5] - fy) * 4.0).to_u64())
+    let key: u64 = 0
+    if small {
+        key = stir(stir(stir(face.to_u64() * 4096 + 7, gid), sx * 4 + sy), whole_of(m[0] * 1000.0))
+        for q in [m[1], m[2], m[3]] { key = stir(key, whole_of(q * 1000.0)) }
+        if b.stamps.lookup(key) is .Some(z) { b.blot(mut t, z, fx.to_i64(), fy.to_i64()); return }
+    }
+    let at: [f64; 6] = if small { [m[0], m[1], m[2], m[3], sx.to_f64() * 0.25 + 0.125, sy.to_f64() * 0.25 + 0.125] } else { m }
+    b.path.clear()
+    if t.faces[face.to_u64()] is .Some(f) { f.outline_in(gid, [at[0].to_f32(), at[1].to_f32(), at[2].to_f32(), at[3].to_f32(), at[4].to_f32(), at[5].to_f32()], mut b.path) }
+    if small {
+        let box = b.path.bounds(0.0)
+        if b.path.ends.len() == 0 || box.w > 4000 || box.h > 4000 { box = vein.Box.new(0, 0, 0, 0) }
+        if b.ink.len() > 3_000_000 { b.ink = []; b.stamps.clear() }
+        let z = Stamp { x: box.x.to_i32(), y: box.y.to_i32(), w: box.w.to_u32(), h: box.h.to_u32(), at: b.ink.len() }
+        if box.w > 0 && box.h > 0 { b.raster.reset(box); b.path.fill(mut b.raster); b.raster.finish(mut b.ink) }
+        b.stamps.insert(key, z)
+        b.blot(mut t, z, fx.to_i64(), fy.to_i64())
+        return
+    }
+    if b.path.ends.len() == 0 { return }
+    let box = Raster_box(b.path, b.g.box)
+    if box.empty() { return }
+    b.raster.reset(box)
+    b.path.fill(mut b.raster)
+    settle(b.raster, false, mut b.cov)
+    b.finish(mut t, box, false)
+}
+
+test "numbering" {
+    assert count_as("arabicPeriod", 3) == "3." && count_as("alphaLcParenR", 27) == "aa)" && count_as("romanUcPeriod", 14) == "XIV." && count_as("arabicParenBoth", 2) == "(2)"
+}

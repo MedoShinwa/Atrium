@@ -1,0 +1,139 @@
+namespace atrium.md
+
+fn r(s: str) -> str {
+    let o = Opts.new()
+    o.targets.insert("Lost", "")
+    o.targets.insert("pic.png", "img/my pic.png")
+    o.targets.insert("Note", "Note.md")
+    o.embeds.insert("Note", "<p>inside</p>")
+    // Line numbers and directions are checked on their own; here they only get in the way.
+    let h = render(s, move o)
+    let out: str = ""
+    let b: [u8] = h
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < b.len() {
+        if atrium.txt.starts(b, i, b" data-l=\"") {
+            out.push(atrium.txt.lossy(b[from..i]))
+            i = atrium.txt.find(b, i + 9, b.len(), '"') + 1
+            from = i
+        } else if atrium.txt.starts(b, i, b" dir=\"auto\"") {
+            out.push(atrium.txt.lossy(b[from..i]))
+            i += 11
+            from = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(atrium.txt.lossy(b[from..b.len()]))
+    out
+}
+
+test "paragraphs, breaks and emphasis" {
+    assert r("a\nb") == "<p>a<br>b</p>"
+    assert r("**b** *i* ***x*** _u_ snake_case_name") == "<p><strong>b</strong> <em>i</em> <em><strong>x</strong></em> <em>u</em> snake_case_name</p>"
+    assert r("~~s~~ ==h== a = b ~c~") == "<p><s>s</s> <mark>h</mark> a = b ~c~</p>"
+    assert r("**a *b* c**") == "<p><strong>a <em>b</em> c</strong></p>"
+    assert r("2 * 3 * 4 and \\*x\\*") == "<p>2 * 3 * 4 and *x*</p>"
+}
+
+test "headings carry a slug" {
+    assert r("# Hi *you* #") == "<h1 data-h=\"hi you\">Hi <em>you</em></h1>"
+    assert r("Title\n===\nx") == "<h1 data-h=\"title\">Title</h1><p>x</p>"
+    assert r("#nospace") == "<p><a class=\"tag\" data-tag=\"nospace\">#nospace</a></p>"
+}
+
+test "wikilinks and embeds" {
+    assert r("[[Note]] [[Lost|gone]]") == "<p><a class=\"wl\" data-to=\"Note\">Note</a> <a class=\"wl lost\" data-to=\"Lost\">gone</a></p>"
+    assert r("[[A.pdf#page=12]]") == "<p><a class=\"wl\" data-to=\"A.pdf#page=12\">A.pdf › page 12</a></p>"
+    assert r("[[Note#Part]]") == "<p><a class=\"wl\" data-to=\"Note#Part\">Note › Part</a></p>"
+    assert r("![[pic.png|200x100]]") == "<p><img loading=\"lazy\" src=\"corpus://body/img/my%20pic.png\" alt=\"my pic\" width=\"200\" height=\"100\"></p>"
+    assert r("![[Note]]").contains("<p>inside</p>")
+}
+
+test "links and addresses" {
+    assert r("[a](https://x.y \"t\")") == "<p><a class=\"ext\" href=\"https://x.y\" title=\"t\">a</a></p>"
+    assert r("[a](Note.md)") == "<p><a class=\"wl\" data-to=\"Note.md\">a</a></p>"
+    assert r("see https://x.y/a_(b). ok") == "<p>see <a class=\"ext\" href=\"https://x.y/a_(b)\">https://x.y/a_(b)</a>. ok</p>"
+    assert r("[a][k]\n\n[k]: https://z.z") == "<p><a class=\"ext\" href=\"https://z.z\">a</a></p>"
+}
+
+test "nothing that can run survives" {
+    assert r("[a](javascript:alert(1))") == "<p>a</p>"
+    assert !r("<img src=x onerror=alert(1)>").contains("onerror")
+    assert !r("<a href=\"java&#115;cript:alert(1)\">x</a>").contains("href")
+    assert r("<script>alert(1)</script>").contains("&lt;script&gt;")
+    assert !r("<div style=\"background:url(x)\">x</div>").contains("url(")
+    assert r("a <b>c</b> < d") == "<p>a <b>c</b> &lt; d</p>"
+    assert !r("<iframe src=\"javascript:x\"></iframe>").contains("javascript")
+}
+
+test "lists nest and tasks tick" {
+    assert r("- a\n- b\n\t- c") == "<ul><li><span class=\"tl\">a</span></li><li><span class=\"tl\">b</span><ul><li><span class=\"tl\">c</span></li></ul></li></ul>"
+    assert r("- [x] done\n- [ ] todo") == "<ul><li class=\"task\" data-task=\"x\"><input type=\"checkbox\" aria-label=\"Task\" checked><span class=\"tl\">done</span></li><li class=\"task\" data-task=\" \"><input type=\"checkbox\" aria-label=\"Task\"><span class=\"tl\">todo</span></li></ul>"
+    assert r("3. a\n4. b").starts_with("<ol start=\"3\">")
+    assert r("- a\n\n- b") == "<ul><li><p>a</p></li><li><p>b</p></li></ul>"
+    assert r("- a\n\npara") == "<ul><li><span class=\"tl\">a</span></li></ul><p>para</p>"
+}
+
+test "task lines point at the source" {
+    let h = render("x\n\n- [ ] a\n- [ ] b\n  - [ ] c", Opts.new())
+    assert h.contains("<li data-l=\"2\"") && h.contains("<li data-l=\"3\"") && h.contains("<li data-l=\"4\"")
+}
+
+test "quotes and callouts" {
+    assert r("> a\nb") == "<blockquote><p>a<br>b</p></blockquote>"
+    let k = r("> [!warning]- Mind *this*\n> body")
+    assert k.starts_with("<details class=\"callout\" data-kind=\"warning\"><summary") && k.contains("Mind <em>this</em>") && k.contains("<p>body</p>")
+    assert r("> [!tldr]\n> x").contains("<span>Tldr</span>")
+    assert r("> > a") == "<blockquote><blockquote><p>a</p></blockquote></blockquote>"
+}
+
+test "code" {
+    assert r("`a<b`") == "<p><code>a&lt;b</code></p>"
+    assert r("```\n<x>\n```") == "<pre class=\"code\" data-lang=\"\"><code>&lt;x&gt;</code></pre>"
+    assert r("```py\ndef f(): pass\n```").contains("<i class=\"tk\">def</i>")
+    assert r("```haskell\nmain\n```").contains("data-hl=\"1\"")
+    assert r("```\nunclosed").contains("unclosed")
+    assert r("```mermaid\nflowchart TD\nA-->B\n```").contains("data-code=\"flowchart TD\nA--&gt;B\"")
+    assert r("```mermaid\nsequenceDiagram\nA->>B: hi\n```").contains("data-code=")
+}
+
+test "tables" {
+    let t = r("| a | b |\n|---|:-:|\n| 1 | [[Note\\|x]] |\n\nafter")
+    assert t.contains("<th>a</th><th style=\"text-align:center\">b</th>") && t.contains("data-to=\"Note\">x</a>") && t.ends_with("<p>after</p>")
+}
+
+test "maths, comments, footnotes, block ids" {
+    assert r("$$x^2$ costs $5 and $6") == "<p><span class=\"math\">x^2</span> costs $5 and $6</p>"
+    assert r("$$$$\na\n\nb\n$$$$").contains("<div class=\"math block\">")
+    assert r("a %%hidden%% b") == "<p>a  b</p>"
+    assert r("%%\nhidden\n%%\nshown") == "<p>shown</p>"
+    let f = r("x[^1]\n\n[^1]: the note")
+    assert f.contains("<sup class=\"fn\">") && f.contains("the note") && !f.contains("[^1]")
+    assert r("line ^abc-1") == "<p>line <a class=\"bid\" id=\"^abc-1\"></a></p>"
+}
+
+test "front matter is not text" {
+    assert r("---\na: 1\n---\nx") == "<p>x</p>" && r("---\nx") == "<hr><p>x</p>"
+}
+
+test "deep nesting ends" {
+    let s: str = ""
+    for _ in 0..400 { s.push("> ") }
+    assert render(s, Opts.new()).len() > 0
+    let t: str = ""
+    for _ in 0..3000 { t.push("[") }
+    assert render(t, Opts.new()).len() > 0
+}
+
+test "four thousand scrambled notes render without a trap" {
+    let alpha: [str; 32] = ["a", " ", "\n", "#", "*", "_", "`", "[", "]", "(", ")", "!", "|", "-", ">", "$$", "%", "^", "<", "=", "~", "\\", ":", "1.", "\t", "é", "```", "[[", "]]", "- [ ] ", "<b ", "&#1;"]
+    let x: u64 = 88172645463325252
+    for _ in 0..4000 {
+        let s: str = ""
+        let n = atrium.txt.roll(mut x, 60)
+        for _ in 0..n { s.push(alpha[atrium.txt.roll(mut x, 32)]) }
+        assert render(s, Opts.new()).len() < 100000
+    }
+}

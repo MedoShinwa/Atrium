@@ -1,0 +1,295 @@
+/// Writing PDFs: plain paper to start from, and a page put after the last one. A file that is there
+/// already is never rebuilt. What is new goes after its end, as the format provides for, so every
+/// byte of the old file stays what it was.
+namespace lens
+
+pub struct Grown { data: Vec<u8>, why: str }
+
+// ── Values as text ──────────────────────────────────────────────────────────────────────────
+
+fn put_num(mut o: std.bytes.Bytes, n: f64) {
+    let r = std.f64.round(n)
+    if std.f64.abs(n - r) < 1.0e-9 && std.f64.abs(n) < 1.0e15 { o.push_str("${r.to_i64()}"); return }
+    let neg = n < 0.0
+    let v = std.f64.abs(n)
+    let w = std.f64.floor(v)
+    let f = std.f64.round((v - w) * 1000000.0).to_u64()
+    if f >= 1000000 { w += 1.0; f = 0 }
+    let t = "${1000000 + f}"
+    let e = t.len()
+    while e > 1 && std.text.byte(t, e - 1) == '0' { e -= 1 }
+    o.push_str("${if neg && (w > 0.0 || e > 1) { "-" } else { "" }}${w.to_u64()}${if e > 1 { ".${t[1..e]}" } else { "" }}")
+}
+
+const HEX: [u8; 16] = b"0123456789ABCDEF"
+
+fn put_name(mut o: std.bytes.Bytes, n: str) {
+    o.push_byte('/')
+    let b: [u8] = n
+    for i in 0..b.len() {
+        if edge(b[i]) || b[i] == '#' || b[i] < 33 || b[i] > 126 { o.push_byte('#'); o.push_byte(HEX[(b[i] >> 4).to_u64()]); o.push_byte(HEX[(b[i] & 15).to_u64()]) } else { o.push_byte(b[i]) }
+    }
+}
+
+fn put_dict(mut o: std.bytes.Bytes, d: Vec<(str, V)>, gens: Map<u64, u64>) {
+    o.push_str("<<")
+    for e in d { put_name(mut o, e.0); o.push_byte(' '); put(mut o, e.1, gens) }
+    o.push_str(">>")
+}
+
+fn put(mut o: std.bytes.Bytes, v: V, gens: Map<u64, u64>) {
+    match v {
+        .Null | .Word(_) | .End => o.push_str("null"),
+        .Yes(b) => o.push_str(if b { "true" } else { "false" }),
+        .Num(n) => put_num(mut o, n),
+        .Str(s) => { o.push_byte('<'); for c in s { o.push_byte(HEX[(c >> 4).to_u64()]); o.push_byte(HEX[(c & 15).to_u64()]) }; o.push_byte('>') },
+        .Name(n) => put_name(mut o, n),
+        .Arr(a) => { o.push_byte('['); for i in 0..a.len() { if i > 0 { o.push_byte(' ') }; put(mut o, a[i], gens) }; o.push_byte(']') },
+        .Dict(d) | .Stream { dict: d, .. } => put_dict(mut o, d, gens),
+        .Ref(n) => o.push_str("$n ${gens.lookup(n) ?? 0} R"),
+    }
+}
+
+// ── Paper ───────────────────────────────────────────────────────────────────────────────────
+
+/// One sheet of A4: `blank`, `lined`, or `squared`.
+pub fn paper(kind: str) -> Vec<u8> {
+    let c: str = ""
+    if kind == "lined" || kind == "squared" {
+        c.push("0.72 G 0.5 w\n")
+        // Lines 8 mm apart as in an exercise book, squares of 5 mm.
+        let step: f64 = if kind == "lined" { 22.677 } else { 14.173 }
+        let y: f64 = if kind == "lined" { 842.0 - 62.0 } else { 842.0 - 14.173 }
+        while y > (if kind == "lined" { 40.0 } else { 10.0 }) { let t = std.text.fmt_f64_fixed(y, 2); c.push("${if kind == "lined" { "42" } else { "14" }} $t m ${if kind == "lined" { "553" } else { "581" }} $t l\n"); y -= step }
+        if kind == "squared" { let x: f64 = 14.173; while x < 585.0 { let t = std.text.fmt_f64_fixed(x, 2); c.push("$t 11 m $t 828 l\n"); x += step } }
+        c.push("S\n")
+    }
+    let o = std.bytes.Bytes.new()
+    o.push_str("%PDF-1.4\n%")
+    for b in [0xE2u8, 0xE3u8, 0xCFu8, 0xD3u8] { o.push_byte(b) }
+    o.push_str("\n")
+    let at: Vec<u64> = []
+    let parts: [str; 4] = [
+        "<</Type/Catalog/Pages 2 0 R>>",
+        "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+        "<</Type/Page/Parent 2 0 R/MediaBox[0 0 595.276 841.89]/Resources<<>>/Contents 4 0 R>>",
+        "<</Length ${c.len()}>>\nstream\n${c}\nendstream",
+    ]
+    for i in 0..4u64 { at.push(o.len()); o.push_str("${i + 1} 0 obj\n${parts[i]}\nendobj\n") }
+    let x = o.len()
+    o.push_str("xref\n0 5\n0000000000 65535 f \n")
+    for a in at { o.push_str("${digits(a, 10)} 00000 n \n") }
+    o.push_str("trailer\n<</Size 5/Root 1 0 R>>\nstartxref\n$x\n%%EOF\n")
+    o.view_of().to_vec()
+}
+
+fn digits(n: u64, w: u64) -> str { let s = "$n"; while s.len() < w { s = "0$s" }; s }
+
+// ── One more page ───────────────────────────────────────────────────────────────────────────
+
+/// Generation of an object as its heading says; objects inside a pack have none.
+fn File.age(f: File, n: u64) -> u64 {
+    if f.places.lookup(n) is .Some(.At(at)) {
+        let p = at
+        let _ = value(f.data, mut p, false, 0)
+        if value(f.data, mut p, false, 0) is .Num(g) { return std.f64.max(g, 0.0).to_u64() }
+    }
+    0
+}
+
+fn refs_in(v: V, mut out: Vec<u64>, depth: u64) {
+    if depth > 40 { return }
+    match v {
+        .Ref(n) => if !out.contains(n) { out.push(n) },
+        .Arr(a) => for x in a { refs_in(x, mut out, depth + 1) },
+        .Dict(d) | .Stream { dict: d, .. } => for e in d { refs_in(e.1, mut out, depth + 1) },
+        _ => (),
+    }
+}
+
+/// The same value with every reference under its new number.
+fn renumber(v: V, to: Map<u64, u64>) -> V {
+    match v {
+        .Ref(n) => if to.lookup(n) is .Some(m) { .Ref(m) } else { .Null },
+        .Arr(a) => .Arr([renumber(x, to) for x in a]),
+        .Dict(d) => .Dict([(e.0.clone(), renumber(e.1, to)) for e in d]),
+        .Stream { dict, at, len, num: n } => { let d: Vec<(str, V)> = []; for e in dict { if e.0 != "Length" { d.push((e.0.clone(), renumber(e.1, to))) } }; .Stream { dict: d, at, len, num: n } },
+        _ => v.clone(),
+    }
+}
+
+fn sorry(why: str) -> Grown { Grown { data: [], why: why.clone() } }
+
+/// `data` with the first page of `sheet` after its last one, or the reason why not.
+pub fn add_page(move data: Vec<u8>, move sheet: Vec<u8>) -> Grown needs { std.sys.Fs } {
+    let f = File.open(move data)
+    if f.lock is .Some(_) { return sorry("This PDF is protected, so it can't be changed here.") }
+    if !f.why.is_empty() { return sorry(f.why) }
+    if f.mended { return sorry("This PDF is damaged. It can be read, but a page can't be added safely, so nothing was changed.") }
+    let s = File.open(move sheet)
+    if s.lock is .Some(_) || !s.why.is_empty() || s.pages.len() == 0 { return sorry("The template can't be used: it is protected or not a PDF.") }
+    // The place the old tables say they start at.
+    let back: Option<u64> = .None
+    let i = if f.data.len() > 9 { f.data.len() - 9 } else { 0 }
+    while i > 0 && f.data.len() - i < 4096 { if starts(f.data, i, b"startxref") { let p = i + 9; back = .Some(num(value(f.data, mut p, false, 0), 0.0).to_u64()); break }; i -= 1 }
+    let .Some(prev) = back else { return sorry("This PDF is damaged. It can be read, but a page can't be added safely, so nothing was changed.") }
+    let root = f.real(entry(f.trailer, "Root"))
+    let .Ref(top) = raw(root, "Pages") else { return sorry("This PDF is built in a way a page can't be added to.") }
+    let .Dict(tree) = f.object(top) else { return sorry("This PDF is built in a way a page can't be added to.") }
+    let kids = f.list(entry(tree, "Kids"))
+    if kids.len() == 0 { return sorry("This PDF is built in a way a page can't be added to.") }
+    let count = f.pages.len()
+    let next = std.f64.max(num(entry(f.trailer, "Size"), 0.0), 1.0).to_u64()
+    for k in f.places.keys() { next = std.num.max(next, k + 1) }
+    // Everything the new page needs, under numbers that are free in this file.
+    let page = next
+    let to: Map<u64, u64> = Map.new()
+    let list: Vec<u64> = []
+    let src = s.object(s.pages[0].num)
+    let keep: Vec<(str, V)> = [("Resources", s.pages[0].res.clone()), ("Contents", raw(src, "Contents"))]
+    if !(raw(src, "Group") is .Null) { keep.push(("Group", raw(src, "Group"))) }
+    refs_in(.Dict(keep.clone()), mut list, 0)
+    let k: u64 = 0
+    while k < list.len() && list.len() < 5000 { let o = s.object(list[k]); if word(raw(o, "Type")) != "Page" && word(raw(o, "Type")) != "Pages" { refs_in(o, mut list, 0) }; k += 1 }
+    for j in 0..list.len() { to.insert(list[j], page + 1 + j) }
+    let o = std.bytes.Bytes.new()
+    o.push_bytes(f.data)
+    if f.data.len() > 0 && f.data[f.data.len() - 1] != '\n' { o.push_str("\n") }
+    let made: Vec<(u64, u64, u64)> = []
+    // The page itself. What its new parents would pass on to it is said outright.
+    let b = s.pages[0].box
+    let box: V = .Arr([.Num(b[0]), .Num(b[1]), .Num(b[2]), .Num(b[3])])
+    let gens: Map<u64, u64> = Map.new()
+    gens.insert(top, f.age(top))
+    let d: Vec<(str, V)> = [("Type", .Name("Page")), ("Parent", .Ref(top)), ("MediaBox", box.clone()), ("CropBox", box), ("Rotate", .Num(s.pages[0].turn.to_f64()))]
+    for e in keep { d.push((e.0.clone(), if e.1 is .Null { if e.0 == "Resources" { V.Dict([]) } else { V.Null } } else { renumber(e.1, to) })) }
+    d.retain { e => !(e.1 is .Null) }
+    made.push((page, o.len(), 0))
+    o.push_str("$page 0 obj\n")
+    put(mut o, .Dict(d), gens)
+    o.push_str("\nendobj\n")
+    let none: Map<u64, u64> = Map.new()
+    for j in 0..list.len() {
+        let v = s.object(list[j])
+        let m = page + 1 + j
+        made.push((m, o.len(), 0))
+        o.push_str("$m 0 obj\n")
+        if word(raw(v, "Type")) == "Page" || word(raw(v, "Type")) == "Pages" { o.push_str("null") } else if renumber(v, to) is .Stream { dict, at, len, .. } {
+            let q = dict.clone()
+            let end = std.num.min(at + len, s.data.len())
+            q.push(("Length", .Num((end - at).to_f64())))
+            put(mut o, .Dict(q), none)
+            o.push_str("\nstream\n")
+            o.push_bytes(s.data.view_of()[at..end])
+            o.push_str("\nendstream")
+        } else { put(mut o, renumber(v, to), none) }
+        o.push_str("\nendobj\n")
+    }
+    // The top of the tree gets one more child.
+    let t: Vec<(str, V)> = []
+    for e in tree { if e.0 != "Kids" && e.0 != "Count" { t.push(e.clone()) } }
+    let v = kids.clone()
+    v.push(.Ref(page))
+    t.push(("Kids", .Arr(v)))
+    t.push(("Count", .Num((count + 1).to_f64())))
+    let all: Vec<u64> = []
+    refs_in(.Dict(t.clone()), mut all, 0)
+    for n in all { if n < page { gens.insert(n, f.age(n)) } }
+    made.push((top, o.len(), f.age(top)))
+    o.push_str("$top ${f.age(top)} obj\n")
+    put(mut o, .Dict(t), gens)
+    o.push_str("\nendobj\n")
+    // Tables in the way this file has them: as text, or as a stream.
+    let size = page + 1 + list.len()
+    let tr: Vec<(str, V)> = []
+    for key in ["Root", "Info", "ID"] { let x = entry(f.trailer, key); if !(x is .Null) { let q: Vec<u64> = []; refs_in(x, mut q, 0); for n in q { gens.insert(n, f.age(n)) }; tr.push((key.clone(), x)) } }
+    let p = prev
+    skip(f.data, mut p)
+    let old = starts(f.data, p, b"xref")
+    let x = o.len()
+    if !old { made.push((size, x, 0)); size += 1 }
+    made.sort_by { q, r => q.0.cmp(r.0) }
+    let runs: Vec<(u64, u64)> = []
+    for i in 0..made.len() { let n = runs.len(); if n > 0 && made[runs[n - 1].0 + runs[n - 1].1 - 1].0 + 1 == made[i].0 { runs[n - 1].1 += 1 } else { runs.push((i, 1)) } }
+    if old {
+        o.push_str("xref\n")
+        for r in runs { o.push_str("${made[r.0].0} ${r.1}\n"); for i in r.0..r.0 + r.1 { o.push_str("${digits(made[i].1, 10)} ${digits(made[i].2, 5)} n \n") } }
+        tr.push(("Size", .Num(size.to_f64())))
+        tr.push(("Prev", .Num(prev.to_f64())))
+        o.push_str("trailer\n")
+        put(mut o, .Dict(tr), gens)
+        o.push_str("\n")
+    } else {
+        let w = std.bytes.Bytes.new()
+        let ix: Vec<V> = []
+        for r in runs {
+            ix.push(.Num(made[r.0].0.to_f64()))
+            ix.push(.Num(r.1.to_f64()))
+            for i in r.0..r.0 + r.1 { w.push_byte(1); for h in [24u64, 16, 8, 0] { w.push_byte(((made[i].1 >> h) & 255).to_u8()) }; w.push_byte(((made[i].2 >> 8) & 255).to_u8()); w.push_byte((made[i].2 & 255).to_u8()) }
+        }
+        let q: Vec<(str, V)> = [("Type", .Name("XRef")), ("Size", .Num(size.to_f64())), ("Prev", .Num(prev.to_f64())), ("W", .Arr([V.Num(1.0), V.Num(4.0), V.Num(2.0)])), ("Index", .Arr(ix)), ("Length", .Num(w.len().to_f64()))]
+        for e in tr { q.push(e.clone()) }
+        o.push_str("${size - 1} 0 obj\n")
+        put(mut o, .Dict(q), gens)
+        o.push_str("\nstream\n")
+        o.push_bytes(w)
+        o.push_str("\nendstream\nendobj\n")
+    }
+    o.push_str("startxref\n$x\n%%EOF\n")
+    let out = o.view_of().to_vec()
+    // Read it back before it is trusted with anything.
+    let g = File.open(out.clone())
+    if !g.why.is_empty() || g.mended || g.pages.len() != count + 1 || g.pages[count].num != page { return sorry("This PDF is built in a way a page can't be added to.") }
+    Grown { data: out, why: "" }
+}
+
+test "paper reads back, and takes more pages" { provide { std.sys.SystemFs } {
+    for k in ["blank", "lined", "squared"] {
+        let a = paper(k)
+        let g = add_page(a.clone(), paper("lined"))
+        assert g.why == ""
+        // Not one byte of the old file is touched.
+        assert g.data.view_of()[0..a.len()] == a.view_of()
+        let h = add_page(g.data, paper("squared"))
+        assert h.why == ""
+        let f = File.open(h.data)
+        assert f.pages.len() == 3 && !f.mended && f.why == ""
+        let c = f.object(f.pages[2].num)
+        let (d, _) = f.decode(f.at(c, "Contents"))
+        assert text(d).contains("14 ")
+    }
+    assert add_page([1, 2, 3], paper("blank")).why != "" && add_page(paper("blank"), [1, 2, 3]).why != ""
+} }
+
+test "numbers and names are written as PDF wants them" {
+    let o = std.bytes.Bytes.new()
+    for n in [0.0f64, -3.0, 595.276, -0.5, 12345678.0, 0.0000004] { put_num(mut o, n); o.push_byte(' ') }
+    put_name(mut o, "A b#(")
+    assert std.text.from_utf8_lossy(o) == "0 -3 595.276 -0.5 12345678 0 /A#20b#23#28"
+}
+
+test "notes without a drawing of their own are drawn, and never trouble the reading of words" { provide { std.sys.SystemFs } {
+    let o = std.bytes.Bytes.new()
+    o.push_str("%PDF-1.4\n1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj\n2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj\n")
+    o.push_str("3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Annots[")
+    o.push_str("<</Subtype/Highlight/Rect[10 150 90 170]/C[1 1 0]/QuadPoints[10 170 90 170 10 150 90 150]>>")
+    o.push_str("<</Subtype/Ink/Rect[10 100 90 140]/C[0 0 1]/BS<</W 4>>/InkList[[10 120 50 120 90 120]]>>")
+    o.push_str("<</Subtype/Square/Rect[110 100 150 140]/C[1 0 0]/IC[0 1 0]>>")
+    o.push_str("<</Subtype/Circle/Rect[110 150 150 190]/IC[0 1 0]>><</Subtype/Line/Rect[0 0 9 9]/L[1 1]>><</Subtype/Polygon/Rect[0 0 9 9]>>")
+    o.push_str("<</Subtype/FreeText/Rect[10 20 190 60]/DA(0 g /Helv 12 Tf)/Contents(Ask about this)>><</Subtype/Text/Rect[170 170 190 190]>>")
+    o.push_str("]>> endobj\ntrailer <</Root 1 0 R>>\n")
+    let b = Book.open(o.view_of().to_vec())
+    let t = vein.Fonts.new()
+    assert b.count() == 1
+    let _ = b.read(mut t, 0)
+    let s = b.render(mut t, 0, 1.0, vein.Box.new(0, 0, 200, 200))
+    assert s.px[40 * 200 + 50] == 0xFFFFFF00
+    assert s.px[80 * 200 + 50] == 0xFF0000FF
+    assert s.px[80 * 200 + 130] == 0xFF00FF00
+    assert s.px[30 * 200 + 130] == 0xFF00FF00
+    assert s.px[10 * 200 + 10] == 0xFFFFFFFF
+    // Drawing again does not collect fonts.
+    let n = b.types.len()
+    let _ = b.render(mut t, 0, 1.0, vein.Box.new(0, 0, 200, 200))
+    assert b.types.len() == n
+} }

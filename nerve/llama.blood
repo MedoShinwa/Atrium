@@ -1,0 +1,182 @@
+/// What llama-server tells about itself: which models it has, which are in memory, how much each
+/// can keep in mind, and how far one has been loaded.
+namespace atrium.llama
+
+@derive(Copy, Eq)
+pub enum State { Loaded, Loading, Unloaded, Sleeping, Failed, Other }
+
+pub struct Model {
+    id: str
+    /// A name for people, when the server gives one.
+    name: str
+    sees: bool
+    hears: bool
+    /// Whether it talks at all. Models that only write down speech don't.
+    state: State
+    /// How far it is loaded, from 0 to 1.
+    part: f64
+    /// What it can keep in mind, in tokens. 0 when that isn't known.
+    ctx: u64
+    /// Whether it can be told how much to think, as far as the list says.
+    thinks: bool = false
+}
+
+fn state_of(s: str) -> State { match s { "loaded" => .Loaded, "loading" => .Loading, "unloaded" => .Unloaded, "sleeping" => .Sleeping, "" => .Loaded, _ => .Other } }
+
+/// The list of `/v1/models`, of llama.cpp and of others. The second is whether the server loads and
+/// unloads models by itself.
+pub fn models(body: [u8]) -> (Vec<Model>, bool) {
+    let v = atrium.mcp.read(body) ?? std.json.Value.Null
+    let o: Vec<Model> = []
+    let router = false
+    for m in atrium.mcp.items(atrium.mcp.under(v, "data")) {
+        let kinds = [x.as_str() ?? "" for x in atrium.mcp.items(atrium.mcp.under(atrium.mcp.under(m, "architecture"), "input_modalities"))]
+        let s = atrium.mcp.under(m, "status")
+        let st = state_of(atrium.mcp.text(s, "value"))
+        if s.is_object() { router = true }
+        if st is .Unloaded && (atrium.mcp.under(s, "failed").as_bool() ?? false) { st = .Failed }
+        let ctx = atrium.mcp.under(m, "context_length").as_u64() ?? 0
+        if ctx == 0 { ctx = atrium.mcp.under(atrium.mcp.under(m, "meta"), "n_ctx").as_u64() ?? 0 }
+        let id = atrium.mcp.text(m, "id")
+        if id.is_empty() { continue }
+        o.push(Model { id, name: atrium.mcp.text(m, "display_name"), sees: kinds.contains("image"), hears: kinds.contains("audio"), state: st, part: 0.0, ctx })
+    }
+    (o, router)
+}
+
+/// The list of Gemini's models that one can talk with, the newest first.
+pub fn gemini_models(body: [u8]) -> Vec<Model> {
+    let v = atrium.mcp.read(body) ?? std.json.Value.Null
+    let o: Vec<Model> = []
+    for m in atrium.mcp.items(atrium.mcp.under(v, "models")) {
+        let id = atrium.mcp.text(m, "name").replace("models/", "")
+        let can = [x.as_str() ?? "" for x in atrium.mcp.items(atrium.mcp.under(m, "supportedGenerationMethods"))]
+        if !can.contains("generateContent") || !(id.starts_with("gemini") || id.starts_with("gemma")) { continue }
+        // Those that only draw, speak or steer robots are no one to talk to.
+        let other = false
+        for w in ["tts", "image", "audio", "live", "embedding", "robotics", "computer-use", "omni", "banana", "translate", "research", "customtools"] { if id.contains(w) { other = true } }
+        if other { continue }
+        o.push(Model { id, name: atrium.mcp.text(m, "displayName"), sees: true, hears: false, state: .Loaded, part: 0.0, ctx: atrium.mcp.under(m, "inputTokenLimit").as_u64() ?? 0, thinks: atrium.mcp.under(m, "thinking").as_bool() ?? false })
+    }
+    o.sort_by { a, b => if a.id.starts_with("gemini") != b.id.starts_with("gemini") { if a.id.starts_with("gemini") { std.Ordering.Less } else { std.Ordering.Greater } } else { atrium.txt.natural(b.id, a.id) } }
+    o
+}
+
+pub struct Props { ours: bool, router: bool, ctx: u64, sees: bool, hears: bool, thinks: bool, build: str, params: Vec<(str, str)> }
+
+/// What `/props` says. `ours` is false when it isn't llama.cpp that answers.
+pub fn props(body: [u8]) -> Props {
+    let v = atrium.mcp.read(body) ?? std.json.Value.Null
+    let g = atrium.mcp.under(v, "default_generation_settings")
+    let m = atrium.mcp.under(v, "modalities")
+    let t = atrium.mcp.text(v, "chat_template")
+    let p: Vec<(str, str)> = []
+    for k in ["temperature", "top_k", "top_p", "min_p", "repeat_penalty", "presence_penalty", "frequency_penalty"] { if atrium.mcp.under(atrium.mcp.under(g, "params"), k).as_f64() is .Some(x) { p.push((k.clone(), short(x))) } }
+    Props {
+        ours: g.is_object() || !t.is_empty() || atrium.mcp.text(v, "role") == "router", router: atrium.mcp.text(v, "role") == "router", ctx: atrium.mcp.under(g, "n_ctx").as_u64() ?? 0,
+        sees: atrium.mcp.under(m, "vision").as_bool() ?? false, hears: atrium.mcp.under(m, "audio").as_bool() ?? false,
+        thinks: t.contains("enable_thinking") || t.contains("reasoning_effort") || t.contains("thinking_budget") || t.contains("<think>") || t.contains("reasoning_content"),
+        build: atrium.mcp.text(v, "build_info"), params: p,
+    }
+}
+
+fn short(x: f64) -> str { let s = std.text.fmt_f64_fixed(x, 3); while s.ends_with("0") { s = s[0..s.len() - 1].clone() }; if s.ends_with(".") { s = s[0..s.len() - 1].clone() }; s }
+
+@derive(Copy, Eq)
+pub enum Told { Nothing, Changed, Ready, Gone, List }
+
+/// Takes one line of `/models/sse`. Answers what happened, and to which model.
+pub fn told(mut v: Vec<Model>, data: str) -> (Told, str) {
+    let e = atrium.mcp.read(std.bytes.of_str(data)) ?? std.json.Value.Null
+    let id = atrium.mcp.text(e, "model")
+    let kind = atrium.mcp.text(e, "event")
+    if kind == "models_reload" || kind == "model_remove" || kind.starts_with("download_f") { return (.List, id) }
+    let d = atrium.mcp.under(e, "data")
+    let s = atrium.mcp.text(d, "status")
+    if !kind.contains("status") || s.is_empty() { return (.Nothing, id) }
+    let .Some(i) = v.find_index({ m => m.id == id }) else { return (.List, id) }
+    let was = v[i].state
+    v[i].state = state_of(s)
+    let p = atrium.mcp.under(d, "progress")
+    if v[i].state is .Loading {
+        // The weights take nearly all of the time, what comes after them the rest.
+        let all = [x.as_str() ?? "" for x in atrium.mcp.items(atrium.mcp.under(p, "stages"))]
+        let now = atrium.mcp.text(p, "current")
+        let x = atrium.mcp.under(p, "value").as_f64() ?? 0.0
+        let k = all.find_index({ y => y == now }) ?? 0
+        let tail = if all.len() > 1 { 0.1 } else { 0.0 }
+        if !now.is_empty() { v[i].part = std.f64.max(v[i].part, if k == 0 { x * (1.0 - tail) } else { 1.0 - tail + tail * ((k - 1).to_f64() + x) / (all.len() - 1).to_f64() }) }
+        return (.Changed, id)
+    }
+    v[i].part = 0.0
+    if v[i].state is .Unloaded { let bad = atrium.mcp.under(d, "exit_code").as_i64() ?? 0; if bad != 0 && was is .Loading { v[i].state = .Failed } }
+    (if v[i].state is .Loaded { .Ready } else { .Gone }, id)
+}
+
+/// `ggml-org/Qwen3-ASR-1.7B-GGUF:Q8_0` is Qwen3-ASR for people, with 1.7B as a mark beside it.
+pub fn name(id: str) -> (str, str) {
+    let s = id.replace("\\", "/")
+    if atrium.http.last(s, "/") is .Some(i) { s = s[i + 1..s.len()].clone() }
+    if atrium.http.spot(s, ":") is .Some(i) { s = s[0..i].clone() }
+    if std.text.lower(s).ends_with(".gguf") { s = s[0..s.len() - 5].clone() }
+    let v = [x.clone() for x in s.split("-")]
+    while v.len() > 1 { let x = std.text.lower(v[v.len() - 1]); if x == "gguf" || quant(x) || x == "ud" { v.truncate(v.len() - 1) } else { break } }
+    let at = v.find_index { x => size(x) }
+    let .Some(i) = at else { return (std.text.join(v, "-"), "") }
+    if i == 0 { return (std.text.join(v, "-"), "") }
+    (std.text.join(v[0..i].to_vec(), "-"), std.text.upper(v[i]))
+}
+
+fn quant(s: str) -> bool { let b: [u8] = s; (b.len() > 1 && (b[0] == 'q' || b[0] == 'f') && b[1] >= '0' && b[1] <= '9') || s.starts_with("iq") || s == "bf16" }
+
+/// 9b, 1.7b, 270m, 8x7b, e4b.
+fn size(s0: str) -> bool {
+    let s: [u8] = s0
+    let n = s.len()
+    if n < 2 { return false }
+    let z = s[n - 1] | 32
+    if z != 'b' && z != 'm' && z != 't' { return false }
+    let digits = false
+    for i in 0..n - 1 { let c = s[i]; if c >= '0' && c <= '9' { digits = true } else if c == '.' || c == 'x' || (i == 0 && (c == 'e' || c == 'E')) { () } else { return false } }
+    digits
+}
+
+/// Tokens asked and tokens there are, when a server refuses because its memory is too small.
+pub fn overflow(body: [u8]) -> Option<(u64, u64)> {
+    let e = atrium.mcp.under(atrium.mcp.read(body) ?? std.json.Value.Null, "error")
+    if !e.is_object() { return .None }
+    let m = atrium.mcp.text(e, "message")
+    if atrium.mcp.text(e, "type") != "exceed_context_size_error" && !m.contains("exceeds the available context size") && !m.contains("context length") { return .None }
+    .Some((atrium.mcp.under(e, "n_prompt_tokens").as_u64() ?? 0, atrium.mcp.under(e, "n_ctx").as_u64() ?? 0))
+}
+
+test "models, their state and how far they are" {
+    let (v, r) = models(std.bytes.of_str("{\"data\":[{\"id\":\"Qwen3.5-9B\",\"status\":{\"value\":\"unloaded\"},\"context_length\":32768,\"architecture\":{\"input_modalities\":[\"text\",\"image\"]}},{\"id\":\"ASR\",\"status\":{\"value\":\"loaded\"},\"architecture\":{\"input_modalities\":[\"text\",\"audio\"]}}]}"))
+    assert r && v.len() == 2 && v[0].state == .Unloaded && v[0].ctx == 32768 && v[0].sees && v[1].hears
+    let m = v
+    assert told(mut m, "{\"model\":\"Qwen3.5-9B\",\"event\":\"model_status\",\"data\":{\"status\":\"loading\",\"progress\":{\"stages\":[\"text_model\",\"mmproj_model\"],\"current\":\"text_model\",\"value\":0.5}}}").0 == .Changed
+    assert m[0].state == .Loading && std.f64.abs(m[0].part - 0.45) < 0.001
+    assert told(mut m, "{\"model\":\"Qwen3.5-9B\",\"event\":\"model_status\",\"data\":{\"status\":\"loaded\"}}").0 == .Ready
+    let _ = told(mut m, "{\"model\":\"ASR\",\"event\":\"status_change\",\"data\":{\"status\":\"loading\"}}")
+    assert told(mut m, "{\"model\":\"ASR\",\"event\":\"status_change\",\"data\":{\"status\":\"unloaded\",\"exit_code\":1}}").0 == .Gone && m[1].state == .Failed
+    assert told(mut m, "{\"model\":\"*\",\"event\":\"models_reload\"}").0 == .List && told(mut m, "nonsense").0 == .Nothing
+    let (w, r2) = models(std.bytes.of_str("{\"data\":[{\"id\":\"claude-haiku-5-5\",\"display_name\":\"Claude Haiku 5.5\"}]}"))
+    assert !r2 && w[0].name == "Claude Haiku 5.5" && w[0].state == .Loaded
+}
+
+test "names for people" {
+    assert name("Qwen3.5-9B") == ("Qwen3.5", "9B") && name("ggml-org/Qwen3-ASR-1.7B-GGUF:Q8_0") == ("Qwen3-ASR", "1.7B") && name("/models/gemma-3-4b-it-Q4_K_M.gguf") == ("gemma-3", "4B")
+    assert name("QwenCleo-ASR") == ("QwenCleo-ASR", "") && name("Audar-ASR-V1-Turbo") == ("Audar-ASR-V1-Turbo", "") && name("Loyal-27B") == ("Loyal", "27B")
+}
+
+test "a memory that is too small is told from other troubles" {
+    assert overflow(std.bytes.of_str("{\"error\":{\"code\":400,\"message\":\"request (20 tokens) exceeds the available context size (16 tokens)\",\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":20,\"n_ctx\":16}}")) == .Some((20, 16))
+    assert overflow(std.bytes.of_str("{\"error\":{\"code\":500,\"message\":\"oops\"}}")) is .None
+    let p = props(std.bytes.of_str("{\"default_generation_settings\":{\"n_ctx\":16384,\"params\":{\"temperature\":0.6,\"top_k\":20}},\"modalities\":{\"vision\":true},\"chat_template\":\"enable_thinking\"}"))
+    assert p.ours && !p.router && p.ctx == 16384 && p.sees && p.thinks && p.params[0].1 == "0.6" && p.params[1].1 == "20"
+}
+
+test "the models of Gemini one can talk with" {
+    let v = gemini_models(std.bytes.of_str("{\"models\":[{\"name\":\"models/gemini-2.5-flash\",\"displayName\":\"Gemini 2.5 Flash\",\"inputTokenLimit\":1048576,\"supportedGenerationMethods\":[\"generateContent\",\"countTokens\"],\"thinking\":true},{\"name\":\"models/gemma-4-27b\",\"supportedGenerationMethods\":[\"generateContent\"]},{\"name\":\"models/gemini-3.8-flash\",\"displayName\":\"Gemini 3.8 Flash\",\"inputTokenLimit\":1048576,\"supportedGenerationMethods\":[\"generateContent\"],\"thinking\":true},{\"name\":\"models/gemini-2.5-flash-image\",\"supportedGenerationMethods\":[\"generateContent\"]},{\"name\":\"models/gemini-embedding-001\",\"supportedGenerationMethods\":[\"embedContent\"]}]}"))
+    assert v.len() == 3 && v[0].id == "gemini-3.8-flash" && v[1].id == "gemini-2.5-flash" && v[2].id == "gemma-4-27b" && v[0].ctx == 1048576 && v[0].thinks
+}

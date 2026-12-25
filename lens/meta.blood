@@ -1,0 +1,451 @@
+/// Pictures made of drawing orders, as Windows programs put them on the clipboard: EMF and the
+/// older WMF. Equations and charts pasted into old presentations are often one of them.
+namespace lens
+
+/// Things made once and picked up when needed. `kind`: 1 pen, 2 brush, 3 font.
+struct Tool { kind: u8, ink: u32, w: f64, none: bool, dash: u8, size: f64, turn: f64, bold: bool, slant: bool, line: u8, sign: bool, name: str }
+
+@derive(Copy)
+struct Desk { wx: f64, wy: f64, ww: f64, wh: f64, vx: f64, vy: f64, vw: f64, vh: f64, world: [f64; 6], pen: u64, brush: u64, font: u64, ink: u32, back: u32, solid: bool, align: u64, odd: bool, x: f64, y: f64, box: vein.Box, mask: u64 }
+
+struct Sketch { k: Desk, kept: Vec<Desk>, tools: Vec<Tool>, base: [f64; 6], s: Shape, on: bool, short: bool }
+
+fn sl(d: [u8], at: u64) -> f64 { let v = low(d, at, 4).to_i64(); (if v >= 2147483648 { v - 4294967296 } else { v }).to_f64() }
+fn ss(d: [u8], at: u64) -> f64 { let v = low(d, at, 2).to_i64(); (if v >= 32768 { v - 65536 } else { v }).to_f64() }
+fn ink_at(d: [u8], at: u64) -> u32 { if at + 3 > d.len() { return 0xFF000000 }; 0xFF000000 | (d[at].to_u32() << 16) | (d[at + 1].to_u32() << 8) | d[at + 2].to_u32() }
+fn real(d: [u8], at: u64) -> f64 {
+    let v = low(d, at, 4)
+    let (e, f) = ((v >> 23) & 255, (v & 0x7FFFFF).to_f64() / 8388608.0)
+    if e == 255 { return 0.0 }
+    let q = if e == 0 { f * std.f64.pow(2.0, -126.0) } else { (1.0 + f) * std.f64.pow(2.0, e.to_f64() - 127.0) }
+    if v >> 31 == 1 { -q } else { q }
+}
+
+fn Tool.new(kind: u8) -> Tool { Tool { kind, ink: 0xFF000000, w: 0.0, none: false, dash: 0, size: 12.0, turn: 0.0, bold: false, slant: false, line: 0, sign: false, name: "Arial" } }
+
+fn Sketch.new(base: [f64; 6], box: vein.Box, mask: u64) -> Sketch {
+    let white = Tool.new(2)
+    white.ink = 0xFFFFFFFF
+    Sketch { k: Desk { wx: 0.0, wy: 0.0, ww: 1.0, wh: 1.0, vx: 0.0, vy: 0.0, vw: 1.0, vh: 1.0, world: PLAIN, pen: 0, brush: 1, font: 2, ink: 0xFF000000, back: 0xFFFFFFFF, solid: true, align: 0, odd: true, x: 0.0, y: 0.0, box, mask }, kept: [], tools: [Tool.new(1), white, Tool.new(3)], base, s: Shape.new(), on: false, short: false }
+}
+
+/// From the numbers in the orders to the page.
+fn Sketch.m(q: Sketch) -> [f64; 6] {
+    let k = q.k
+    let (sx, sy): (f64, f64) = (if k.ww == 0.0 { 1.0 } else { k.vw / k.ww }, if k.wh == 0.0 { 1.0 } else { k.vh / k.wh })
+    times6(times6(k.world, [sx, 0.0, 0.0, sy, k.vx - k.wx * sx, k.vy - k.wy * sy]), q.base)
+}
+
+/// The tools Windows always has, by number.
+fn stock(i: u64) -> Tool {
+    let t = Tool.new(if i <= 5 { 2 } else if i <= 8 { 1 } else { 3 })
+    match i { 0 => t.ink = 0xFFFFFFFF, 1 => t.ink = 0xFFC0C0C0, 2 => t.ink = 0xFF808080, 3 => t.ink = 0xFF404040, 5 => t.none = true, 6 => t.ink = 0xFFFFFFFF, 8 => t.none = true, _ => () }
+    t
+}
+
+fn Book.meta(mut b: Book, mut t: vein.Fonts, path: str, m0: [f64; 6]) needs { std.sys.Fs } {
+    if b.quiet { return }
+    let d = b.part(path)
+    // Some are packed once more by themselves.
+    if d.len() > 2 && d[0] == 0x1F && d[1] == 0x8B { let o: Vec<u8> = []; let _ = std.compress.deflate.inflate_prefix_into(d.view_of()[10..d.len()], std.compress.deflate.Options { max_out: PART_MOST, max_blocks: 4_000_000, size_hint: d.len() * 4 }, 32768, mut o) catch { _ => return }; d = o }
+    let was = b.g
+    let shape = std.mem.replace(mut b.shape, Shape.new())
+    // The unit square with its top at 0.
+    let unit = times6([1.0, 0.0, 0.0, -1.0, 0.0, 1.0], m0)
+    b.g.m = unit
+    b.shape = oblong(0.0, 0.0, 1.0, 1.0)
+    b.clip(false)
+    b.shape = Shape.new()
+    b.g.fp = 0
+    b.g.sp = 0
+    if d.len() > 88 && low(d, 0, 4) == 1 && starts(d, 40, b" EMF") { b.emf(mut t, d, unit) } else if d.len() > 40 { b.wmf(mut t, d, unit) }
+    b.shape = shape
+    b.g = was
+}
+
+fn Book.emf(mut b: Book, mut t: vein.Fonts, d: Vec<u8>, unit: [f64; 6]) needs { std.sys.Fs } {
+    // The frame is in hundredths of a millimetre; drawing is in dots of some screen of long ago.
+    let (dx, dy, mx, my) = (sl(d, 72), sl(d, 76), sl(d, 80), sl(d, 84))
+    if dx <= 0.0 || dy <= 0.0 || mx <= 0.0 || my <= 0.0 { return }
+    let (l, u, r, e) = (sl(d, 24) / 100.0 * dx / mx, sl(d, 28) / 100.0 * dy / my, sl(d, 32) / 100.0 * dx / mx, sl(d, 36) / 100.0 * dy / my)
+    if r - l < 0.01 || e - u < 0.01 { l = sl(d, 8); u = sl(d, 12); r = sl(d, 16) + 1.0; e = sl(d, 20) + 1.0 }
+    if r - l < 0.01 || e - u < 0.01 { return }
+    let q = Sketch.new(times6([1.0 / (r - l), 0.0, 0.0, 1.0 / (e - u), -l / (r - l), -u / (e - u)], unit), b.g.box, b.g.mask)
+    let slots: Map<u64, u64> = Map.new()
+    let p: u64 = 0
+    let steps: u64 = 0
+    while p + 8 <= d.len() && steps < 400000 {
+        steps += 1
+        let (kind, n) = (low(d, p, 4), low(d, p + 4, 4))
+        if n < 8 || p + n > d.len() || kind == 14 { break }
+        let a = p + 8
+        p += n
+        match kind {
+            9 => { q.k.ww = sl(d, a); q.k.wh = sl(d, a + 4) },
+            10 => { q.k.wx = sl(d, a); q.k.wy = sl(d, a + 4) },
+            11 => { q.k.vw = sl(d, a); q.k.vh = sl(d, a + 4) },
+            12 => { q.k.vx = sl(d, a); q.k.vy = sl(d, a + 4) },
+            17 => { let mode = low(d, a, 4); if mode == 1 { q.k.ww = 1.0; q.k.wh = 1.0; q.k.vw = 1.0; q.k.vh = 1.0 } else if mode >= 2 && mode <= 6 { let mm = match mode { 2 => 10.0, 3 => 100.0, 4 => 3.937, 5 => 39.37, _ => 56.69 }; q.k.ww = mx * mm; q.k.wh = -my * mm; q.k.vw = dx; q.k.vh = dy } },
+            18 => q.k.solid = low(d, a, 4) == 2,
+            19 => q.k.odd = low(d, a, 4) != 2,
+            22 => q.k.align = low(d, a, 4),
+            24 => q.k.ink = ink_at(d, a),
+            25 => q.k.back = ink_at(d, a),
+            27 => { q.k.x = sl(d, a); q.k.y = sl(d, a + 4); if q.on { q.s.go(q.k.x, q.k.y) } },
+            30 => b.nick(mut q, sl(d, a), sl(d, a + 4), sl(d, a + 8), sl(d, a + 12)),
+            33 => if q.kept.len() < 500 { q.kept.push(q.k) },
+            34 => { let by = sl(d, a); let to: u64 = if by < 0.0 { let z = (-by).to_u64(); if z > q.kept.len() { 0 } else { q.kept.len() - z } } else { std.num.max(by.to_u64(), 1) - 1 }; if to < q.kept.len() { q.k = q.kept[to]; q.kept.truncate(to) } },
+            35 => q.k.world = [real(d, a), real(d, a + 4), real(d, a + 8), real(d, a + 12), real(d, a + 16), real(d, a + 20)],
+            36 => { let w: [f64; 6] = [real(d, a), real(d, a + 4), real(d, a + 8), real(d, a + 12), real(d, a + 16), real(d, a + 20)]; q.k.world = match low(d, a + 24, 4) { 1 => PLAIN, 2 => times6(w, q.k.world), 3 => times6(q.k.world, w), _ => w } },
+            37 => {
+                let i = low(d, a, 4)
+                let at: u64 = 0
+                if i >= 0x80000000 { q.tools.push(stock(i & 0xFF)); at = q.tools.len() - 1 } else { let .Some(z) = slots.get_cloned(i) else { continue }; at = z }
+                match q.tools[at].kind { 1 => q.k.pen = at, 2 => q.k.brush = at, _ => q.k.font = at }
+            },
+            38 => { let z = Tool.new(1); let st = low(d, a + 4, 4) & 15; z.none = st == 5; z.dash = if st >= 1 && st <= 4 { st.to_u8() } else { 0 }; z.w = sl(d, a + 8); z.ink = ink_at(d, a + 16); q.tools.push(z); slots.insert(low(d, a, 4), q.tools.len() - 1) },
+            95 => { let z = Tool.new(1); let st = low(d, a + 20, 4) & 15; z.none = st == 5; z.dash = if st >= 1 && st <= 4 { st.to_u8() } else { 0 }; z.w = low(d, a + 24, 4).to_f64(); z.ink = ink_at(d, a + 32); q.tools.push(z); slots.insert(low(d, a, 4), q.tools.len() - 1) },
+            39 => { let z = Tool.new(2); z.none = low(d, a + 4, 4) == 1; z.ink = ink_at(d, a + 8); q.tools.push(z); slots.insert(low(d, a, 4), q.tools.len() - 1) },
+            93 | 94 => { let z = Tool.new(2); z.ink = 0xFF808080; q.tools.push(z); slots.insert(low(d, a, 4), q.tools.len() - 1) },
+            40 => { let _ = slots.remove(low(d, a, 4)) },
+            82 => { let z = font_tool(d, a + 4, true); q.tools.push(z); slots.insert(low(d, a, 4), q.tools.len() - 1) },
+            42 | 43 | 44 | 45 | 46 | 47 | 55 => { let (cx, cy): (f64, f64) = if kind == 44 { (sl(d, a + 16), sl(d, a + 20)) } else { (0.0, 0.0) }; b.round(mut t, mut q, match kind { 42 => 1, 43 => 0, 44 => 2, 45 => 3, 46 => 4, 47 => 5, _ => 6 }, sl(d, a), sl(d, a + 4), sl(d, a + 8), sl(d, a + 12), cx, cy, [sl(d, a + 16), sl(d, a + 20), sl(d, a + 24), sl(d, a + 28)]) },
+            54 => { let (x, y) = (sl(d, a), sl(d, a + 4)); if q.on { q.s.line(x, y) } else { let s = Shape.new(); s.go(q.k.x, q.k.y); s.line(x, y); b.ink_shape(mut t, q, s, false, true) }; q.k.x = x; q.k.y = y },
+            59 => { q.on = true; q.s = Shape.new() },
+            60 => q.on = false,
+            61 => q.s.close(),
+            62 | 63 | 64 => { let s = std.mem.replace(mut q.s, Shape.new()); b.ink_shape(mut t, q, s, kind != 64, kind != 62) },
+            67 => { let s = std.mem.replace(mut q.s, Shape.new()); if low(d, a, 4) == 5 || low(d, a, 4) == 1 { b.nick_shape(mut q, s, low(d, a, 4) == 5) } },
+            75 => { let mode = low(d, a + 4, 4); if low(d, a, 4) == 0 { if mode == 5 { q.k.box = b.g.box; q.k.mask = b.g.mask } } else if mode == 5 || mode == 1 { let c = low(d, a + 16, 4); if c > 0 && c < 4000 { b.nick_boxes(mut q, d, a + 8 + 32, c, mode == 5) } } },
+            2 | 3 | 4 | 5 | 6 | 85 | 86 | 87 | 88 | 89 => { let c = low(d, a + 16, 4); b.many(mut t, mut q, d, match kind { 2 | 85 => 0, 3 | 86 => 1, 4 | 87 => 2, 5 | 88 => 3, _ => 4 }, a + 20, c, kind > 80) },
+            7 | 8 | 90 | 91 => { let (c, z) = (low(d, a + 16, 4), kind > 80); let v: Vec<u64> = []; if c < 100000 { for i in 0..c { v.push(low(d, a + 24 + 4 * i, 4)) } }; b.sets(mut t, q, d, a + 24 + 4 * v.len(), v, z, kind == 8 || kind == 91) },
+            76 | 77 | 81 | 114 | 116 => {
+                let (x, y, w, h) = if kind == 81 { (sl(d, a + 16), sl(d, a + 20), sl(d, a + 64), sl(d, a + 68)) } else { (sl(d, a + 16), sl(d, a + 20), sl(d, a + 24), sl(d, a + 28)) }
+                let at = if kind == 81 { a + 40 } else { a + 76 }
+                let rop = if kind == 81 { low(d, a + 60, 4) } else if kind >= 114 { 0xCC0020 } else { low(d, a + 32, 4) }
+                let (bi, bl, di, dl) = (low(d, at, 4), low(d, at + 4, 4), low(d, at + 8, 4), low(d, at + 12, 4))
+                let start = a - 8
+                if bl == 0 { if rop == 0x000042 || rop == 0xF00021 || rop == 0xFF0062 { let s = oblong(x, y, w, h); let keep = q.k; if rop != 0xF00021 { let z = Tool.new(2); z.ink = if rop == 0x42 { 0xFF000000 } else { 0xFFFFFFFF }; q.tools.push(z); q.k.brush = q.tools.len() - 1 }; b.ink_shape(mut t, q, s, true, false); q.k = keep }; continue }
+                if start + bi + bl <= d.len() && start + di + dl <= d.len() { b.dib(mut t, q, d.view_of()[start + bi..start + bi + bl], d.view_of()[start + di..start + di + dl], x, y, w, h, rop) }
+            },
+            83 | 84 => {
+                let (c, off, opt, dxo) = (low(d, a + 36, 4), low(d, a + 40, 4), low(d, a + 44, 4), low(d, a + 64, 4))
+                let start = a - 8
+                if c > 0 && c < 20000 && start + off + c * (if kind == 84 { 2 } else { 1 }) <= d.len() {
+                    let v: Vec<u32> = [if kind == 84 { low(d, start + off + 2 * i, 2) } else { d[start + off + i].to_u64() }.to_u32() for i in 0..c]
+                    let steps_: Vec<f64> = if dxo > 0 && start + dxo + 4 * c <= d.len() { [sl(d, start + dxo + (if opt & 0x2000 != 0 { 8 } else { 4 }) * i) for i in 0..c] } else { [] }
+                    if opt & 2 != 0 { let s = oblong(sl(d, a + 48), sl(d, a + 52), sl(d, a + 56) - sl(d, a + 48), sl(d, a + 60) - sl(d, a + 52)); b.paper(mut t, mut q, s) }
+                    b.write_meta(mut t, mut q, v, steps_, sl(d, a + 28), sl(d, a + 32), opt & 0x10 != 0)
+                }
+            },
+            _ => (),
+        }
+        if q.tools.len() > 4000 { break }
+    }
+}
+
+fn font_tool(d: [u8], a: u64, wide: bool) -> Tool {
+    let z = Tool.new(3)
+    let (h, turn, weight, i) = if wide { (sl(d, a), sl(d, a + 8), low(d, a + 16, 4), a + 20) } else { (ss(d, a), ss(d, a + 4), low(d, a + 8, 2), a + 10) }
+    z.size = if h < 0.0 { -h } else if h > 0.0 { h * 0.84 } else { 12.0 }
+    z.turn = turn / 10.0
+    z.bold = weight >= 600
+    if i + 8 > d.len() { return z }
+    z.slant = d[i] != 0
+    z.line = (if d[i + 1] != 0 { vein.UNDER } else { 0 }) | (if d[i + 2] != 0 { vein.STRIKE } else { 0 })
+    z.sign = d[i + 3] == 2
+    let o = std.bytes.Bytes.new()
+    let k = i + 8
+    for j in 0..32u64 { let c = if wide { low(d, k + 2 * j, 2) } else { if k + j < d.len() { d[k + j].to_u64() } else { 0 } }; if c == 0 { break }; let _ = o.push_scalar(c.to_u32()) }
+    z.name = text(o.view_of())
+    z
+}
+
+fn Book.nick(mut b: Book, mut q: Sketch, x0: f64, y0: f64, x1: f64, y1: f64) { b.nick_shape(mut q, oblong(x0, y0, x1 - x0, y1 - y0), false) }
+
+/// Lets nothing through outside a shape.
+fn Book.nick_shape(mut b: Book, mut q: Sketch, move s: Shape, fresh: bool) {
+    let was = b.g
+    b.g.m = q.m()
+    if !fresh { b.g.box = q.k.box; b.g.mask = q.k.mask }
+    b.shape = s
+    b.clip(q.k.odd)
+    b.shape = Shape.new()
+    q.k.box = b.g.box
+    q.k.mask = b.g.mask
+    b.g = was
+}
+
+fn Book.nick_boxes(mut b: Book, mut q: Sketch, d: Vec<u8>, at: u64, n: u64, fresh: bool) {
+    // Regions are in dots, not in the numbers of the orders.
+    let s = Shape.new()
+    for i in 0..n { let a = at + 16 * i; if a + 16 > d.len() { break }; let (x0, y0, x1, y1) = (sl(d, a), sl(d, a + 4), sl(d, a + 8), sl(d, a + 12)); s.go(x0, y0); s.line(x1, y0); s.line(x1, y1); s.line(x0, y1); s.close() }
+    if s.ops.len() == 0 { return }
+    let was = b.g
+    b.g.m = q.base
+    if !fresh { b.g.box = q.k.box; b.g.mask = q.k.mask }
+    b.shape = s
+    b.clip(false)
+    b.shape = Shape.new()
+    q.k.box = b.g.box
+    q.k.mask = b.g.mask
+    b.g = was
+}
+
+/// Fills and outlines with the brush and pen in hand.
+fn Book.ink_shape(mut b: Book, mut t: vein.Fonts, q: Sketch, move s: Shape, fill: bool, line: bool) needs { std.sys.Fs } {
+    if q.on { return }
+    let was = b.g
+    b.g.m = q.m()
+    b.g.box = q.k.box
+    b.g.mask = q.k.mask
+    b.shape = s
+    let (pen, brush) = (q.k.pen, q.k.brush)
+    if fill && !q.tools[brush].none { b.g.fill = q.tools[brush].ink; b.fill(mut t, q.k.odd) }
+    if line && !q.tools[pen].none {
+        b.g.line = q.tools[pen].ink
+        b.g.w = std.f64.max(q.tools[pen].w, 0.0)
+        let k = std.f64.sqrt(std.f64.abs(b.g.m[0] * b.g.m[3] - b.g.m[1] * b.g.m[2]))
+        if b.g.w * k < 0.7 && k > 0.0 { b.g.w = 0.7 / k }
+        b.g.cap = 1
+        b.g.join = 1
+        b.g.dash = 0
+        if q.tools[pen].dash > 0 { let u = std.f64.max(b.g.w, 1.0 / std.f64.max(k, 1.0e-9)); b.dashes.push(match q.tools[pen].dash { 1 => [6.0 * u, 3.0 * u], 2 => [u, 2.0 * u], 3 => [6.0 * u, 3.0 * u, u, 3.0 * u], _ => [6.0 * u, 3.0 * u, u, 3.0 * u, u, 3.0 * u] }); b.g.dash = b.dashes.len() - 1; b.g.cap = 0 }
+        b.stroke(mut t)
+    }
+    b.shape = Shape.new()
+    b.g = was
+}
+
+/// Fills with the background colour.
+fn Book.paper(mut b: Book, mut t: vein.Fonts, mut q: Sketch, move s: Shape) needs { std.sys.Fs } {
+    let z = Tool.new(2)
+    z.ink = q.k.back
+    q.tools.push(z)
+    let keep = q.k
+    q.k.brush = q.tools.len() - 1
+    b.ink_shape(mut t, q, s, true, false)
+    q.k = keep
+    q.tools.truncate(q.tools.len() - 1)
+}
+
+fn dot_at(d: [u8], at: u64, i: u64, short: bool) -> (f64, f64) { if short { (ss(d, at + 4 * i), ss(d, at + 4 * i + 2)) } else { (sl(d, at + 8 * i), sl(d, at + 8 * i + 4)) } }
+
+/// Runs of points: 0 curves, 1 a closed shape, 2 a line, 3 curves onward, 4 a line onward.
+fn Book.many(mut b: Book, mut t: vein.Fonts, mut q: Sketch, d: Vec<u8>, how: u8, at: u64, n: u64, short: bool) needs { std.sys.Fs } {
+    if n == 0 || at + n * (if short { 4 } else { 8 }) > d.len() { return }
+    let s = if q.on { std.mem.replace(mut q.s, Shape.new()) } else { Shape.new() }
+    let i: u64 = 0
+    if how < 3 { let p = dot_at(d, at, 0, short); s.go(p.0, p.1); i = 1 } else if !q.on { s.go(q.k.x, q.k.y) }
+    if how == 0 || how == 3 { while i + 2 < n { let (p, r, e) = (dot_at(d, at, i, short), dot_at(d, at, i + 1, short), dot_at(d, at, i + 2, short)); s.curve(p.0, p.1, r.0, r.1, e.0, e.1); i += 3 } } else { while i < n { let p = dot_at(d, at, i, short); s.line(p.0, p.1); i += 1 } }
+    if how == 1 { s.close() }
+    if how >= 3 { let e = dot_at(d, at, n - 1, short); q.k.x = e.0; q.k.y = e.1 }
+    if q.on { q.s = s } else { b.ink_shape(mut t, q, s, how == 1, true) }
+}
+
+fn Book.sets(mut b: Book, mut t: vein.Fonts, q: Sketch, d: Vec<u8>, at0: u64, counts: Vec<u64>, short: bool, shut: bool) needs { std.sys.Fs } {
+    let s = Shape.new()
+    let at = at0
+    for n in counts {
+        let size = n * (if short { 4 } else { 8 })
+        if n == 0 || n > 1000000 || at + size > d.len() { break }
+        for i in 0..n { let p = dot_at(d, at, i, short); if i == 0 { s.go(p.0, p.1) } else { s.line(p.0, p.1) } }
+        if shut { s.close() }
+        at += size
+    }
+    if s.ops.len() > 0 { b.ink_shape(mut t, q, s, shut, true) }
+}
+
+/// 0 a rectangle, 1 an oval, 2 rounded corners, 3 an arc, 4 a chord, 5 a slice, 6 an arc onward.
+fn Book.round(mut b: Book, mut t: vein.Fonts, mut q: Sketch, how: u8, x0: f64, y0: f64, x1: f64, y1: f64, cw: f64, ch: f64, ends: [f64; 4]) needs { std.sys.Fs } {
+    let s = Shape.new()
+    let (cx, cy, rx, ry) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0, std.f64.abs(x1 - x0) / 2.0, std.f64.abs(y1 - y0) / 2.0)
+    if how == 0 { s = oblong(x0, y0, x1 - x0, y1 - y0) } else if how == 1 { let (x, y) = (cx + rx, cy); s.go(x, y); s.arc(mut x, mut y, rx, ry, 0.0, TURN); s.close() } else if how == 2 {
+        let (a, c) = (std.f64.min(std.f64.abs(cw) / 2.0, rx), std.f64.min(std.f64.abs(ch) / 2.0, ry))
+        let (l, u, r, e) = (cx - rx, cy - ry, cx + rx, cy + ry)
+        let (x, y) = (l, u + c)
+        s.go(x, y)
+        s.arc(mut x, mut y, a, c, 10800000.0, 5400000.0)
+        x = r - a
+        s.line(x, y)
+        s.arc(mut x, mut y, a, c, 16200000.0, 5400000.0)
+        y = e - c
+        s.line(x, y)
+        s.arc(mut x, mut y, a, c, 0.0, 5400000.0)
+        x = l + a
+        s.line(x, y)
+        s.arc(mut x, mut y, a, c, 5400000.0, 5400000.0)
+        s.close()
+    } else {
+        // Drawn against the clock, from the first ray to the second.
+        let (a, e) = (std.f64.atan2((ends[1] - cy) * rx, (ends[0] - cx) * ry), std.f64.atan2((ends[3] - cy) * rx, (ends[2] - cx) * ry))
+        while e >= a { e -= 2.0 * std.f64.PI }
+        let n = std.num.max(std.f64.ceil((a - e) / 0.1).to_u64(), 2)
+        for i in 0..n + 1 { let v = a + (e - a) * i.to_f64() / n.to_f64(); let (x, y) = (cx + rx * std.f64.cos(v), cy + ry * std.f64.sin(v)); if i == 0 { s.go(x, y) } else { s.line(x, y) } }
+        if how == 5 { s.line(cx, cy) }
+        if how == 4 || how == 5 { s.close() }
+    }
+    if q.on { for o in s.ops { q.s.ops.push(o) }; for v in s.pts { q.s.pts.push(v) }; return }
+    b.ink_shape(mut t, q, s, how != 3 && how != 6, true)
+}
+
+/// A bitmap: its head and colours, then its dots.
+fn Book.dib(mut b: Book, mut t: vein.Fonts, q: Sketch, head: [u8], bits: [u8], x: f64, y: f64, w: f64, h: f64, rop: u64) needs { std.sys.Fs } {
+    if head.len() < 12 || w == 0.0 || h == 0.0 { return }
+    let pack_ = if head.len() >= 40 { low(head, 16, 4) } else { 0 }
+    let f: Vec<u8> = []
+    if pack_ != 4 && pack_ != 5 {
+        f.push('B')
+        f.push('M')
+        for v in [14 + head.len() + bits.len(), 0, 14 + head.len()] { for i in 0..4u64 { f.push(((v >> (8 * i)) & 255).to_u8()) } }
+        for c in head { f.push(c) }
+    }
+    for c in bits { f.push(c) }
+    let img: Option<image.Image> = try { .Some(image.decode(f, image.Caps { max_pixels: 60_000_000 })?) } catch { _ => .None }
+    let .Some(p) = img else { return }
+    let m = times6([w, 0.0, 0.0, -h, x, y + h], q.m())
+    let (iw, ih) = (p.w.to_u64(), p.h.to_u64())
+    let gw = std.num.clamp(std.f64.ceil(std.f64.hypot(m[0], m[1]) - 0.001).to_u64(), 1, 5000)
+    let gh = std.num.clamp(std.f64.ceil(std.f64.hypot(m[2], m[3]) - 0.001).to_u64(), 1, 5000)
+    let (tw, th) = (std.num.min(gw, if iw * 3 < gw { iw } else { gw }), std.num.min(gh, if ih * 3 < gh { ih } else { gh }))
+    let px = p.pixels
+    let deep = if head.len() >= 16 { low(head, 14, 2) } else { 0 }
+    if deep == 32 { let any = false; let i: u64 = 3; while i < px.len() { if px[i] > 0 { any = true; break }; i += 4 }; if !any || rop != 0xCC0020 { i = 3; while i < px.len() { px[i] = 255; i += 4 } } }
+    b.pics.push(Pic { key: 0, w: tw, h: th, px: vein.shrink(px, iw, ih, tw, th) })
+    let was = b.g
+    b.g.box = q.k.box
+    b.g.mask = q.k.mask
+    b.g.mode = match rop { 0x8800C6 => 1, 0xEE0086 => 2, 0x660046 => 10, _ => 0 }
+    let (x0, y0, x1, y1): (f64, f64, f64, f64) = (1.0e18, 1.0e18, -1.0e18, -1.0e18)
+    for k in 0..4u64 { let z = through(m, if k % 2 == 0 { 0.0 } else { 1.0 }, if k < 2 { 0.0 } else { 1.0 }); x0 = std.f64.min(x0, z.0.to_f64()); x1 = std.f64.max(x1, z.0.to_f64()); y0 = std.f64.min(y0, z.1.to_f64()); y1 = std.f64.max(y1, z.1.to_f64()) }
+    let area = vein.Box.new(std.f64.floor(x0).to_i64(), std.f64.floor(y0).to_i64(), std.f64.ceil(x1 - x0).to_i64() + 1, std.f64.ceil(y1 - y0).to_i64() + 1).cut(b.g.box)
+    if !area.empty() && x1 - x0 < 1.0e5 && y1 - y0 < 1.0e5 { b.sample(b.pics.len() - 1, m, area, false) }
+    b.g = was
+    b.pics.truncate(b.pics.len() - 1)
+}
+
+/// Text at a point, each letter where the program that made the picture wanted it.
+fn Book.write_meta(mut b: Book, mut t: vein.Fonts, mut q: Sketch, v: Vec<u32>, steps: Vec<f64>, x0: f64, y0: f64, by_glyph: bool) needs { std.sys.Fs } {
+    if by_glyph { return }
+    let i = q.k.font
+    let (size, name) = (q.tools[i].size, q.tools[i].name.clone())
+    let face = t.guest(name, q.tools[i].bold, q.tools[i].slant)
+    let _ = t.reach(face)
+    let away = t.seat(face) != face
+    let list: Vec<(u8, u64, f64)> = []
+    let whole_: f64 = 0.0
+    for j in 0..v.len() {
+        let c = v[j]
+        if away { c = sign_of(name, c) }
+        let g = t.stand_in(face, c)
+        let adv = size * 0.5
+        if t.faces[g.0.to_u64()] is .Some(f) { adv = f.advance(g.1).to_f64() / f.upem.to_f64() * size }
+        if j < steps.len() { adv = steps[j] }
+        list.push((g.0, g.1, adv))
+        whole_ += adv
+    }
+    let (x, y) = if q.k.align & 1 != 0 { (q.k.x, q.k.y) } else { (x0, y0) }
+    let m = q.m()
+    let e = t.reach(face)
+    let up = if m[0] * m[3] - m[1] * m[2] < 0.0 { -1.0 } else { 1.0 }
+    let drop = match q.k.align & 24 { 24 => 0.0, 8 => -e.1.to_f64() * size, _ => e.0.to_f64() * size } * up
+    let left = match q.k.align & 6 { 6 => -whole_ / 2.0, 2 => -whole_, _ => 0.0 }
+    let (cs, sn) = (std.f64.cos(q.tools[i].turn * std.f64.PI / 180.0), -std.f64.sin(q.tools[i].turn * std.f64.PI / 180.0) * up)
+    // Letters stand up whichever way the numbers run.
+    let n = times6([cs, sn * up, -sn, cs * up, x, y], m)
+    let was = b.g
+    b.g.box = q.k.box
+    b.g.mask = q.k.mask
+    let at = left
+    for g in list { if g.1 > 0 { b.sign(mut t, g.0, g.1.to_u16(), size, at, drop * up, n, q.k.ink, if g.0 == face { t.fake(face) } else { 0 }) }; at += g.2 }
+    if q.tools[i].line & vein.UNDER != 0 { b.bar(mut t, left, drop * up + size * 0.1, whole_, size * 0.06, n, q.k.ink) }
+    b.g = was
+    if q.k.align & 1 != 0 { q.k.x += whole_ }
+}
+
+fn Book.wmf(mut b: Book, mut t: vein.Fonts, d: Vec<u8>, unit: [f64; 6]) needs { std.sys.Fs } {
+    let p: u64 = 0
+    let (l, u, r, e): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    if low(d, 0, 4) == 0x9AC6CDD7 { l = ss(d, 6); u = ss(d, 8); r = ss(d, 10); e = ss(d, 12); p = 22 }
+    p += low(d, p + 2, 2) * 2
+    // Without a frame of its own the first window is the frame.
+    if r == l || e == u {
+        let k = p
+        let (ox, oy): (f64, f64) = (0.0, 0.0)
+        for _ in 0..2000u32 { let n = low(d, k, 4) * 2; if n < 6 || k + n > d.len() { break }; let f = low(d, k + 4, 2); if f == 0x020B { oy = ss(d, k + 6); ox = ss(d, k + 8) }; if f == 0x020C { l = ox; u = oy; e = oy + ss(d, k + 6); r = ox + ss(d, k + 8); break }; k += n }
+    }
+    if r == l || e == u { return }
+    let q = Sketch.new(times6([1.0 / (r - l), 0.0, 0.0, 1.0 / (e - u), -l / (r - l), -u / (e - u)], unit), b.g.box, b.g.mask)
+    // The window is taken as it is: what it says only moves and stretches the frame.
+    q.k.vw = r - l
+    q.k.vh = e - u
+    q.k.vx = l
+    q.k.vy = u
+    q.k.ww = r - l
+    q.k.wh = e - u
+    q.k.wx = l
+    q.k.wy = u
+    let slots: Vec<u64> = []
+    for _ in 0..400000u32 {
+        let n = low(d, p, 4) * 2
+        if n < 6 || p + n > d.len() { break }
+        let f = low(d, p + 4, 2)
+        let a = p + 6
+        let c = (n - 6) / 2
+        p += n
+        if f == 0 { break }
+        match f {
+            0x020B => { q.k.wy = ss(d, a); q.k.wx = ss(d, a + 2) },
+            0x020C => { q.k.wh = ss(d, a); q.k.ww = ss(d, a + 2) },
+            0x0102 => q.k.solid = low(d, a, 2) == 2,
+            0x0106 => q.k.odd = low(d, a, 2) != 2,
+            0x012E => q.k.align = low(d, a, 2),
+            0x0209 => q.k.ink = ink_at(d, a),
+            0x0201 => q.k.back = ink_at(d, a),
+            0x0214 => { q.k.y = ss(d, a); q.k.x = ss(d, a + 2) },
+            0x0213 => { let (y, x) = (ss(d, a), ss(d, a + 2)); let s = Shape.new(); s.go(q.k.x, q.k.y); s.line(x, y); b.ink_shape(mut t, q, s, false, true); q.k.x = x; q.k.y = y },
+            0x001E => if q.kept.len() < 500 { q.kept.push(q.k) },
+            0x0127 => { let by = ss(d, a); let to: u64 = if by < 0.0 { let z = (-by).to_u64(); if z > q.kept.len() { 0 } else { q.kept.len() - z } } else { std.num.max(by.to_u64(), 1) - 1 }; if to < q.kept.len() { q.k = q.kept[to]; q.kept.truncate(to) } },
+            0x0416 => b.nick(mut q, ss(d, a + 6), ss(d, a + 4), ss(d, a + 2), ss(d, a)),
+            0x02FA | 0x02FC | 0x02FB | 0x01F9 | 0x0142 | 0x00F7 | 0x06FF => {
+                let z = Tool.new(match f { 0x02FA => 1, 0x02FB => 3, _ => 2 })
+                if f == 0x02FA { let st = low(d, a, 2) & 15; z.none = st == 5; z.dash = if st >= 1 && st <= 4 { st.to_u8() } else { 0 }; z.w = ss(d, a + 2); z.ink = ink_at(d, a + 6) } else if f == 0x02FC { z.none = low(d, a, 2) == 1; z.ink = ink_at(d, a + 2) } else if f == 0x02FB { z = font_tool(d, a, false) } else { z.ink = 0xFF808080; z.none = f == 0x00F7 || f == 0x06FF }
+                q.tools.push(z)
+                let at = q.tools.len()
+                if slots.find_index({ x => x == 0 }) is .Some(i) { slots[i] = at } else { slots.push(at) }
+            },
+            0x012D => { let i = low(d, a, 2); if i < slots.len() { if slots[i] > 0 { let at = slots[i] - 1; match q.tools[at].kind { 1 => q.k.pen = at, 2 => q.k.brush = at, _ => q.k.font = at } } } },
+            0x01F0 => { let i = low(d, a, 2); if i < slots.len() { slots[i] = 0 } },
+            0x0324 | 0x0325 => { let k = low(d, a, 2); b.many(mut t, mut q, d, if f == 0x0324 { 1 } else { 2 }, a + 2, k, true) },
+            0x0538 => { let k = low(d, a, 2); if k * 2 < n { let v: Vec<u64> = [low(d, a + 2 + 2 * i, 2) for i in 0..k]; b.sets(mut t, q, d, a + 2 + 2 * k, v, true, true) } },
+            0x041B => b.round(mut t, mut q, 0, ss(d, a + 6), ss(d, a + 4), ss(d, a + 2), ss(d, a), 0.0, 0.0, [0.0, 0.0, 0.0, 0.0]),
+            0x0418 => b.round(mut t, mut q, 1, ss(d, a + 6), ss(d, a + 4), ss(d, a + 2), ss(d, a), 0.0, 0.0, [0.0, 0.0, 0.0, 0.0]),
+            0x061C => b.round(mut t, mut q, 2, ss(d, a + 10), ss(d, a + 8), ss(d, a + 6), ss(d, a + 4), ss(d, a + 2), ss(d, a), [0.0, 0.0, 0.0, 0.0]),
+            0x0817 | 0x081A | 0x0830 => b.round(mut t, mut q, match f { 0x0817 => 3, 0x081A => 5, _ => 4 }, ss(d, a + 14), ss(d, a + 12), ss(d, a + 10), ss(d, a + 8), 0.0, 0.0, [ss(d, a + 6), ss(d, a + 4), ss(d, a + 2), ss(d, a)]),
+            0x061D => { let rop = low(d, a, 4); let (h, w, y, x) = (ss(d, a + 4), ss(d, a + 6), ss(d, a + 8), ss(d, a + 10)); if rop == 0xF00021 { b.ink_shape(mut t, q, oblong(x, y, w, h), true, false) } },
+            0x0521 => { let k = low(d, a, 2); let e_ = a + 2 + (k + 1) / 2 * 2; if e_ + 4 <= d.len() && k < 20000 { let v: Vec<u32> = [d[a + 2 + i].to_u32() for i in 0..k]; b.write_meta(mut t, mut q, v, [], ss(d, e_ + 2), ss(d, e_), false) } },
+            0x0A32 => {
+                let (y, x, k, opt) = (ss(d, a), ss(d, a + 2), low(d, a + 4, 2), low(d, a + 6, 2))
+                let at = a + 8
+                if opt & 6 != 0 { if opt & 2 != 0 { let s = oblong(ss(d, at), ss(d, at + 2), ss(d, at + 4) - ss(d, at), ss(d, at + 6) - ss(d, at + 2)); b.paper(mut t, mut q, s) }; at += 8 }
+                if at + k <= d.len() && k < 20000 {
+                    let v: Vec<u32> = [d[at + i].to_u32() for i in 0..k]
+                    let e_ = at + (k + 1) / 2 * 2
+                    let st: Vec<f64> = if e_ + 2 * k <= a + 2 * c { [ss(d, e_ + 2 * i) for i in 0..k] } else { [] }
+                    b.write_meta(mut t, mut q, v, st, x, y, false)
+                }
+            },
+            0x0F43 | 0x0B41 | 0x0940 => {
+                let rop = low(d, a, 4)
+                let (at, h, w, y, x) = match f { 0x0F43 => (a + 22, ss(d, a + 14), ss(d, a + 16), ss(d, a + 18), ss(d, a + 20)), 0x0B41 => (a + 20, ss(d, a + 12), ss(d, a + 14), ss(d, a + 16), ss(d, a + 18)), _ => (a + 16, ss(d, a + 8), ss(d, a + 10), ss(d, a + 12), ss(d, a + 14)) }
+                if at + 40 < a + 2 * c { let hs = low(d, at, 4); let (deep, used) = (low(d, at + 14, 2), low(d, at + 32, 4)); let pal = if deep <= 8 { (if used > 0 { used } else { 1u64 << deep }) * 4 } else if low(d, at + 16, 4) == 3 { 12 } else { 0 }; let z = at + hs + pal; if hs >= 40 && z < a + 2 * c { b.dib(mut t, q, d.view_of()[at..z], d.view_of()[z..a + 2 * c], x, y, w, h, rop) } }
+            },
+            _ => (),
+        }
+        if q.tools.len() > 8000 { break }
+    }
+}
+
+test "numbers kept in old files" {
+    assert real([0x00, 0x00, 0xC0, 0xBF], 0) == -1.5 && sl([0xFF, 0xFF, 0xFF, 0xFF], 0) == -1.0 && ss([0x00, 0x80], 0) == -32768.0
+}

@@ -1,0 +1,665 @@
+/// Formulas. A useful slice of TeX set with the STIX Two Math font: scripts, fractions, roots,
+/// big operators with limits, accents, delimiters that grow, matrices, cases and aligned lines.
+/// Anything unknown is shown as typed, in red, instead of disappearing.
+namespace vein
+
+@derive(Copy)
+pub struct Ink2 { face: u8, gid: u16, size: f32, x: f32, y: f32, bad: bool }
+
+@derive(Copy)
+pub struct Rule { x: f32, y: f32, w: f32, h: f32 }
+
+/// A finished formula: `h` above and `d` below the baseline.
+pub struct Formula { ink: Vec<Ink2>, rules: Vec<Rule>, strokes: Vec<(f32, f32, f32, f32)>, w: f32, h: f32, d: f32 }
+
+pub fn Formula.new() -> Formula { Formula { ink: [], rules: [], strokes: [], w: 0.0, h: 0.0, d: 0.0 } }
+
+/// Puts `b` into `a` at an offset (y up).
+priv fn add(mut a: Formula, b: Formula, x: f32, y: f32) {
+    for g in b.ink { a.ink.push(Ink2 { x: g.x + x, y: g.y + y, ..g }) }
+    for r in b.rules { a.rules.push(Rule { x: r.x + x, y: r.y + y, ..r }) }
+    for s in b.strokes { a.strokes.push((s.0 + x, s.1 + y, s.2 + x, s.3 + y)) }
+    a.w = std.f32.max(a.w, x + b.w)
+    a.h = std.f32.max(a.h, y + b.h)
+    a.d = std.f32.max(a.d, b.d - y)
+}
+
+/// What a symbol does to the space around it.
+priv const ORD: u8 = 0
+priv const BIN: u8 = 1
+priv const REL: u8 = 2
+priv const OPEN: u8 = 3
+priv const CLOSE: u8 = 4
+priv const PUNCT: u8 = 5
+priv const BIG: u8 = 6
+priv const FUNC: u8 = 7
+
+priv struct Atom { box: Formula, kind: u8, limits: bool }
+
+struct Tex { s: Vec<u8>, i: u64, depth: u64, bad: bool }
+
+pub fn formula(mut f: Fonts, tex: str, size: f32, display: bool) -> Formula {
+    let t = Tex { s: std.bytes.of_str(tex), i: 0, depth: 0, bad: false }
+    let b = rows(mut f, mut t, size, display)
+    b
+}
+
+priv fn word(mut f: Fonts, face: u8, size: f32, s: str, bad: bool) -> Formula {
+    let k = f.shape(face, s)
+    let out = Formula.new()
+    if f.shapes.get_view(k) is .Some(sh) {
+        let x: f32 = 0.0
+        for g in sh.ink { out.ink.push(Ink2 { face: g.face, gid: g.gid, size, x: x + g.dx * size, y: g.dy * size, bad }); x += g.adv * size }
+        out.w = x
+    }
+    // Height from the outline itself, so fractions and roots sit close.
+    let (h, d) = extent(mut f, out)
+    out.h = h
+    out.d = d
+    out
+}
+
+priv fn extent(mut f: Fonts, b: Formula) -> (f32, f32) {
+    let (h, d): (f32, f32) = (0.0, 0.0)
+    for g in b.ink {
+        f.path.clear()
+        if !f.ripe(g.face, g.gid.to_u64()) { f.deep = true }
+        if f.faces[g.face.to_u64()] is .Some(x) { x.outline(g.gid.to_u64(), g.size / x.upem, 0.0, 0.0, mut f.path) }
+        for i in 0..f.path.pts.len() / 2 {
+            h = std.f32.max(h, g.y - f.path.pts[2 * i + 1])
+            d = std.f32.max(d, f.path.pts[2 * i + 1] - g.y)
+        }
+    }
+    (h, d)
+}
+
+priv fn peek(t: Tex) -> u8 { if t.i < t.s.len() { t.s[t.i] } else { 0 } }
+
+priv fn skip(mut t: Tex) { while t.i < t.s.len() && (t.s[t.i] == ' ' || t.s[t.i] == '\n' || t.s[t.i] == '\t' || t.s[t.i] == '\r') { t.i += 1 } }
+
+/// A command name after a backslash, without moving.
+priv fn command(t: Tex) -> str {
+    if peek(t) != '\\' { return "" }
+    let e = t.i + 1
+    while e < t.s.len() && ((t.s[e] >= 'a' && t.s[e] <= 'z') || (t.s[e] >= 'A' && t.s[e] <= 'Z')) { e += 1 }
+    if e == t.i + 1 && e < t.s.len() { e += 1 }
+    std.text.from_utf8_lossy(t.s.view_of()[t.i + 1..e])
+}
+
+priv fn take_command(mut t: Tex) -> str {
+    let c = command(t)
+    t.i += 1 + c.len()
+    c
+}
+
+/// Lines split by `\\`, cells by `&`. One line and one cell is the ordinary case.
+priv fn rows(mut f: Fonts, mut t: Tex, size: f32, display: bool) -> Formula {
+    let grid: Vec<Vec<Formula>> = [[]]
+    loop {
+        let b = line(mut f, mut t, size, display)
+        let n = grid.len()
+        grid[n - 1].push(b)
+        skip(mut t)
+        if peek(t) == '&' { t.i += 1; continue }
+        if command(t) == "\\" { t.i += 2; option_skip(mut t); grid.push([]); continue }
+        break
+    }
+    if grid.len() == 1 && grid[0].len() == 1 { return grid[0][0].clone() }
+    lattice(grid, size, if display { 3 } else { 1 }, 0.5)
+}
+
+/// `[2pt]` after a line break.
+priv fn option_skip(mut t: Tex) { if peek(t) == '[' { while t.i < t.s.len() && t.s[t.i] != ']' { t.i += 1 }; t.i += 1 } }
+
+/// `mode`: 0 centred columns, 1 left, 3 right then left, as in `aligned`.
+priv fn lattice(grid: Vec<Vec<Formula>>, size: f32, mode: u8, lead: f32) -> Formula {
+    let out = Formula.new()
+    let cols: Vec<f32> = []
+    for r in grid { for c in 0..r.len() { if c >= cols.len() { cols.push(r[c].w) } else { cols[c] = std.f32.max(cols[c], r[c].w) } } }
+    let y: f32 = 0.0
+    let first = true
+    let last_d: f32 = 0.0
+    for r in grid {
+        if r.len() == 0 || (r.len() == 1 && r[0].w == 0.0 && !first) { continue }
+        let h: f32 = size * 0.7
+        let d: f32 = size * 0.22
+        for b in r { h = std.f32.max(h, b.h); d = std.f32.max(d, b.d) }
+        if !first { y -= last_d + h + size * lead }
+        first = false
+        last_d = d
+        let x: f32 = 0.0
+        for c in 0..r.len() {
+            let free = cols[c] - r[c].w
+            let off: f32 = if mode == 0 { free / 2.0 } else if mode == 1 { 0.0 } else if c % 2 == 0 { free } else { 0.0 }
+            add(mut out, r[c], x + off, y)
+            x += cols[c] + (if mode == 3 { if c % 2 == 0 { size * 0.05 } else { size * 1.6 } } else { size * 0.9 })
+        }
+    }
+    let w: f32 = 0.0
+    for c in 0..cols.len() { w += cols[c] + (if c + 1 < cols.len() { if mode == 3 { if c % 2 == 0 { size * 0.05 } else { size * 1.6 } } else { size * 0.9 } } else { 0.0 }) }
+    out.w = w
+    out.d = std.f32.max(out.d, last_d - y)
+    // Centred on the axis.
+    let mid = (out.h - out.d) / 2.0 - size * 0.25
+    let c = Formula.new()
+    add(mut c, out, 0.0, -mid)
+    c.w = w
+    c
+}
+
+priv fn at_end(t: Tex) -> bool {
+    let c = peek(t)
+    if c == 0 || c == '}' || c == '&' { return true }
+    if c == ']' && t.depth > 1000 { return true }
+    let k = command(t)
+    k == "\\" || k == "right" || k == "end"
+}
+
+priv fn line(mut f: Fonts, mut t: Tex, size: f32, display: bool) -> Formula {
+    let atoms: Vec<Atom> = []
+    t.depth += 1
+    while t.depth < 60 {
+        skip(mut t)
+        if at_end(t) { break }
+        let at = t.i
+        let a = atom(mut f, mut t, size, display)
+        let b = scripts(mut f, mut t, move a, size, display)
+        atoms.push(b)
+        if t.i == at { t.i += 1 }
+    }
+    t.depth -= 1
+    let out = Formula.new()
+    let x: f32 = 0.0
+    let prev = OPEN
+    for i in 0..atoms.len() {
+        let k = atoms[i].kind
+        // A minus with nothing to its left is a sign, not an operation.
+        if k == BIN && (prev == BIN || prev == REL || prev == OPEN || prev == PUNCT || prev == BIG || prev == FUNC) { k = ORD }
+        if i > 0 { x += gap(prev, k) * size }
+        add(mut out, atoms[i].box, x, 0.0)
+        x += atoms[i].box.w
+        out.w = x
+        prev = k
+    }
+    out
+}
+
+priv fn gap(a: u8, b: u8) -> f32 {
+    if a == PUNCT { return 0.17 }
+    if a == OPEN || b == CLOSE || b == PUNCT { return 0.0 }
+    if (a == REL) != (b == REL) { return 0.28 }
+    if a == BIN || b == BIN { return 0.22 }
+    if (a == FUNC || a == BIG) && b != OPEN { return 0.17 }
+    if b == FUNC || b == BIG { return 0.17 }
+    0.0
+}
+
+/// The next `{group}`, command or character.
+priv fn arg(mut f: Fonts, mut t: Tex, size: f32) -> Formula {
+    skip(mut t)
+    if peek(t) == '{' {
+        t.i += 1
+        let b = line(mut f, mut t, size, false)
+        if peek(t) == '}' { t.i += 1 }
+        return b
+    }
+    if at_end(t) { return Formula.new() }
+    atom(mut f, mut t, size, false).box
+}
+
+/// Raw text of a `{group}`.
+priv fn raw(mut t: Tex) -> str {
+    skip(mut t)
+    if peek(t) != '{' { let n = t.i; if t.i < t.s.len() { t.i += 1 }; return std.text.from_utf8_lossy(t.s.view_of()[n..t.i]) }
+    let from = t.i + 1
+    let d: u64 = 0
+    while t.i < t.s.len() {
+        if t.s[t.i] == '\\' { t.i += 2; continue }
+        if t.s[t.i] == '{' { d += 1 }
+        if t.s[t.i] == '}' { d -= 1; if d == 0 { break } }
+        t.i += 1
+    }
+    let e = std.num.min(t.i, t.s.len())
+    t.i = std.num.min(e + 1, t.s.len())
+    std.text.from_utf8_lossy(t.s.view_of()[from..std.num.max(e, from)])
+}
+
+priv fn scripts(mut f: Fonts, mut t: Tex, move a: Atom, size: f32, display: bool) -> Atom {
+    let up: Option<Formula> = .None
+    let dn: Option<Formula> = .None
+    let ss = std.f32.max(size * 0.71, 7.0)
+    let primes: u64 = 0
+    loop {
+        skip(mut t)
+        let c = peek(t)
+        if c == '\'' { primes += 1; t.i += 1; continue }
+        if c == '^' && up is .None { t.i += 1; up = .Some(arg(mut f, mut t, ss)); continue }
+        if c == '_' && dn is .None { t.i += 1; dn = .Some(arg(mut f, mut t, ss)); continue }
+        let k = command(t)
+        if k == "limits" { t.i += 7; a.limits = true; continue }
+        if k == "nolimits" { t.i += 9; a.limits = false; continue }
+        break
+    }
+    if primes > 0 {
+        let p = word(mut f, MATH, ss, std.text.repeat("′", primes), false)
+        let row = Formula.new()
+        add(mut row, p, 0.0, 0.0)
+        if up is .Some(u) { add(mut row, u, p.w, 0.0) }
+        up = .Some(row)
+    }
+    if up is .None && dn is .None { return a }
+    let out = Formula.new()
+    let b = a.box.clone()
+    if a.limits && display {
+        let w = b.w
+        if up is .Some(u) { w = std.f32.max(w, u.w) }
+        if dn is .Some(d) { w = std.f32.max(w, d.w) }
+        add(mut out, b, (w - b.w) / 2.0, 0.0)
+        if up is .Some(u) { add(mut out, u, (w - u.w) / 2.0, b.h + size * 0.14 + u.d) }
+        if dn is .Some(d) { add(mut out, d, (w - d.w) / 2.0, -(b.d + size * 0.14 + d.h)) }
+        out.w = w
+    } else {
+        add(mut out, b, 0.0, 0.0)
+        let lift = std.f32.max(size * 0.38, b.h - size * 0.32)
+        let drop = std.f32.max(size * 0.18, b.d + size * 0.02)
+        if up is .Some(u) { lift = std.f32.max(lift, u.d + size * 0.12) }
+        if dn is .Some(d) {
+            drop = std.f32.max(drop, d.h - size * 0.36)
+            if up is .Some(u) { let clear = (lift - u.d) - (d.h - drop); if clear < size * 0.16 { drop += size * 0.16 - clear } }
+        }
+        // An integral leans, so its lower limit tucks in.
+        let tuck: f32 = if a.kind == BIG && !a.limits { size * 0.3 } else { 0.0 }
+        if up is .Some(u) { add(mut out, u, b.w + size * 0.04, lift) }
+        if dn is .Some(d) { add(mut out, d, b.w + size * 0.02 - tuck, -drop) }
+    }
+    out.w += size * 0.03
+    Atom { box: out, kind: a.kind, limits: false }
+}
+
+priv fn plain(box: Formula, kind: u8) -> Atom { Atom { box: box.clone(), kind, limits: false } }
+
+priv fn atom(mut f: Fonts, mut t: Tex, size: f32, display: bool) -> Atom {
+    let c = peek(t)
+    if c == '{' {
+        t.i += 1
+        let b = line(mut f, mut t, size, display)
+        if peek(t) == '}' { t.i += 1 }
+        return plain(b, ORD)
+    }
+    if c == '\\' { return named(mut f, mut t, size, display) }
+    if c == '^' || c == '_' { return plain(Formula.new(), ORD) }
+    if c == '~' { t.i += 1; return space(size * 0.28) }
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { t.i += 1; return plain(word(mut f, MATH, size, letter(c, 0), false), ORD) }
+    if c >= '0' && c <= '9' || c == '.' {
+        let from = t.i
+        while t.i < t.s.len() && ((t.s[t.i] >= '0' && t.s[t.i] <= '9') || t.s[t.i] == '.') { t.i += 1 }
+        return plain(word(mut f, MATH, size, std.text.from_utf8_lossy(t.s.view_of()[from..t.i]), false), ORD)
+    }
+    let e = t.i + 1
+    while e < t.s.len() && t.s[e] >= 128 && t.s[e] < 192 { e += 1 }
+    let s = std.text.from_utf8_lossy(t.s.view_of()[t.i..e])
+    t.i = e
+    let (shown, kind): (str, u8) = match s {
+        "-" => ("−", BIN), "+" => ("+", BIN), "*" => ("∗", BIN), "/" => ("/", ORD), "=" => ("=", REL), "<" => ("<", REL), ">" => (">", REL), ":" => (":", REL),
+        "(" => ("(", OPEN), "[" => ("[", OPEN), ")" => (")", CLOSE), "]" => ("]", CLOSE), "," => (",", PUNCT), ";" => (";", PUNCT), "|" => ("|", ORD), "!" => ("!", CLOSE),
+        _ => (s.clone(), ORD),
+    }
+    plain(word(mut f, MATH, size, shown, false), kind)
+}
+
+priv fn space(w: f32) -> Atom { plain(Formula { w, ..Formula.new() }, ORD) }
+
+/// A letter in one of the mathematical alphabets: 0 italic, 1 bold, 2 blackboard, 3 script,
+/// 4 fraktur, 5 upright, 6 bold italic.
+priv fn letter(c: u8, style: u8) -> str {
+    let up = c >= 'A' && c <= 'Z'
+    let n: u32 = if up { (c - 'A').to_u32() } else { (c - 'a').to_u32() }
+    if style == 0 && c == 'h' { return "ℎ" }
+    if style == 2 { match c { 'C' => return "ℂ", 'H' => return "ℍ", 'N' => return "ℕ", 'P' => return "ℙ", 'Q' => return "ℚ", 'R' => return "ℝ", 'Z' => return "ℤ", _ => () } }
+    if style == 3 { match c { 'B' => return "ℬ", 'E' => return "ℰ", 'F' => return "ℱ", 'H' => return "ℋ", 'I' => return "ℐ", 'L' => return "ℒ", 'M' => return "ℳ", 'R' => return "ℛ", 'e' => return "ℯ", 'g' => return "ℊ", 'o' => return "ℴ", _ => () } }
+    if style == 4 { match c { 'C' => return "ℭ", 'H' => return "ℌ", 'I' => return "ℑ", 'R' => return "ℜ", 'Z' => return "ℨ", _ => () } }
+    let base: u32 = match style { 0 => 0x1D434, 1 => 0x1D400, 2 => 0x1D538, 3 => 0x1D49C, 4 => 0x1D504, 6 => 0x1D468, _ => 0 }
+    if base == 0 { return std.text.from_utf8_lossy([c]) }
+    std.text.from_scalar(base + n + if up { 0 } else { 26 })
+}
+
+priv fn styled(s: str, style: u8) -> str {
+    let o: str = ""
+    for ch in s.chars() {
+        let c: u32 = ch
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { o.push(letter(c.to_u8(), style)) } else if c != ' ' && c != '{' && c != '}' { o.push(std.text.from_scalar(c)) }
+    }
+    o
+}
+
+priv fn big(mut f: Fonts, size: f32, display: bool, s: str, limits: bool) -> Atom {
+    let k: f32 = if display { 1.5 } else { 1.12 }
+    let b = word(mut f, MATH, size * k, s, false)
+    // Hung on the axis of the line.
+    let c = Formula.new()
+    let y = size * 0.25 - (b.h - b.d) / 2.0
+    add(mut c, b, 0.0, y)
+    c.w = b.w
+    Atom { box: c, kind: BIG, limits }
+}
+
+/// A delimiter stretched to cover `h` above and `d` below the baseline.
+priv fn fence(mut f: Fonts, size: f32, s: str, h: f32, d: f32) -> Formula {
+    if s.is_empty() || s == "." { return Formula { w: size * 0.08, ..Formula.new() } }
+    let one = word(mut f, MATH, size, s, false)
+    let half = std.f32.max(h - size * 0.25, d + size * 0.25) + size * 0.04
+    let want = half * 2.0
+    let have = one.h + one.d
+    if want <= have * 1.12 { return one }
+    let out = Formula.new()
+    let top = size * 0.25 + half
+    let bot = size * 0.25 - half
+    // Straight fences are ruled; curved ones are the glyph, enlarged.
+    if s == "|" { out.rules.push(Rule { x: size * 0.1, y: top, w: size * 0.055, h: want }); out.w = size * 0.26 } else if s == "‖" {
+        out.rules.push(Rule { x: size * 0.08, y: top, w: size * 0.055, h: want })
+        out.rules.push(Rule { x: size * 0.25, y: top, w: size * 0.055, h: want })
+        out.w = size * 0.4
+    } else if s == "[" || s == "]" || s == "⌊" || s == "⌋" || s == "⌈" || s == "⌉" {
+        let left = s == "[" || s == "⌊" || s == "⌈"
+        let x = if left { size * 0.1 } else { size * 0.24 }
+        let th = size * 0.055
+        out.rules.push(Rule { x, y: top, w: th, h: want })
+        let sx = if left { x } else { x - size * 0.14 }
+        if s != "⌊" && s != "⌋" { out.rules.push(Rule { x: sx, y: top, w: size * 0.14 + th, h: th }) }
+        if s != "⌈" && s != "⌉" { out.rules.push(Rule { x: sx, y: bot + th, w: size * 0.14 + th, h: th }) }
+        out.w = size * 0.36
+    } else {
+        let k = std.f32.min(want / have, 5.0)
+        let b = word(mut f, MATH, size * k, s, false)
+        add(mut out, b, 0.0, size * 0.25 - (b.h - b.d) / 2.0)
+        out.w = b.w * 0.9
+    }
+    out.h = std.f32.max(out.h, top)
+    out.d = std.f32.max(out.d, -bot)
+    out
+}
+
+priv fn delimiter(mut t: Tex) -> str {
+    skip(mut t)
+    if peek(t) == '\\' {
+        let c = take_command(mut t)
+        return match c { "{" | "lbrace" => "{", "}" | "rbrace" => "}", "|" | "Vert" | "lVert" | "rVert" => "‖", "vert" | "lvert" | "rvert" => "|", "langle" => "⟨", "rangle" => "⟩", "lfloor" => "⌊", "rfloor" => "⌋", "lceil" => "⌈", "rceil" => "⌉", _ => "" }
+    }
+    let c = peek(t)
+    if t.i < t.s.len() { t.i += 1 }
+    match c { '(' => "(", ')' => ")", '[' => "[", ']' => "]", '|' => "|", '<' => "⟨", '>' => "⟩", '/' => "/", _ => "" }
+}
+
+priv fn fraction(a: Formula, b: Formula, size: f32, bar: bool) -> Formula {
+    let out = Formula.new()
+    let w = std.f32.max(a.w, b.w) + size * 0.2
+    let axis = size * 0.25
+    let th = std.f32.max(size * 0.05, 1.0)
+    add(mut out, a, (w - a.w) / 2.0, axis + size * 0.16 + a.d)
+    add(mut out, b, (w - b.w) / 2.0, axis - size * 0.16 - b.h)
+    if bar { out.rules.push(Rule { x: 0.0, y: axis + th / 2.0, w, h: th }) }
+    out.w = w
+    out
+}
+
+priv fn root(mut f: Fonts, b: Formula, n: Option<Formula>, size: f32) -> Formula {
+    let out = Formula.new()
+    let th = std.f32.max(size * 0.05, 1.0)
+    let top = b.h + size * 0.14
+    let bot = -b.d - size * 0.04
+    let lead: f32 = if n is .Some(x) { std.f32.max(x.w - size * 0.25, 0.0) } else { 0.0 }
+    let x = lead
+    let hh = top - bot
+    out.strokes.push((x, bot + hh * 0.42, x + size * 0.14, bot + hh * 0.5))
+    out.strokes.push((x + size * 0.14, bot + hh * 0.5, x + size * 0.34, bot))
+    out.strokes.push((x + size * 0.34, bot, x + size * 0.58, top))
+    out.rules.push(Rule { x: x + size * 0.56, y: top + th / 2.0, w: b.w + size * 0.14, h: th })
+    add(mut out, b, x + size * 0.62, 0.0)
+    if n is .Some(q) { add(mut out, q, 0.0, bot + hh * 0.58 + q.d) }
+    out.h = std.f32.max(out.h, top + th + size * 0.06)
+    out.d = std.f32.max(out.d, -bot)
+    out.w = x + size * 0.72 + b.w
+    out
+}
+
+priv fn accent(mut f: Fonts, b: Formula, mark: str, size: f32) -> Formula {
+    let out = Formula.new()
+    add(mut out, b, 0.0, 0.0)
+    out.w = b.w
+    if mark == "bar" || mark == "under" {
+        let th = std.f32.max(size * 0.05, 1.0)
+        let y = if mark == "bar" { b.h + size * 0.12 } else { -b.d - size * 0.1 }
+        out.rules.push(Rule { x: size * 0.03, y, w: b.w - size * 0.06, h: th })
+        out.h = std.f32.max(out.h, y)
+        out.d = std.f32.max(out.d, th - y)
+        return out
+    }
+    let m = word(mut f, MATH, size, mark, false)
+    let (x0, x1): (f32, f32) = (1.0e9, -1.0e9)
+    f.path.clear()
+    for g in m.ink { if f.faces[g.face.to_u64()] is .Some(x) { x.outline(g.gid.to_u64(), g.size / x.upem, g.x, 0.0, mut f.path) } }
+    for i in 0..f.path.pts.len() / 2 { x0 = std.f32.min(x0, f.path.pts[2 * i]); x1 = std.f32.max(x1, f.path.pts[2 * i]) }
+    if x1 > x0 { let w = out.w; add(mut out, m, b.w / 2.0 + size * 0.04 - (x0 + x1) / 2.0, std.f32.max(b.h - size * 0.45, 0.0)); out.w = w }
+    out
+}
+
+/// Text inside a formula keeps its spaces and uses the page's own font.
+priv fn prose(mut f: Fonts, s: str, size: f32, face: u8) -> Formula {
+    let t = lay(mut f, s, [Span.text(0, s.len(), Sty.new(face, size, 0xFF000000))], How { wrap: false, ..How.new(1.0e6) })
+    let out = Formula.new()
+    let x: f32 = 0.0
+    for p in t.pieces { x = std.f32.max(x, p.x + p.w) }
+    for g in t.ink { out.ink.push(Ink2 { face: g.face, gid: g.gid, size, x: g.x, y: -g.y, bad: false }) }
+    let (h, d) = extent(mut f, out)
+    out.w = x
+    out.h = h
+    out.d = d
+    out
+}
+
+priv fn named(mut f: Fonts, mut t: Tex, size: f32, display: bool) -> Atom {
+    let c = take_command(mut t)
+    match c {
+        "frac" | "dfrac" | "tfrac" | "cfrac" => {
+            let s = if (display && c != "tfrac") || c == "dfrac" { size * 0.92 } else { std.f32.max(size * 0.72, 8.0) }
+            let a = arg(mut f, mut t, s)
+            let b = arg(mut f, mut t, s)
+            return plain(fraction(a, b, size, true), ORD)
+        },
+        "binom" | "dbinom" | "tbinom" => {
+            let s = std.f32.max(size * 0.8, 8.0)
+            let a = arg(mut f, mut t, s)
+            let b = arg(mut f, mut t, s)
+            let m = fraction(a, b, size, false)
+            return plain(wrap(mut f, size, "(", m, ")"), ORD)
+        },
+        "sqrt" => {
+            skip(mut t)
+            let n: Option<Formula> = .None
+            if peek(t) == '[' {
+                t.i += 1
+                let from = t.i
+                while t.i < t.s.len() && t.s[t.i] != ']' { t.i += 1 }
+                let sub = std.text.from_utf8_lossy(t.s.view_of()[from..t.i])
+                t.i = std.num.min(t.i + 1, t.s.len())
+                n = .Some(formula(mut f, sub, size * 0.55, false))
+            }
+            let b = arg(mut f, mut t, size)
+            return plain(root(mut f, b, n, size), ORD)
+        },
+        "text" | "textrm" | "mbox" | "textnormal" => { let s = raw(mut t); return plain(prose(mut f, s, size * 0.95, SOFT), ORD) },
+        "textbf" => { let s = raw(mut t); return plain(prose(mut f, s, size * 0.95, SOFT_BOLD), ORD) },
+        "textit" | "emph" => { let s = raw(mut t); return plain(prose(mut f, s, size * 0.95, SOFT_ITALIC), ORD) },
+        "mathrm" | "operatorname" | "mathsf" | "mathtt" | "rm" => { let s = raw(mut t); return plain(word(mut f, MATH, size, styled(s, 5), false), if c == "operatorname" { FUNC } else { ORD }) },
+        "mathbf" | "bf" => { let s = raw(mut t); return plain(word(mut f, MATH, size, styled(s, 1), false), ORD) },
+        "boldsymbol" | "bm" => { let s = raw(mut t); return if s.starts_with("\\") { plain(formula(mut f, s, size, false), ORD) } else { plain(word(mut f, MATH, size, styled(s, 6), false), ORD) } },
+        "mathbb" => { let s = raw(mut t); return plain(word(mut f, MATH, size, styled(s, 2), false), ORD) },
+        "mathcal" | "mathscr" => { let s = raw(mut t); return plain(word(mut f, MATH, size, styled(s, 3), false), ORD) },
+        "mathfrak" => { let s = raw(mut t); return plain(word(mut f, MATH, size, styled(s, 4), false), ORD) },
+        "mathit" => { let s = raw(mut t); return plain(word(mut f, MATH, size, styled(s, 0), false), ORD) },
+        "hat" | "widehat" => { let b = arg(mut f, mut t, size); return plain(accent(mut f, b, "\u{302}", size), ORD) },
+        "tilde" | "widetilde" => { let b = arg(mut f, mut t, size); return plain(accent(mut f, b, "\u{303}", size), ORD) },
+        "vec" => { let b = arg(mut f, mut t, size); return plain(accent(mut f, b, "\u{20D7}", size), ORD) },
+        "dot" => { let b = arg(mut f, mut t, size); return plain(accent(mut f, b, "\u{307}", size), ORD) },
+        "ddot" => { let b = arg(mut f, mut t, size); return plain(accent(mut f, b, "\u{308}", size), ORD) },
+        "bar" | "overline" => { let b = arg(mut f, mut t, size); return plain(accent(mut f, b, "bar", size), ORD) },
+        "underline" => { let b = arg(mut f, mut t, size); return plain(accent(mut f, b, "under", size), ORD) },
+        "left" => {
+            let l = delimiter(mut t)
+            let b = rows(mut f, mut t, size, display)
+            let r: str = ""
+            if command(t) == "right" { t.i += 6; r = delimiter(mut t) }
+            return plain(wrap(mut f, size, l, b, r), ORD)
+        },
+        "big" | "Big" | "bigg" | "Bigg" | "bigl" | "bigr" | "Bigl" | "Bigr" | "biggl" | "biggr" => {
+            let d = delimiter(mut t)
+            let k: f32 = if c.starts_with("bigg") || c.starts_with("Bigg") { 1.1 } else { 0.72 }
+            return plain(fence(mut f, size, d, size * (0.25 + k), size * (k - 0.25)), if c.ends_with("r") { CLOSE } else { OPEN })
+        },
+        "begin" => return environment(mut f, mut t, size, display),
+        "sum" => return big(mut f, size, display, "∑", true),
+        "prod" => return big(mut f, size, display, "∏", true),
+        "coprod" => return big(mut f, size, display, "∐", true),
+        "bigcup" => return big(mut f, size, display, "⋃", true),
+        "bigcap" => return big(mut f, size, display, "⋂", true),
+        "bigoplus" => return big(mut f, size, display, "⨁", true),
+        "bigotimes" => return big(mut f, size, display, "⨂", true),
+        "bigvee" => return big(mut f, size, display, "⋁", true),
+        "bigwedge" => return big(mut f, size, display, "⋀", true),
+        "int" => return big(mut f, size * 1.15, display, "∫", false),
+        "iint" => return big(mut f, size * 1.15, display, "∬", false),
+        "iiint" => return big(mut f, size * 1.15, display, "∭", false),
+        "oint" => return big(mut f, size * 1.15, display, "∮", false),
+        "lim" | "max" | "min" | "sup" | "inf" | "limsup" | "liminf" | "argmax" | "argmin" | "det" | "gcd" | "Pr" => {
+            let s = match c { "limsup" => "lim sup", "liminf" => "lim inf", "argmax" => "arg max", "argmin" => "arg min", _ => c.clone() }
+            let parts = s.split(" ")
+            let b = Formula.new()
+            for p in parts { let w = word(mut f, MATH, size, p, false); let x = if b.w > 0.0 { b.w + size * 0.17 } else { 0.0 }; add(mut b, w, x, 0.0) }
+            return Atom { box: b, kind: FUNC, limits: true }
+        },
+        "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "sinh" | "cosh" | "tanh" | "arcsin" | "arccos" | "arctan" | "log" | "ln" | "lg" | "exp" | "arg" | "deg" | "dim" | "hom" | "ker" => return plain(word(mut f, MATH, size, c, false), FUNC),
+        "quad" => return space(size),
+        "qquad" => return space(size * 2.0),
+        "," | "thinspace" => return space(size * 0.17),
+        ":" | "medspace" | ">" => return space(size * 0.22),
+        ";" | "thickspace" => return space(size * 0.28),
+        " " => return space(size * 0.28),
+        "!" => return space(-size * 0.17),
+        "displaystyle" | "textstyle" | "scriptstyle" | "nonumber" | "notag" | "limits" | "nolimits" | "middle" | "centering" => return plain(Formula.new(), ORD),
+        "label" | "tag" | "color" => { let _ = raw(mut t); return plain(Formula.new(), ORD) },
+        "not" => {
+            skip(mut t)
+            let b = atom(mut f, mut t, size, display)
+            let m = Formula.new()
+            add(mut m, b.box, 0.0, 0.0)
+            m.strokes.push((b.box.w * 0.25, -size * 0.12, b.box.w * 0.75, size * 0.62))
+            m.w = b.box.w
+            return Atom { box: m, kind: b.kind, limits: false }
+        },
+        "overset" | "stackrel" => {
+            let top = arg(mut f, mut t, size * 0.71)
+            let b = arg(mut f, mut t, size)
+            let m = Formula.new()
+            let w = std.f32.max(top.w, b.w)
+            add(mut m, b, (w - b.w) / 2.0, 0.0)
+            add(mut m, top, (w - top.w) / 2.0, b.h + size * 0.1 + top.d)
+            return plain(m, REL)
+        },
+        "underset" => {
+            let low = arg(mut f, mut t, size * 0.71)
+            let b = arg(mut f, mut t, size)
+            let m = Formula.new()
+            let w = std.f32.max(low.w, b.w)
+            add(mut m, b, (w - b.w) / 2.0, 0.0)
+            add(mut m, low, (w - low.w) / 2.0, -(b.d + size * 0.1 + low.h))
+            return plain(m, REL)
+        },
+        "boxed" => {
+            let b = arg(mut f, mut t, size)
+            let m = Formula.new()
+            let p = size * 0.25
+            add(mut m, b, p, 0.0)
+            let (tp, bt, w) = (b.h + p, -b.d - p, b.w + 2.0 * p)
+            m.rules.push(Rule { x: 0.0, y: tp, w, h: 1.0 })
+            m.rules.push(Rule { x: 0.0, y: bt + 1.0, w, h: 1.0 })
+            m.rules.push(Rule { x: 0.0, y: tp, w: 1.0, h: tp - bt })
+            m.rules.push(Rule { x: w - 1.0, y: tp, w: 1.0, h: tp - bt })
+            m.w = w
+            m.h = tp
+            m.d = -bt
+            return plain(m, ORD)
+        },
+        _ => (),
+    }
+    for x in SYMBOLS { if x.0 == c { return plain(word(mut f, MATH, size, x.1, false), x.2) } }
+    t.bad = true
+    plain(word(mut f, MONO, size * 0.8, "\\$c", true), ORD)
+}
+
+priv fn wrap(mut f: Fonts, size: f32, l: str, b: Formula, r: str) -> Formula {
+    let out = Formula.new()
+    let a = fence(mut f, size, l, b.h, b.d)
+    let z = fence(mut f, size, r, b.h, b.d)
+    add(mut out, a, 0.0, 0.0)
+    add(mut out, b, a.w, 0.0)
+    add(mut out, z, a.w + b.w, 0.0)
+    out.w = a.w + b.w + z.w
+    out
+}
+
+priv fn environment(mut f: Fonts, mut t: Tex, size: f32, display: bool) -> Atom {
+    let name = raw(mut t).replace("*", "")
+    if name == "array" || name == "alignedat" { let _ = raw(mut t) }
+    let grid: Vec<Vec<Formula>> = [[]]
+    let big_cells = name == "aligned" || name == "align" || name == "gathered" || name == "gather" || name == "equation" || name == "split"
+    t.depth += 1
+    while t.depth < 60 {
+        let b = line(mut f, mut t, if name == "smallmatrix" { size * 0.7 } else { size }, big_cells && display)
+        let n = grid.len()
+        grid[n - 1].push(b)
+        skip(mut t)
+        if peek(t) == '&' { t.i += 1; continue }
+        if command(t) == "\\" { t.i += 2; option_skip(mut t); grid.push([]); continue }
+        break
+    }
+    t.depth -= 1
+    if command(t) == "end" { t.i += 4; let _ = raw(mut t) }
+    let b = lattice(grid, size, match name { "cases" => 1, "aligned" | "align" | "split" | "alignedat" => 3, _ => 0 }, if big_cells { 0.45 } else { 0.32 })
+    let (l, r): (str, str) = match name { "pmatrix" => ("(", ")"), "bmatrix" => ("[", "]"), "Bmatrix" => ("{", "}"), "vmatrix" => ("|", "|"), "Vmatrix" => ("‖", "‖"), "cases" => ("{", ""), _ => ("", "") }
+    if l.is_empty() && r.is_empty() { return plain(b, ORD) }
+    plain(wrap(mut f, size, l, b, r), ORD)
+}
+
+priv const SYMBOLS: [(str, str, u8); 164] = [
+    ("alpha", "𝛼", 0), ("beta", "𝛽", 0), ("gamma", "𝛾", 0), ("delta", "𝛿", 0), ("epsilon", "𝜖", 0), ("varepsilon", "𝜀", 0), ("zeta", "𝜁", 0), ("eta", "𝜂", 0), ("theta", "𝜃", 0), ("vartheta", "𝜗", 0), ("iota", "𝜄", 0), ("kappa", "𝜅", 0),
+    ("lambda", "𝜆", 0), ("mu", "𝜇", 0), ("nu", "𝜈", 0), ("xi", "𝜉", 0), ("pi", "𝜋", 0), ("varpi", "𝜛", 0), ("rho", "𝜌", 0), ("varrho", "𝜚", 0), ("sigma", "𝜎", 0), ("varsigma", "𝜍", 0), ("tau", "𝜏", 0), ("upsilon", "𝜐", 0), ("phi", "𝜙", 0), ("varphi", "𝜑", 0), ("chi", "𝜒", 0), ("psi", "𝜓", 0), ("omega", "𝜔", 0),
+    ("Gamma", "Γ", 0), ("Delta", "Δ", 0), ("Theta", "Θ", 0), ("Lambda", "Λ", 0), ("Xi", "Ξ", 0), ("Pi", "Π", 0), ("Sigma", "Σ", 0), ("Upsilon", "Υ", 0), ("Phi", "Φ", 0), ("Psi", "Ψ", 0), ("Omega", "Ω", 0),
+    ("infty", "∞", 0), ("partial", "𝜕", 0), ("nabla", "∇", 0), ("hbar", "ℏ", 0), ("ell", "ℓ", 0), ("Re", "ℜ", 0), ("Im", "ℑ", 0), ("aleph", "ℵ", 0), ("emptyset", "∅", 0), ("varnothing", "∅", 0), ("forall", "∀", 0), ("exists", "∃", 0), ("nexists", "∄", 0), ("neg", "¬", 0), ("lnot", "¬", 0), ("angle", "∠", 0), ("triangle", "△", 0), ("top", "⊤", 0), ("bot", "⊥", 0), ("degree", "°", 0), ("prime", "′", 0), ("dagger", "†", 1), ("star", "⋆", 1),
+    ("ldots", "…", 0), ("dots", "…", 0), ("cdots", "⋯", 0), ("vdots", "⋮", 0), ("ddots", "⋱", 0), ("checkmark", "✓", 0), ("square", "□", 0), ("blacksquare", "■", 0), ("%", "%", 0), ("$$", "$$", 0), ("#", "#", 0), ("&", "&", 0), ("_", "_", 0), ("backslash", "\\", 0),
+    ("times", "×", 1), ("cdot", "⋅", 1), ("div", "÷", 1), ("pm", "±", 1), ("mp", "∓", 1), ("ast", "∗", 1), ("circ", "∘", 1), ("bullet", "∙", 1), ("oplus", "⊕", 1), ("ominus", "⊖", 1), ("otimes", "⊗", 1), ("odot", "⊙", 1), ("cup", "∪", 1), ("cap", "∩", 1), ("setminus", "∖", 1), ("land", "∧", 1), ("wedge", "∧", 1), ("lor", "∨", 1), ("vee", "∨", 1),
+    ("le", "≤", 2), ("leq", "≤", 2), ("leqslant", "⩽", 2), ("ge", "≥", 2), ("geq", "≥", 2), ("geqslant", "⩾", 2), ("ne", "≠", 2), ("neq", "≠", 2), ("equiv", "≡", 2), ("approx", "≈", 2), ("cong", "≅", 2), ("sim", "∼", 2), ("simeq", "≃", 2), ("propto", "∝", 2), ("ll", "≪", 2), ("gg", "≫", 2), ("in", "∈", 2), ("notin", "∉", 2), ("ni", "∋", 2),
+    ("subset", "⊂", 2), ("supset", "⊃", 2), ("subseteq", "⊆", 2), ("supseteq", "⊇", 2), ("subsetneq", "⊊", 2), ("perp", "⟂", 2), ("parallel", "∥", 2), ("mid", "∣", 2), ("nmid", "∤", 2), ("vdash", "⊢", 2), ("models", "⊨", 2), ("prec", "≺", 2), ("succ", "≻", 2),
+    ("to", "→", 2), ("rightarrow", "→", 2), ("leftarrow", "←", 2), ("gets", "←", 2), ("leftrightarrow", "↔", 2), ("Rightarrow", "⇒", 2), ("Leftarrow", "⇐", 2), ("Leftrightarrow", "⇔", 2), ("implies", "⟹", 2), ("impliedby", "⟸", 2), ("iff", "⟺", 2), ("mapsto", "↦", 2), ("longrightarrow", "⟶", 2), ("longleftarrow", "⟵", 2), ("uparrow", "↑", 2), ("downarrow", "↓", 2), ("hookrightarrow", "↪", 2), ("rightharpoonup", "⇀", 2), ("rightleftharpoons", "⇌", 2),
+    ("{", "{", 3), ("lbrace", "{", 3), ("langle", "⟨", 3), ("lfloor", "⌊", 3), ("lceil", "⌈", 3), ("lvert", "|", 3), ("lVert", "‖", 3), ("}", "}", 4), ("rbrace", "}", 4), ("rangle", "⟩", 4), ("rfloor", "⌋", 4), ("rceil", "⌉", 4), ("rvert", "|", 4), ("rVert", "‖", 4), ("|", "‖", 0), ("vert", "|", 0), ("colon", ":", 5),
+]
+
+/// Records a formula in the display list, its baseline at `x, y`.
+pub fn List.formula(mut l: List, m: Formula, x: f32, y: f32, c: u32) {
+    let i: u64 = 0
+    while i < m.ink.len() {
+        // Glyphs of one size and colour travel together.
+        let j = i
+        let a = l.ink.len()
+        while j < m.ink.len() && m.ink[j].size == m.ink[i].size && m.ink[j].bad == m.ink[i].bad {
+            let g = m.ink[j]
+            l.ink.push(Gl { face: g.face, gid: g.gid, x: (x + g.x) * l.k + l.ox, y: (y - g.y) * l.k + l.oy, at: 0, adv: g.size * l.k })
+            j += 1
+        }
+        let area = around((x - 2.0) * l.k + l.ox, (y - m.h - 4.0) * l.k + l.oy, (m.w + 8.0) * l.k, (m.h + m.d + 8.0) * l.k)
+        let col = if m.ink[i].bad { 0xFFE0483E } else { c }
+        put(mut l, Cmd { op: .Text, clip: l.clip, area, color: col, x: 0.0, y: 0.0, w: m.ink[i].size * l.k, h: 0.0, r: 0.0, a, b: l.ink.len() })
+        i = j
+    }
+    for r in m.rules { l.rect(x + r.x, y - r.y, r.w, r.h, c) }
+    for s in m.strokes { l.line(x + s.0, y - s.1, x + s.2, y - s.3, std.f32.max(m.h * 0.05, 1.1), c) }
+}

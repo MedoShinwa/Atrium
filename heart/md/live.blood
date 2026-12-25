@@ -1,0 +1,516 @@
+/// Live preview: what the editor draws over the plain text. The editor only holds characters;
+/// every decision about what to style, hide or replace is made here, from the text and the
+/// cursor. Marks hide unless the cursor is inside the thing they mark.
+///
+/// Positions are bytes, sorted by start.
+namespace atrium.live
+
+pub enum Act {
+    /// A class (and attributes) on a whole line.
+    Line { cls: str }
+    /// A class on a range; `to` is a link target when there is one.
+    Mark { cls: str, to: str }
+    Hide
+    /// A small thing drawn in place of the range.
+    Inline { kind: str, data: str }
+    /// Whole lines replaced by rendered HTML.
+    Block { html: str }
+}
+
+pub struct Deco { a: u64, b: u64, act: Act }
+
+pub struct Ask {
+    /// Selections, in bytes, sorted.
+    sel: Vec<atrium.txt.Span>
+    /// Bytes to cover; block state is still read from the top.
+    from: u64
+    to: u64
+    source: bool
+    dark: bool
+    focused: bool = true
+}
+
+/// `block` turns the source of a table, callout, formula or embed into HTML.
+pub fn view(text: str, ask: Ask, targets: Map<str, str>, embeds: Map<str, str>) -> Vec<Deco> {
+    let s: [u8] = text
+    let out: Vec<Deco> = []
+    let ls = atrium.txt.lines(s)
+    let i: u64 = 0
+    let body = atrium.md.front_end(s)
+    if body > 0 {
+        while i < ls.len() && ls[i].a < body {
+            if near(ls[i], ask) { line(mut out, ls[i], "fm") }
+            i += 1
+        }
+    }
+    while i < ls.len() {
+        if ls[i].a > ask.to { break }
+        let l = s[ls[i].a..ls[i].b]
+        let at = ls[i].a
+        let p = atrium.md.indent(l)
+        if p.at >= l.len() { i += 1; continue }
+        let q = atrium.scan.strip(l)
+        // Fenced code: painted line by line.
+        if atrium.md.fence_at(l, q) is .Some(f) {
+            let e = i + 1
+            while e < ls.len() {
+                let k = s[ls[e].a..ls[e].b]
+                let z = atrium.scan.strip(k)
+                if z < k.len() && k[z] == f.ch && atrium.md.fence_at(k, z) is .Some(g) { if g.n >= f.n { break } }
+                e += 1
+            }
+            let last = std.num.min(e, ls.len() - 1)
+            let info = atrium.txt.trimmed(l[q + f.n..l.len()])
+            let lang = std.text.ascii_lower_str(info)
+            let whole = atrium.txt.Span { a: at, b: ls[last].b }
+            if lang == "mermaid" && !ask.source && e < ls.len() && !touched(whole, ask) && near(whole, ask) {
+                out.push(Deco { a: whole.a, b: whole.b, act: .Block(html(s, whole, ask, targets, embeds)) })
+                i = last + 1
+                continue
+            }
+            let lx = syntax.start(lang)
+            let spans: Vec<syntax.Span> = []
+            for k in i..last + 1 {
+                let edge = k == i || (k == e)
+                if edge {
+                    if near(ls[k], ask) { line(mut out, ls[k], if k == i { "code c0" } else { "code c1" }) }
+                    continue
+                }
+                let t = atrium.txt.lossy(s[ls[k].a..ls[k].b])
+                spans.clear()
+                syntax.lex_line(mut lx, t, mut spans)
+                if !near(ls[k], ask) { continue }
+                line(mut out, ls[k], "code")
+                for sp in spans {
+                    let c = atrium.md.tone(sp.tone)
+                    if !c.is_empty() && sp.end > sp.start { mark(mut out, ls[k].a + sp.start, ls[k].a + sp.end, c) }
+                }
+            }
+            i = last + 1
+            continue
+        }
+        if atrium.txt.starts(l, p.at, b"$$") {
+            let e = atrium.txt.find_seq(s, at + p.at + 2, s.len(), b"$$")
+            let k = i
+            while k + 1 < ls.len() && ls[k].b < e { k += 1 }
+            let whole = atrium.txt.Span { a: at, b: ls[k].b }
+            if near(whole, ask) {
+                if e < s.len() && !ask.source && !touched(whole, ask) {
+                    out.push(Deco { a: whole.a, b: whole.b, act: .Block(html(s, whole, ask, targets, embeds)) })
+                } else {
+                    for j in i..k + 1 { line(mut out, ls[j], "maths") }
+                }
+            }
+            i = k + 1
+            continue
+        }
+        if atrium.txt.starts(l, p.at, b"%%") && atrium.txt.find_seq(l, p.at + 2, l.len(), b"%%") >= l.len() {
+            let k = i
+            loop {
+                if near(ls[k], ask) { line(mut out, ls[k], "hid") }
+                k += 1
+                if k >= ls.len() { break }
+                let t = s[ls[k].a..ls[k].b]
+                if atrium.txt.find_seq(t, 0, t.len(), b"%%") < t.len() { if near(ls[k], ask) { line(mut out, ls[k], "hid") }; k += 1; break }
+            }
+            i = k
+            continue
+        }
+        // Quotes and callouts.
+        if l[p.at] == '>' {
+            let e = i
+            while e < ls.len() {
+                let t = s[ls[e].a..ls[e].b]
+                let z = atrium.md.indent(t).at
+                if z >= t.len() || t[z] != '>' { break }
+                e += 1
+            }
+            let whole = atrium.txt.Span { a: at, b: ls[e - 1].b }
+            let first = l[p.at + 1..l.len()]
+            let call = atrium.md.callout_at(first)
+            if near(whole, ask) {
+                if call is .Some(_) && !ask.source && !touched(whole, ask) {
+                    out.push(Deco { a: whole.a, b: whole.b, act: .Block(html(s, whole, ask, targets, embeds)) })
+                } else {
+                    for k in i..e {
+                        if !near(ls[k], ask) { continue }
+                        quote_line(mut out, s, ls[k], ask, call is .Some(_), k == i, targets, embeds)
+                    }
+                }
+            }
+            i = e
+            continue
+        }
+        if i + 1 < ls.len() && atrium.txt.find(l, 0, l.len(), '|') < l.len() && atrium.md.table_rule(s[ls[i + 1].a..ls[i + 1].b]) {
+            let e = i + 2
+            while e < ls.len() {
+                let t = s[ls[e].a..ls[e].b]
+                if atrium.txt.find(t, 0, t.len(), '|') >= t.len() { break }
+                e += 1
+            }
+            let whole = atrium.txt.Span { a: at, b: ls[e - 1].b }
+            if near(whole, ask) {
+                if !ask.source && !touched(whole, ask) {
+                    out.push(Deco { a: whole.a, b: whole.b, act: .Block(html(s, whole, ask, targets, embeds)) })
+                } else {
+                    for k in i..e { line(mut out, ls[k], "tbl") }
+                }
+            }
+            i = e
+            continue
+        }
+        if near(ls[i], ask) { text_line(mut out, s, ls[i], ask, targets, embeds) }
+        i += 1
+    }
+    out.sort_by { x, y => x.a.cmp(y.a) }
+    out
+}
+
+priv fn html(s: [u8], w: atrium.txt.Span, ask: Ask, targets: Map<str, str>, embeds: Map<str, str>) -> str {
+    let o = atrium.md.Opts { targets: targets.clone(), embeds: embeds.clone(), dark: ask.dark }
+    atrium.md.render(atrium.txt.lossy(s[w.a..w.b]), move o)
+}
+
+priv fn near(l: atrium.txt.Span, ask: Ask) -> bool { l.b >= ask.from && l.a <= ask.to }
+
+priv fn touched(l: atrium.txt.Span, ask: Ask) -> bool {
+    if !ask.focused { return false }
+    for x in ask.sel { if x.a <= l.b && x.b >= l.a { return true } }
+    false
+}
+
+priv fn line(mut out: Vec<Deco>, l: atrium.txt.Span, cls: str) { out.push(Deco { a: l.a, b: l.a, act: .Line(cls.clone()) }) }
+
+priv fn mark(mut out: Vec<Deco>, a: u64, b: u64, cls: str) {
+    if b > a { out.push(Deco { a, b, act: .Mark { cls: cls.clone(), to: "" } }) }
+}
+
+/// Syntax characters: hidden, or merely dim while the cursor is among them.
+priv fn sign(mut out: Vec<Deco>, a: u64, b: u64, show: bool) {
+    if b <= a { return }
+    if show { mark(mut out, a, b, "sg") } else { out.push(Deco { a, b, act: .Hide }) }
+}
+
+priv fn quote_line(mut out: Vec<Deco>, s: [u8], sp: atrium.txt.Span, ask: Ask, call: bool, first: bool, targets: Map<str, str>, embeds: Map<str, str>) {
+    let l = s[sp.a..sp.b]
+    let p = atrium.md.indent(l).at
+    line(mut out, sp, if call { if first { "qt call q0" } else { "qt call" } } else { "qt" })
+    let k = p
+    let depth: u64 = 0
+    while k < l.len() && (l[k] == '>' || l[k] == ' ') {
+        if l[k] == '>' { depth += 1 }
+        k += 1
+    }
+    let show = ask.source || touched(sp, ask)
+    sign(mut out, sp.a, sp.a + k, show)
+    if first && call { mark(mut out, sp.a + k, sp.b, "strong"); return }
+    let rest = atrium.txt.Span { a: sp.a + k, b: sp.b }
+    inline(mut out, s, rest, ask, targets, embeds)
+}
+
+priv fn text_line(mut out: Vec<Deco>, s: [u8], sp: atrium.txt.Span, ask: Ask, targets: Map<str, str>, embeds: Map<str, str>) {
+    let l = s[sp.a..sp.b]
+    let p = atrium.md.indent(l)
+    let show = ask.source || touched(sp, ask)
+    let h = atrium.md.heading_at(l, p.at)
+    if h > 0 {
+        line(mut out, sp, "h$h")
+        let k = p.at + h
+        while k < l.len() && l[k] == ' ' { k += 1 }
+        sign(mut out, sp.a, sp.a + k, show || k >= l.len())
+        inline(mut out, s, atrium.txt.Span { a: sp.a + k, b: sp.b }, ask, targets, embeds)
+        return
+    }
+    if atrium.md.is_rule(l, p.at) {
+        line(mut out, sp, "hr")
+        if !show { out.push(Deco { a: sp.a, b: sp.b, act: .Inline { kind: "hr", data: "" } }) }
+        return
+    }
+    if atrium.md.marker_at(l, p.at) is .Some(m) {
+        let depth = p.cols / 2
+        if p.cols > 0 && l[0] == '\t' { depth = p.cols / 4 }
+        if m.end < l.len() {
+            let body = sp.a + m.body
+            let task = atrium.md.task_at(l, m.body)
+            let done = task is .Some(t) && t != ' ' && t != '/'
+            line(mut out, sp, if done { "li done d${std.num.min(depth, 9)}" } else { "li d${std.num.min(depth, 9)}" })
+            // The marker stays editable only while the cursor is on it.
+            let on = atrium.txt.Span { a: sp.a, b: if body > sp.a { body - 1 } else { sp.a } }
+            if ask.source || (touched(on, ask) && !(task is .Some(_))) {
+                mark(mut out, sp.a + p.at, body, "sg")
+            } else if task is .Some(t) {
+                let e = std.num.min(m.body + 4, l.len())
+                let inside = atrium.txt.Span { a: sp.a, b: sp.a + std.num.min(m.body + 2, l.len()) }
+                if touched(inside, ask) {
+                    mark(mut out, sp.a + p.at, sp.a + e, "sg")
+                } else {
+                    out.push(Deco { a: sp.a, b: sp.a + e, act: .Inline { kind: "task", data: atrium.txt.lossy([t]) } })
+                }
+                body = sp.a + e
+            } else {
+                let what = if m.ordered { "${m.num}${atrium.txt.lossy([m.ch])}" } else { "" }
+                out.push(Deco { a: sp.a, b: body, act: .Inline { kind: "li", data: what } })
+            }
+            inline(mut out, s, atrium.txt.Span { a: std.num.min(body, sp.b), b: sp.b }, ask, targets, embeds)
+            return
+        }
+    }
+    // A picture, note or video alone on its line is shown under or instead of its address.
+    if atrium.txt.starts(l, p.at, b"![") {
+        let solo = if atrium.md.wiki_at(l, p.at + 1) is .Some(w) { w.end } else { paren_end(l, p.at + 1) }
+        if solo > 0 && solo >= l.len() - trailing(l) {
+            let h = html(s, sp, ask, targets, embeds)
+            if !h.contains("embed-lost") {
+                if ask.source || touched(sp, ask) {
+                    mark(mut out, sp.a, sp.b, "sg")
+                    out.push(Deco { a: sp.b, b: sp.b, act: .Block(h) })
+                } else {
+                    out.push(Deco { a: sp.a, b: sp.b, act: .Block(h) })
+                }
+                return
+            }
+        }
+    }
+    inline(mut out, s, sp, ask, targets, embeds)
+}
+
+priv fn trailing(l: [u8]) -> u64 {
+    let n: u64 = 0
+    while n < l.len() && atrium.txt.is_space(l[l.len() - 1 - n]) { n += 1 }
+    n
+}
+
+priv fn paren_end(l: [u8], i: u64) -> u64 {
+    let e = atrium.md.close_bracket(l, i)
+    if e + 1 >= l.len() || l[e + 1] != '(' { return 0 }
+    let z = atrium.txt.find(l, e, l.len(), ')')
+    if z < l.len() { z + 1 } else { 0 }
+}
+
+/// The HTML of a picture between other words; "" when it is not one, or not there.
+priv fn photo(s: [u8], w: atrium.txt.Span, ask: Ask, targets: Map<str, str>, embeds: Map<str, str>) -> str {
+    let h = html(s, w, ask, targets, embeds)
+    let a = std.text.find(h, "<img ") ?? h.len()
+    if a >= h.len() || h.contains("class=\"embed\"") { return "" }
+    let z = std.text.find(h[a..h.len()].clone(), ">") ?? 0
+    if z == 0 { "" } else { h[a..a + z + 1].clone() }
+}
+
+priv fn inline(mut out: Vec<Deco>, s: [u8], sp: atrium.txt.Span, ask: Ask, targets: Map<str, str>, embeds: Map<str, str>) {
+    let l = s[sp.a..sp.b]
+    let runs: Vec<atrium.md.Run> = []
+    let i: u64 = 0
+    while i < l.len() {
+        let b = l[i]
+        let at = sp.a + i
+        if b == '\\' && i + 1 < l.len() && atrium.txt.is_punct(l[i + 1]) {
+            sign(mut out, at, at + 1, ask.source || touched(atrium.txt.Span { a: at, b: at + 2 }, ask))
+            i += 2
+            continue
+        }
+        if b == '`' {
+            let k = atrium.md.ticks(l, i)
+            if atrium.md.close_ticks(l, i + k, k) is .Some(z) {
+                let on = ask.source || touched(atrium.txt.Span { a: at, b: sp.a + z + k }, ask)
+                mark(mut out, at, sp.a + z + k, "cd")
+                sign(mut out, at, at + k, on)
+                sign(mut out, sp.a + z, sp.a + z + k, on)
+                i = z + k
+            } else {
+                i += k
+            }
+            continue
+        }
+        if b == '$' && atrium.md.math_span(l, i) is .Some(z) {
+            let w: u64 = if z.1 { 2 } else { 1 }
+            let e = sp.a + z.0 + w
+            if ask.source || touched(atrium.txt.Span { a: at, b: e }, ask) {
+                mark(mut out, at, e, "maths")
+            } else {
+                out.push(Deco { a: at, b: e, act: .Inline { kind: "math", data: atrium.txt.lossy(l[i + w..z.0]) } })
+            }
+            i = z.0 + w
+            continue
+        }
+        if b == '%' && atrium.txt.starts(l, i, b"%%") {
+            let e = std.num.min(atrium.txt.find_seq(l, i + 2, l.len(), b"%%") + 2, l.len())
+            mark(mut out, at, sp.a + e, "hid")
+            i = e
+            continue
+        }
+        if b == '[' {
+            let pic = i > 0 && l[i - 1] == '!'
+            if atrium.md.wiki_at(l, i) is .Some(w) {
+                let a = if pic { at - 1 } else { at }
+                let e = sp.a + w.end
+                let t = atrium.txt.trimmed(l[w.target.a..w.target.b])
+                let lost = targets.get_view(t) is .Some(r) && r.is_empty()
+                let on = ask.source || touched(atrium.txt.Span { a, b: e }, ask)
+                if pic && !lost {
+                    let h = photo(s, atrium.txt.Span { a, b: e }, ask, targets, embeds)
+                    if !h.is_empty() {
+                        // Its address is written out while the caret is in it; the picture is then below the line.
+                        if on { mark(mut out, a, e, "sg"); out.push(Deco { a: sp.b, b: sp.b, act: .Block(h) }) } else { out.push(Deco { a, b: e, act: .Inline { kind: "img", data: h } }) }
+                        i = w.end
+                        continue
+                    }
+                }
+                let shown = if w.label.a < w.label.b { w.label } else { w.target }
+                out.push(Deco { a: sp.a + shown.a, b: sp.a + shown.b, act: .Mark { cls: if lost { "wl lost" } else { "wl" }, to: t } })
+                sign(mut out, a, sp.a + shown.a, on)
+                sign(mut out, sp.a + shown.b, e, on)
+                i = w.end
+                continue
+            }
+            if i + 1 < l.len() && l[i + 1] == '^' {
+                let e = atrium.md.close_bracket(l, i)
+                if e < l.len() { mark(mut out, at, sp.a + e + 1, "fnm"); i = e + 1; continue }
+            }
+            let e = atrium.md.close_bracket(l, i)
+            if e + 1 < l.len() && l[e + 1] == '(' {
+                let z = atrium.txt.find(l, e, l.len(), ')')
+                if z < l.len() {
+                    let a = if pic { at - 1 } else { at }
+                    let on = ask.source || touched(atrium.txt.Span { a, b: sp.a + z + 1 }, ask)
+                    if pic {
+                        let h = photo(s, atrium.txt.Span { a, b: sp.a + z + 1 }, ask, targets, embeds)
+                        if !h.is_empty() {
+                            if on { mark(mut out, a, sp.a + z + 1, "sg"); out.push(Deco { a: sp.b, b: sp.b, act: .Block(h) }) } else { out.push(Deco { a, b: sp.a + z + 1, act: .Inline { kind: "img", data: h } }) }
+                            i = z + 1
+                            continue
+                        }
+                    }
+                    let (href, _) = atrium.md.dest(l[e + 2..z])
+                    let ext = atrium.txt.find(href, 0, href.len(), ':') < href.len()
+                    if e > i + 1 && atrium.md.safe_url(href) {
+                        out.push(Deco { a: at + 1, b: sp.a + e, act: .Mark { cls: if ext { "ext" } else { "wl" }, to: if ext { href } else { atrium.txt.unpercent(href) } } })
+                    }
+                    sign(mut out, a, at + 1, on || e == i + 1)
+                    sign(mut out, sp.a + e, sp.a + z + 1, on || e == i + 1)
+                    i = z + 1
+                    continue
+                }
+            }
+        }
+        if b == '#' && (i == 0 || (!atrium.txt.is_word(l[i - 1]) && l[i - 1] != '#' && l[i - 1] != '/' && l[i - 1] != '&')) {
+            let e = atrium.md.tag_end(l, i)
+            if e > i + 1 {
+                out.push(Deco { a: at, b: sp.a + e, act: .Mark { cls: "tag", to: atrium.txt.lossy(l[i..e]) } })
+                i = e
+                continue
+            }
+        }
+        if (b == 'h' || b == 'w') && (i == 0 || !atrium.txt.is_word(l[i - 1])) {
+            let e = atrium.md.url_end(l, i)
+            if e > i {
+                let u = atrium.txt.lossy(l[i..e])
+                out.push(Deco { a: at, b: sp.a + e, act: .Mark { cls: "ext", to: if b == 'w' { "https://$u" } else { u } } })
+                i = e
+                continue
+            }
+        }
+        if b == '^' && i > 0 && atrium.txt.is_space(l[i - 1]) {
+            let e = atrium.md.block_id(l, i)
+            if e > i + 1 && e == l.len() { mark(mut out, at, sp.b, "hid"); break }
+        }
+        if b == '*' || b == '_' || b == '~' || b == '=' {
+            let e = i
+            while e < l.len() && l[e] == b { e += 1 }
+            let k = e - i
+            if (b != '~' && b != '=') || k == 2 {
+                let (lf, rf) = atrium.md.flank(l, i, e)
+                let open = if b == '_' { lf && (!rf || (i > 0 && atrium.txt.is_punct(l[i - 1]))) } else { lf }
+                let close = if b == '_' { rf && (!lf || (e < l.len() && atrium.txt.is_punct(l[e]))) } else { rf }
+                runs.push(atrium.md.Run { ch: b, at: i, left: k, orig: k, open, close })
+            }
+            i = e
+            continue
+        }
+        i += 1
+    }
+    for h in atrium.md.pair(mut runs) {
+        let a = sp.a + h.a
+        let z = sp.a + h.b + h.n
+        let on = ask.source || touched(atrium.txt.Span { a, b: z }, ask)
+        mark(mut out, a + h.n, z - h.n, h.tag)
+        sign(mut out, a, a + h.n, on)
+        sign(mut out, z - h.n, z, on)
+    }
+}
+
+fn show(text: str, cur: u64) -> str {
+    let ask = Ask { sel: [atrium.txt.Span { a: cur, b: cur }], from: 0, to: text.len(), source: false, dark: true }
+    let t: Map<str, str> = Map.new()
+    t.insert("No", "")
+    t.insert("p.gif", "img/p.gif")
+    let o: str = ""
+    for d in view(text, ask, t, Map.new()) {
+        o.push("${d.a}-${d.b}")
+        match d.act {
+            .Line(c) => o.push("L:$c "),
+            .Mark { cls, to } => o.push("M:$cls${if to.is_empty() { "" } else { ">$to" }} "),
+            .Hide => o.push("H "),
+            .Inline { kind, data } => o.push("I:$kind($data) "),
+            .Block(h) => o.push("B "),
+        }
+    }
+    o
+}
+
+test "marks hide until the cursor reaches them" {
+    assert show("x **b**", 0) == "2-4H 4-5M:strong 5-7H "
+    assert show("x **b**", 4) == "2-4M:sg 4-5M:strong 5-7M:sg "
+    assert show("## Hi\nx", 7) == "0-0L:h2 0-3H " && show("## Hi", 1) == "0-0L:h2 0-3M:sg "
+}
+
+test "links show their label" {
+    assert show("\n[[No|label]]", 0) == "1-6H 6-11M:wl lost>No 11-13H "
+    assert show("\n[a](https://x.y)", 0) == "1-2H 2-3M:ext>https://x.y 3-17H "
+}
+
+test "pictures show wherever they stand" {
+    // In a heading, a list and a sentence, and under the line while the caret is in the address.
+    let h = show("# ![[p.gif]]\nx", 13)
+    assert h.contains("I:img(<img ") && h.contains("img/p.gif")
+    assert show("- a ![[p.gif]] b\nx", 17).contains("4-14I:img(") && show("> ![[p.gif]]\n\nx", 14).contains("2-12I:img(")
+    assert show("a ![[p.gif]] b", 5) == "2-12M:sg 14-14B " && show("a ![](p.gif) b", 0).contains("2-12I:img(")
+    assert show("![[p.gif]]\nx", 11) == "0-10B " && show("![[p.gif]]", 3) == "0-10M:sg 10-10B "
+    let ask = Ask { sel: [], from: 0, to: 30, source: true, dark: true }
+    let t: Map<str, str> = Map.new()
+    t.insert("p.gif", "p.gif")
+    let n: u64 = 0
+    for d in view("![[p.gif]]\na ![[p.gif]]", ask, t, Map.new()) { if d.act is .Block(_) { n += 1 } }
+    assert n == 2
+}
+
+test "lists and tasks become shapes" {
+    assert show("- [x] go\n1. n\n", 14) == "0-0L:li done d0 0-6I:task(x) 9-9L:li d0 9-12I:li(1.) "
+    assert show("- a", 0) == "0-0L:li d0 0-2M:sg " && show("- a", 3) == "0-0L:li d0 0-2I:li() "
+}
+
+test "blocks fold when the cursor leaves" {
+    assert show("|a|b|\n|-|-|\n|1|2|\n\n", 19) == "0-17B " && show("|a|b|\n|-|-|", 2) == "0-0L:tbl 6-6L:tbl "
+    assert show("$$$$\nx\n$$$$\n\n", 9) == "0-7B " && show("> [!tip] T\n> b\n\n", 16) == "0-14B "
+    assert show("> a\n\n", 5) == "0-0L:qt 0-2H "
+}
+
+test "code is painted and not parsed" {
+    let s = show("```py\ndef **x**\n```\n", 0)
+    assert s.starts_with("0-0L:code c0 6-6L:code 6-9M:tk") && !s.contains("strong") && s.contains("L:code c1")
+}
+
+test "front matter is set apart" {
+    assert show("---\na: **1**\n---\nx", 17) == "0-0L:fm 4-4L:fm 13-13L:fm "
+}
+
+test "scrambled text never traps" {
+    let alpha: [str; 30] = ["a", " ", "\n", "#", "*", "_", "`", "[", "]", "(", ")", "!", "|", "-", ">", "$$", "%", "^", "~~", "==", "\\", "1.", "\t", "é", "😀", "```", "[[", "]]", "- [ ] ", "%%"]
+    let x: u64 = 9172645463325252
+    for n in 0..3000 {
+        let s: str = ""
+        let k = atrium.txt.roll(mut x, 50)
+        for _ in 0..k { s.push(alpha[atrium.txt.roll(mut x, 30)]) }
+        let c = std.text.floor_char_boundary(s, n % (s.len() + 1))
+        assert show(s, c).len() < 100000
+    }
+}

@@ -1,0 +1,389 @@
+/// Drawing pages that are already laid out, and the pictures in them.
+namespace atrium.leaf
+
+pub struct Want { src: str, w: u64, h: u64, at: f64, seen: u64 }
+
+struct Kept { src: str, slot: u64, w: u64, h: u64, seen: u64 }
+
+/// A moving picture. Only the file and the one frame on show are in memory; the next frame is made
+/// when its time comes.
+pub struct Reel { src: str, data: Vec<u8>, r: image.GifReader, next: f64, turns: u64, over: bool }
+
+/// Pictures at the sizes they are shown, and the true size of every picture met so far.
+pub struct Gallery {
+    pics: Vec<vein.Picture>
+    kept: Map<str, Kept>
+    sizes: Map<str, (f32, f32)>
+    bad: Map<str, bool>
+    want: Vec<Want>
+    reels: Vec<Reel>
+    next: u64
+    bytes: u64
+    /// When the next frame of a film falls due; 0 for never.
+    due: f64
+}
+
+pub fn Gallery.new() -> Gallery { Gallery { pics: [], kept: Map.new(), sizes: Map.new(), bad: Map.new(), want: [], reels: [], next: 1, bytes: 0, due: 0.0 } }
+
+/// One picture can be on show in several sizes at once.
+pub fn key_at(src: str, w: u64, h: u64) -> str { "$src\u{1}${w}x$h" }
+
+/// Puts a finished picture on the wall under a key, in the place of what hung there.
+pub fn Gallery.hang(mut g: Gallery, key: str, src: str, w: u64, h: u64, move px: Vec<u32>, frame: u64) {
+    g.next += 1
+    g.bytes += px.len() * 4
+    let p = vein.Picture { id: g.next, w, h, px }
+    let slot = g.pics.len()
+    if g.kept.get_view(key) is .Some(k) { slot = k.slot }
+    if slot == g.pics.len() { slot = g.pics.find_index({ q => q.px.len() == 0 }) ?? slot }
+    if slot < g.pics.len() { g.bytes -= g.pics[slot].px.len() * 4; g.pics[slot] = p } else { g.pics.push(p) }
+    g.kept.insert(key.clone(), Kept { src: src.clone(), slot, w, h, seen: frame })
+}
+
+pub fn Gallery.has(g: Gallery, key: str) -> bool { g.kept.contains(key) }
+
+pub fn Gallery.drop(mut g: Gallery, key: str) { if g.kept.remove(key) is .Some(v) { g.bytes -= g.pics[v.slot].px.len() * 4; g.pics[v.slot] = vein.Picture { id: 0, w: 0, h: 0, px: [] } } }
+
+/// Lets go of every size of a picture, because the file behind it changed.
+pub fn Gallery.forget(mut g: Gallery, src: str) {
+    let gone: Vec<str> = []
+    g.kept.for_each { k, v => if v.src == src { gone.push(k.clone()) } }
+    for k in gone { g.drop(k) }
+    let _ = g.bad.remove(src)
+    let _ = g.sizes.remove(src)
+    g.reels.retain { r => r.src != src }
+}
+
+/// The same for the pages of a PDF that are shown inside notes.
+pub fn Gallery.forget_sheets(mut g: Gallery, path: str) {
+    let gone: Vec<str> = []
+    let tail = ":$path"
+    g.kept.for_each { _, v => if v.src.starts_with("pdf:") && v.src.ends_with(tail) && !gone.contains(v.src) { gone.push(v.src.clone()) } }
+    g.sizes.for_each { k, _ => if k.starts_with("pdf:") && k.ends_with(tail) && !gone.contains(k) { gone.push(k.clone()) } }
+    g.bad.for_each { k, _ => if k.starts_with("pdf:") && k.ends_with(tail) && !gone.contains(k) { gone.push(k.clone()) } }
+    for s in gone { g.forget(s) }
+}
+
+/// Pages of PDFs in notes are made again: a font they need has come.
+pub fn Gallery.unsheet(mut g: Gallery) {
+    let gone: Vec<str> = []
+    g.kept.for_each { k, v => if v.src.starts_with("pdf:") { gone.push(k.clone()) } }
+    for k in gone { g.drop(k) }
+}
+
+/// How long a frame stays. A file that asks for no time at all gets what browsers give it.
+priv fn rest(ms: u32) -> f64 { if ms < 20 { 100.0 } else { ms.to_f64() } }
+
+/// Starts a film when the file holds more than one frame. Answers its true size.
+pub fn Gallery.thread(mut g: Gallery, src: str, data: Vec<u8>, now: f64) -> Option<(u64, u64)> {
+    if g.reels.find_index({ r => r.src == src }) is .Some(i) { let f = g.reels[i].r.frame; return .Some((f.w.to_u64(), f.h.to_u64())) }
+    let caps = image.Caps { max_pixels: 16_000_000 }
+    let more = try { let r = image.gif_open(data, caps)?; let one = image.gif_next(data, mut r)?; let two = image.gif_next(data, mut r)?; one is .Some(_) && two is .Some(_) } catch { _ => false }
+    if !more { return .None }
+    let r = image.gif_open(data, caps) catch { _ => return .None }
+    let f = image.gif_next(data, mut r) catch { _ => return .None }
+    let ms: u32 = if f is .Some(q) { q.delay_ms } else { 100 }
+    let size = (r.frame.w.to_u64(), r.frame.h.to_u64())
+    g.reels.push(Reel { src: src.clone(), data: data.clone(), r, next: now + rest(ms), turns: 0, over: false })
+    .Some(size)
+}
+
+/// The frame a film is at, made `w` by `h`.
+pub fn Gallery.still(g: Gallery, src: str, w: u64, h: u64) -> Option<Vec<u32>> {
+    let .Some(i) = g.reels.find_index({ r => r.src == src }) else { return .None }
+    let f = g.reels[i].r.frame
+    .Some(vein.shrink(f.pixels, f.w.to_u64(), f.h.to_u64(), std.num.max(w, 1), std.num.max(h, 1)))
+}
+
+/// One frame further; back at the start after the last, as often as the file asks for.
+priv fn turn(mut r: Reel) {
+    let got = image.gif_next(r.data, mut r.r) catch { _ => { r.over = true; return } }
+    if got is .Some(f) { r.next += rest(f.delay_ms); return }
+    r.turns += 1
+    // A file that says nothing of repeating plays once; 0 is for ever.
+    let most: u64 = if r.r.loop_count is .Some(n) { n.to_u64() } else { 1 }
+    if most > 0 && r.turns >= most { r.over = true; return }
+    r.r = image.gif_open(r.data, image.Caps { max_pixels: 16_000_000 }) catch { _ => { r.over = true; return } }
+    let first = image.gif_next(r.data, mut r.r) catch { _ => { r.over = true; return } }
+    r.next += rest(if first is .Some(f) { f.delay_ms } else { 100 })
+}
+
+/// Moves every film that is on screen to where it should be by now. Answers which places on the
+/// wall hold another picture than before.
+pub fn Gallery.play(mut g: Gallery, now: f64, frame: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    g.due = 0.0
+    for i in 0..g.reels.len() {
+        if g.reels[i].over { continue }
+        let spots: Vec<(u64, u64, u64)> = []
+        let src = g.reels[i].src.clone()
+        g.kept.for_each { _, v => if v.src == src && v.seen >= frame { spots.push((v.slot, v.w, v.h)) } }
+        if spots.len() == 0 { continue }
+        // After a rest the film goes on from where it stood.
+        if now - g.reels[i].next > 1000.0 { g.reels[i].next = now }
+        let went = false
+        let n: u64 = 0
+        while g.reels[i].next <= now && !g.reels[i].over && n < 6 { turn(mut g.reels[i]); went = true; n += 1 }
+        if !g.reels[i].over { let t = std.f64.max(g.reels[i].next, now + 1.0); g.due = if g.due == 0.0 { t } else { std.f64.min(g.due, t) } }
+        if !went { continue }
+        for s in spots {
+            let f = g.reels[i].r.frame
+            let px = vein.shrink(f.pixels, f.w.to_u64(), f.h.to_u64(), std.num.max(s.1, 1), std.num.max(s.2, 1))
+            g.next += 1
+            g.pics[s.0].px = px
+            g.pics[s.0].id = g.next
+            out.push((s.0, g.next))
+        }
+    }
+    out
+}
+
+/// Puts a kept picture on screen at its own size, at a device pixel. False when it is not kept.
+pub fn Gallery.show(mut g: Gallery, mut u: atrium.ui.Ui, src: str, x: i64, y: i64) -> bool {
+    let .Some(k) = g.kept.get_view(src) else { return false }
+    let (slot, w, h) = (k.slot, k.w, k.h)
+    u.l.picture(x, y, g.pics[slot], slot)
+    g.kept.insert(src.clone(), Kept { src: src.clone(), slot, w, h, seen: u.frame })
+    true
+}
+
+/// The same made `r` times as large, with its top left at `x, y` in units.
+pub fn Gallery.stretch(mut g: Gallery, mut u: atrium.ui.Ui, src: str, x: f32, y: f32, r: f32) {
+    let .Some(k) = g.kept.get_view(src) else { return }
+    let (slot, w, h) = (k.slot, k.w, k.h)
+    u.l.photo_in(x, y, w.to_f32() / u.k * r, h.to_f32() / u.k * r, g.pics[slot], slot)
+    g.kept.insert(src.clone(), Kept { src: src.clone(), slot, w, h, seen: u.frame })
+}
+
+/// Lets go of pictures that have not been on screen for a while.
+pub fn Gallery.sweep(mut g: Gallery, frame: u64, limit: u64) {
+    // A film nobody watches is put away, and so is what it showed: it starts again where it is needed.
+    if g.reels.len() > 0 {
+        let seen: Vec<str> = []
+        g.kept.for_each { _, v => if v.seen + 90 >= frame && !seen.contains(v.src) { seen.push(v.src.clone()) } }
+        let gone: Vec<str> = []
+        for r in g.reels { if !seen.contains(r.src) { gone.push(r.src.clone()) } }
+        if gone.len() > 0 {
+            let old: Vec<str> = []
+            g.kept.for_each { k, v => if gone.contains(v.src) { old.push(k.clone()) } }
+            for k in old { g.drop(k) }
+            g.reels.retain { r => !gone.contains(r.src) }
+        }
+    }
+    if g.bytes < limit { return }
+    let gone: Vec<str> = []
+    g.kept.for_each { k, v => if v.seen + 3 < frame { gone.push(k.clone()) } }
+    for k in gone { g.drop(k) }
+}
+
+pub fn picture(mut u: atrium.ui.Ui, mut g: Gallery, src: str, x: f32, y: f32, w: f32, h: f32) {
+    let b = u.l.device(x, y, w, h)
+    if b.cut(u.l.clip).empty() { return }
+    u.hung.push((x, y, w, h, src.clone()))
+    let (dw, dh) = (std.num.max(b.w, 1).to_u64(), std.num.max(b.h, 1).to_u64())
+    let soft = u.s.soft
+    if src.starts_with("http:") || src.starts_with("https:") || g.bad.contains(src) {
+        u.l.round(x, y, w, h, 8.0, u.s.lift)
+        u.icon(if g.bad.contains(src) { "image" } else { "open" }, x + 14.0, y + h / 2.0 - 9.0, 18.0, soft)
+        let name = u.say(if g.bad.contains(src) { "Can't show ${atrium.txt.unpercent(atrium.txt.base(src))}" } else { "Picture on the web" })
+        let _ = u.word(vein.SOFT, 13.0, name, x + 42.0, y + h / 2.0, w - 52.0, soft)
+        return
+    }
+    let key = key_at(src, dw, dh)
+    if g.kept.get_view(key) is .Some(k) {
+        let slot = k.slot
+        u.l.photo_in(x, y, w, h, g.pics[slot], slot)
+        g.kept.insert(key, Kept { src: src.clone(), slot, w: dw, h: dh, seen: u.frame })
+        return
+    }
+    // Another size stands in, stretched, until the right one is ready.
+    let near: Option<(str, u64)> = .None
+    g.kept.for_each { k, v => if v.src == src && near is .None { near = .Some((k.clone(), v.slot)) } }
+    if near is .Some(q) {
+        u.l.photo_in(x, y, w, h, g.pics[q.1], q.1)
+        if g.kept.get_view(q.0) is .Some(v) { let z = Kept { src: src.clone(), slot: v.slot, w: v.w, h: v.h, seen: u.frame }; g.kept.insert(q.0, z) }
+    } else { u.l.round(x, y, w, h, 6.0, u.s.lift) }
+    for i in 0..g.want.len() { if g.want[i].src == src && g.want[i].w == dw && g.want[i].h == dh { g.want[i].seen = u.frame; return } }
+    g.want.push(Want { src: src.clone(), w: dw, h: dh, at: u.now, seen: u.frame })
+}
+
+/// One drawn thing: `x, y` is its top left.
+pub fn thing(mut u: atrium.ui.Ui, mut g: Gallery, p: atrium.doc.Put, x: f32, y: f32, hot: bool) {
+    match p.what {
+        .Check(on) => atrium.view.check(mut u, x, y, p.w, on, hot),
+        .Picture { src } => picture(mut u, mut g, src, x, y, p.w, p.h),
+        .Formula(m) => u.l.formula(m, x, y + m.h, p.color),
+        .Diagram(s) => diagram(mut u, s, x, y, p.w),
+        .Dot(d) => if d % 2 == 1 { u.l.ring(x, y, p.w, p.h, p.w / 2.0, 1.4, p.color) } else { u.l.cell(x + p.w / 2.0, y + p.h / 2.0, p.w / 2.0 + 0.6, 0.0, p.color) },
+        .Chevron(open) => u.icon(if open { "down" } else { "chev" }, x, y, p.w, p.color),
+        .Icon(n) => if n.starts_with("=") {
+            // The number of a list item, ending at x.
+            let c = p.color
+            let _ = u.word_end(vein.SOFT_BOLD, p.w, n[1..n.len()].clone(), x, y, c)
+        } else if n == "--" {
+            u.l.rect(x + p.w * 0.2, y, p.w * 0.6, 1.0, u.s.line)
+            u.l.round(x + p.w * 0.4, y - 1.0, p.w * 0.2, 3.0, 1.5, p.color)
+        } else { u.icon(n, x, y, p.w, p.color) },
+    }
+}
+
+pub fn page(mut u: atrium.ui.Ui, mut g: Gallery, d: atrium.doc.Doc, x: f32, y: f32, path: str, tab: u64) {
+    let k = u.l.k
+    let top = (u.l.clip.y.to_f32() - u.l.oy) / k - y
+    let low = (u.l.clip.bottom().to_f32() - u.l.oy) / k - y
+    for b in d.backs { if b.y + b.h >= top && b.y <= low { if b.ring > 0.0 { u.l.ring(x + b.x, y + b.y, b.w, b.h, b.r, b.ring, b.color) } else if b.r > 0.0 { u.l.round(x + b.x, y + b.y, b.w, b.h, b.r, b.color) } else { u.l.rect(x + b.x, y + b.y, b.w, b.h, b.color) } } }
+    for t in d.texts { if t.y + t.laid.h >= top && t.y <= low { u.l.text(t.laid, x + t.x, y + t.y) } }
+    for p in d.puts { if p.y + p.h + 20.0 >= top && p.y - 20.0 <= low { thing(mut u, mut g, p, x + p.x, y + p.y, false) } }
+    for z in d.zones {
+        if z.y + z.h < top || z.y > low { continue }
+        let n = u.acts.len()
+        u.acts.push(atrium.ui.Live { act: d.acts[z.act].clone(), path: path.clone(), tab })
+        let _ = u.zone(x + z.x, y + z.y, z.w, z.h, .Act(n))
+    }
+}
+
+priv fn hue(c: color.Rgba) -> u32 { let v = color.to_rgba_u32(c); (v >> 8) | ((v & 255) << 24) }
+
+priv fn diagram(mut u: atrium.ui.Ui, s: mermaid.Scene, x: f32, y: f32, w: f32) {
+    let keep = (u.l.k, u.l.ox, u.l.oy)
+    let z = w / std.f32.max(s.width, 1.0)
+    u.l.ox += x * u.l.k
+    u.l.oy += y * u.l.k
+    u.l.k *= z
+    for layer in 0..4u8 {
+        for f in s.fills {
+            match f {
+                .Rect { x: fx, y: fy, w: fw, h: fh, radius, color: c, layer: l, .. } => if l == layer { u.l.round(fx, fy, fw, fh, radius, hue(c)) },
+                .Tris { from, len, color: c, layer: l } => if l == layer {
+                    let m = u.l.mark()
+                    for i in from..from + len {
+                        let t = s.tris[i.to_u64()]
+                        // One winding for all, or neighbours would cancel out.
+                        let turn = (t.b.x - t.a.x) * (t.c.y - t.a.y) - (t.b.y - t.a.y) * (t.c.x - t.a.x)
+                        let (p, q) = if turn >= 0.0 { (t.b, t.c) } else { (t.c, t.b) }
+                        u.l.path.point(t.a.x, t.a.y)
+                        u.l.path.point(p.x, p.y)
+                        u.l.path.point(q.x, q.y)
+                        u.l.path.end(true)
+                    }
+                    u.l.shape(m, hue(c))
+                },
+            }
+        }
+        for t in s.strokes {
+            if t.layer != layer { continue }
+            let m = u.l.mark()
+            match t.kind {
+                .Line => { u.l.path.point(t.p0.x, t.p0.y); u.l.path.point(t.p1.x, t.p1.y) },
+                .QuadBezier => {
+                    u.l.path.point(t.p0.x, t.p0.y)
+                    u.l.path.cubic(t.p0.x, t.p0.y, t.p0.x + (t.ctrl.x - t.p0.x) * 2.0 / 3.0, t.p0.y + (t.ctrl.y - t.p0.y) * 2.0 / 3.0, t.p1.x + (t.ctrl.x - t.p1.x) * 2.0 / 3.0, t.p1.y + (t.ctrl.y - t.p1.y) * 2.0 / 3.0, t.p1.x, t.p1.y)
+                },
+                .Arc => for i in 0..17u64 {
+                    let a = t.ctrl.x + (t.ctrl.y - t.ctrl.x) * i.to_f32() / 16.0
+                    u.l.path.point(t.p0.x + std.f32.cos(a) * t.p1.x, t.p0.y + std.f32.sin(a) * t.p1.x)
+                },
+            }
+            u.l.path.end(false)
+            u.l.stroke(m, t.width, t.dash_period * t.dash_duty, hue(t.color))
+        }
+    }
+    for t in s.labels {
+        let c = hue(t.color)
+        let face = if t.font.weight >= 600 { vein.SOFT_BOLD } else { vein.SOFT }
+        let mid = t.y + t.h / 2.0
+        // The layout guessed at widths; real letters shrink to fit when they must.
+        let size = t.font.size_pt
+        let tw = u.measure(face, size, t.text)
+        if tw > t.w && t.w > 4.0 { size = size * std.f32.max(t.w / tw, 0.7) }
+        match t.align {
+            .Center => u.word_mid(face, size, t.text, t.x + t.w / 2.0, mid, c),
+            .Left => { let _ = u.word(face, size, t.text, t.x, mid, 1.0e6, c) },
+            .Right => { let _ = u.word_end(face, size, t.text, t.x + t.w, mid, c) },
+        }
+    }
+    u.l.k = keep.0
+    u.l.ox = keep.1
+    u.l.oy = keep.2
+}
+
+// ── The editor's lines ──────────────────────────────────────────────────────────────────────
+
+/// Draws the rows of an editor whose text begins at `x, y`. Answers the caret's place.
+pub fn editor(mut u: atrium.ui.Ui, mut g: Gallery, e: atrium.ed.Ed, x: f32, y: f32) -> Option<(f32, f32, f32)> {
+    let top = (u.l.clip.y.to_f32() - u.l.oy) / u.l.k - y
+    let low = (u.l.clip.bottom().to_f32() - u.l.oy) / u.l.k - y
+    let ry = e.above
+    let (a, b) = e.span()
+    let _ = u.zone(x - 60.0, y - 6.0, e.w + 120.0, std.f32.max(e.all + 6.0, low), .Edit(e.id))
+    let boxes: Vec<(f32, f32, f32, f32)> = []
+    for i in 0..e.rows.len() {
+        let r = e.rows[i]
+        let at = ry
+        ry += r.h
+        if at + r.h < top || at > low { continue }
+        let yy = y + at
+        if r.back != 0 {
+            let d: f32 = if r.ends & 1 != 0 { 0.0 } else { 9.0 }
+            let d2: f32 = if r.ends & 2 != 0 { 0.0 } else { 9.0 }
+            u.l.clip_to(x, yy, e.w, r.h)
+            u.l.round(x, yy - d, e.w, r.h + d + d2, 8.0, r.back)
+            u.l.pop_clip()
+        }
+        if r.bar != 0 { u.l.rect(x, yy, 3.0, r.h, r.bar) }
+        if e.lines { let c = if e.b >= r.from && e.b <= r.to { u.s.soft } else { u.s.faint }; let _ = u.word_end(vein.MONO, 11.0, "${r.l0 + 1}", x - 14.0, yy + r.ty + e.size * 0.8, c) }
+        if e.find is .Some(f) {
+            for h in f.hits {
+                if h > r.to { break }
+                if h + f.q.len() < r.from { continue }
+                if r.laid is .Some(t) {
+                    boxes.clear()
+                    t.ranges(std.num.max(h, r.from) - r.from, std.num.min(h + f.q.len(), r.to) - r.from, mut boxes)
+                    for q in boxes { u.l.round(x + r.tx + q.0 - 1.0, yy + r.ty + q.1 + 2.0, q.2 + 2.0, q.3 - 4.0, 3.0, if h == a { vein.fade(u.s.warn, 150) } else { vein.fade(u.s.warn, 70) }) }
+                }
+            }
+        }
+        if a != b && b >= r.from && a <= r.to {
+            if r.laid is .Some(t) {
+                boxes.clear()
+                t.ranges(std.num.max(a, r.from) - r.from, std.num.min(b, r.to) - r.from, mut boxes)
+                for q in boxes { u.l.rect(x + r.tx + q.0, yy + r.ty + q.1, q.2, q.3, u.s.sel) }
+                // A selected line end shows as a sliver.
+                if b > r.to && t.lines.len() > 0 { let k = t.lines[t.lines.len() - 1]; let (cx, _, _) = t.caret(r.to - r.from); u.l.rect(x + r.tx + cx - (if t.rtl { 6.0 } else { 0.0 }), yy + r.ty + k.y, 6.0, k.h, u.s.sel) }
+            } else { u.l.rect(x, yy, e.w, r.h, u.s.sel) }
+        }
+        if r.laid is .Some(t) {
+            u.l.text(t, x + r.tx, yy + r.ty)
+            for k in t.lines { for p in k.p0..k.p1 {
+                let q = t.pieces[p]
+                let sp = t.spans[q.span]
+                if sp.sty.link == 0 || sp.obj == 9999 { continue }
+                let n = u.acts.len()
+                u.acts.push(atrium.ui.Live { act: r.acts[sp.sty.link.to_u64() - 1].clone(), path: e.path.clone(), tab: e.id })
+                let _ = u.zone(x + r.tx + q.x, yy + r.ty + k.y, q.w, k.h, .Act(n))
+            } }
+        }
+        for p in r.puts {
+            if p.what is .Check(_) {
+                let n = u.acts.len()
+                u.acts.push(atrium.ui.Live { act: .Check { line: r.l0 }, path: e.path.clone(), tab: e.id })
+                let hot = u.zone(x + p.x - 8.0, yy + p.y - 6.0, p.w + 14.0, p.h + 12.0, .Act(n))
+                thing(mut u, mut g, p, x + p.x, yy + p.y, hot)
+            } else { thing(mut u, mut g, p, x + p.x, yy + p.y, false) }
+        }
+        if r.doc is .Some(d) {
+            let n0 = u.acts.len()
+            // Below a line that is indented, a picture stands under its words.
+            page(mut u, mut g, d, if r.laid is .Some(_) { x + r.tx } else { x }, yy + r.dy, e.path, e.id)
+            // Lines and folds inside a piece are counted from where the piece starts.
+            for n in n0..u.acts.len() {
+                match u.acts[n].act {
+                    .Check { line } => u.acts[n].act = .Check { line: line + r.l0 },
+                    .Fold(id) => u.acts[n].act = .Fold(id | ((i + 1) << 16)),
+                    _ => (),
+                }
+            }
+        }
+    }
+    if e.caret() is .Some(c) { .Some((x + c.0, y + c.1, c.2)) } else { .None }
+}

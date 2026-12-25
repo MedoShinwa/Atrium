@@ -1,0 +1,400 @@
+/// Paragraphs: spans of styled text and inline boxes broken into lines, put in reading order for
+/// either direction, with a way back from a point to a byte and from a byte to a point.
+namespace vein
+
+/// Decorations on a run.
+pub const UNDER: u8 = 1
+pub const STRIKE: u8 = 2
+pub const DOTTED: u8 = 4
+pub const CODE: u8 = 8
+
+/// `lift` raises the letters; `track` is added after each of them.
+@derive(Copy, Eq)
+pub struct Sty { face: u8, size: f32, color: u32, back: u32, line: u8, link: u32, lift: f32, track: f32 = 0.0 }
+
+pub fn Sty.new(face: u8, size: f32, color: u32) -> Sty { Sty { face, size, color, back: 0, line: 0, link: 0, lift: 0.0 } }
+
+/// `from..to` bytes in one style. A box replaces its bytes: `w` wide, `h` above and `d` below the
+/// baseline, drawn by whoever knows what `obj` means.
+@derive(Copy)
+pub struct Span { from: u64, to: u64, sty: Sty, obj: i64, w: f32, h: f32, d: f32 }
+
+pub fn Span.text(from: u64, to: u64, sty: Sty) -> Span { Span { from, to, sty, obj: -1, w: 0.0, h: 0.0, d: 0.0 } }
+
+@derive(Copy)
+pub struct Piece { x: f32, w: f32, from: u64, to: u64, span: u64, level: u8, ink0: u64, ink1: u64 }
+
+@derive(Copy)
+pub struct Line { y: f32, h: f32, base: f32, from: u64, to: u64, p0: u64, p1: u64, w: f32 }
+
+@derive(Copy)
+pub struct Gl { face: u8, gid: u16, x: f32, y: f32, at: u32, adv: f32 }
+
+pub struct Laid { spans: Vec<Span>, pieces: Vec<Piece>, lines: Vec<Line>, ink: Vec<Gl>, w: f32, h: f32, rtl: bool, len: u64 }
+
+/// `page`, when it is not negative, is where the lines begin on the ruler that tabs are counted on;
+/// the hanging edge is then a stop too.
+@derive(Copy)
+pub struct How { width: f32, lead: f32, align: u8, hang: f32, tab: f32, wrap: bool, rtl: i8, page: f32 = -1.0 }
+
+pub const START: u8 = 0
+pub const CENTRE: u8 = 1
+pub const END: u8 = 2
+
+pub fn How.new(width: f32) -> How { How { width, lead: 1.5, align: START, hang: 0.0, tab: 2.0, wrap: true, rtl: -1 } }
+
+priv fn wide(b: u8) -> bool { b >= 0xE3 && b <= 0xED }
+
+/// Breaks `text` into lines no wider than `how.width`. Spans must cover it in order.
+pub fn lay(mut f: Fonts, text: str, move spans: Vec<Span>, how: How) -> Laid {
+    let s: [u8] = text
+    let rtl = if how.rtl >= 0 { how.rtl == 1 } else { is_rtl(text) }
+    let out = Laid { spans: [], pieces: [], lines: [], ink: [], w: 0.0, h: 0.0, rtl, len: s.len() }
+    let lv: Vec<u8> = []
+    levels(text, rtl, mut lv)
+    let x: f32 = 0.0
+    let from: u64 = 0
+    let p0: u64 = 0
+    // The last place the line may end: pieces up to here.
+    let safe: u64 = 0
+    for k in 0..spans.len() {
+        let sp = spans[k]
+        if sp.obj >= 0 {
+            if how.wrap && x + sp.w > how.width && out.pieces.len() > p0 { close(mut out, spans, f, p0, out.pieces.len(), from, sp.from, how); from = sp.from; p0 = out.pieces.len(); x = how.hang }
+            let n = out.ink.len()
+            out.pieces.push(Piece { x, w: sp.w, from: sp.from, to: sp.to, span: k, level: if sp.from < lv.len() { lv[sp.from] } else if rtl { 1 } else { 0 }, ink0: n, ink1: n })
+            x += sp.w
+            safe = out.pieces.len()
+            continue
+        }
+        let i = sp.from
+        while i < sp.to {
+            if s[i] == '\n' {
+                close(mut out, spans, f, p0, out.pieces.len(), from, i, how)
+                i += 1
+                from = i
+                p0 = out.pieces.len()
+                safe = p0
+                x = how.hang
+                continue
+            }
+            if s[i] == '\t' {
+                let step = how.tab * sp.sty.size
+                let w = if how.page < 0.0 { step - std.f32.rem_euclid(x, step) } else if x < how.hang - 0.5 { how.hang - x } else { step - std.f32.rem_euclid(x + how.page + 0.01, step) }
+                let n = out.ink.len()
+                out.pieces.push(Piece { x, w, from: i, to: i + 1, span: k, level: lv[i], ink0: n, ink1: n })
+                x += w
+                i += 1
+                safe = out.pieces.len()
+                continue
+            }
+            // A piece: spaces, one wide character, or letters up to a place a line may break.
+            let e = i
+            let space = s[i] == ' '
+            if space {
+                while e < sp.to && s[e] == ' ' && lv[e] == lv[i] { e += 1 }
+            } else if wide(s[i]) {
+                e = std.num.min(i + 3, sp.to)
+                // Closing marks do not start a line.
+                while e + 2 < sp.to && s[e] == 0xE3 && s[e + 1] == 0x80 && (s[e + 2] == 0x81 || s[e + 2] == 0x82 || s[e + 2] == 0x8D) { e += 3 }
+            } else {
+                while e < sp.to && s[e] != ' ' && s[e] != '\t' && s[e] != '\n' && !wide(s[e]) && lv[e] == lv[i] {
+                    let b = s[e]
+                    e += 1
+                    if (b == '-' || (b == '/' && how.page < 0.0)) && e < sp.to && e - i > 1 && s[e] != b { break }
+                }
+            }
+            let word = facing(s[i..e], lv[i])
+            let key = f.shape(sp.sty.face, word)
+            let w = shape_w(f, key) * sp.sty.size + spread(f, key, sp.sty)
+            if how.wrap && !space && x + w > how.width {
+                if safe > p0 && safe == out.pieces.len() || (safe > p0 && safe < out.pieces.len()) {
+                    // End the line at the last safe place and carry the rest down.
+                    let cut = out.pieces[safe - 1].to
+                    close(mut out, spans, f, p0, safe, from, cut, how)
+                    from = cut
+                    p0 = safe
+                    let back = if safe < out.pieces.len() { out.pieces[safe].x } else { x }
+                    for q in safe..out.pieces.len() { out.pieces[q].x += how.hang - back }
+                    // Their letters go with them.
+                    if safe < out.pieces.len() { for g in out.pieces[safe].ink0..out.ink.len() { out.ink[g].x += how.hang - back } }
+                    x = x - back + how.hang
+                }
+                if x + w > how.width {
+                    // What has no place to break and is longer than the line breaks between letters.
+                    i = chop(mut out, mut f, s, sp, k, i, e, lv, mut x, mut p0, mut from, spans, how)
+                    safe = p0
+                    continue
+                }
+            }
+            let n0 = out.ink.len()
+            pour(mut out, f, key, x, i, sp.sty)
+            out.pieces.push(Piece { x, w, from: i, to: e, span: k, level: lv[i], ink0: n0, ink1: out.ink.len() })
+            x += w
+            let prev = s[e - 1]
+            if space || wide(s[i]) || prev == '-' || prev == '/' { safe = out.pieces.len() }
+            i = e
+        }
+    }
+    close(mut out, spans, f, p0, out.pieces.len(), from, s.len(), how)
+    out.spans = spans
+    out
+}
+
+/// Brackets open toward the text they hold, so they turn around in right-to-left runs.
+priv fn facing(w: [u8], level: u8) -> str {
+    let s = std.text.from_utf8_lossy(w)
+    if level % 2 == 0 { return s }
+    let hit = false
+    for i in 0..w.len() { let b = w[i]; if b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' || b == '<' || b == '>' || b == 0xAB || b == 0xBB { hit = true } }
+    if !hit { return s }
+    let o = std.bytes.Bytes.new()
+    for i in 0..w.len() {
+        let b = w[i]
+        let pair = i > 0 && w[i - 1] == 0xC2
+        o.push_byte(if b == '(' { ')' } else if b == ')' { '(' } else if b == '[' { ']' } else if b == ']' { '[' } else if b == '{' { '}' } else if b == '}' { '{' } else if b == '<' { '>' } else if b == '>' { '<' } else if pair && b == 0xAB { 0xBB } else if pair && b == 0xBB { 0xAB } else { b })
+    }
+    std.text.from_utf8_lossy(o)
+}
+
+priv fn shape_w(f: Fonts, k: u64) -> f32 { if f.shapes.get_view(k) is .Some(s) { s.w } else { 0.0 } }
+
+/// What letter spacing adds to a word.
+priv fn spread(f: Fonts, k: u64, st: Sty) -> f32 {
+    if st.track == 0.0 { return 0.0 }
+    let n: f32 = 0.0
+    if f.shapes.get_view(k) is .Some(s) { for g in s.ink { if g.adv > 0.0 { n += st.track } } }
+    n
+}
+
+priv fn pour(mut out: Laid, f: Fonts, key: u64, x0: f32, at: u64, st: Sty) {
+    let x = x0
+    if f.shapes.get_view(key) is .Some(s) {
+        for g in s.ink {
+            let adv = g.adv * st.size + (if g.adv > 0.0 { st.track } else { 0.0 })
+            out.ink.push(Gl { face: g.face, gid: g.gid, x: x + g.dx * st.size, y: -g.dy * st.size - st.lift, at: (at + g.at.to_u64()).to_u32(), adv })
+            x += adv
+        }
+    }
+}
+
+priv fn chop(mut out: Laid, mut f: Fonts, s: [u8], sp: Span, k: u64, i0: u64, e: u64, lv: Vec<u8>, mut x: f32, mut p0: u64, mut from: u64, spans: Vec<Span>, how: How) -> u64 {
+    let i = i0
+    let lim = e
+    let from_i = i
+    let w: f32 = 0.0
+    // Grow letter by letter until the line is full.
+    while i < lim {
+        let n = i + 1
+        while n < lim && s[n] >= 128 && s[n] < 192 { n += 1 }
+        let word = std.text.from_utf8_lossy(s[from_i..n])
+        let nw = f.width(sp.sty.face, sp.sty.size, word) + (if sp.sty.track == 0.0 { 0.0 } else { let k = f.shape(sp.sty.face, word); spread(f, k, sp.sty) })
+        if x + nw > how.width && (i > from_i || x > how.hang) { break }
+        i = n
+        w = nw
+    }
+    if i > from_i {
+        let key = f.shape(sp.sty.face, facing(s[from_i..i], lv[from_i]))
+        let n0 = out.ink.len()
+        pour(mut out, f, key, x, from_i, sp.sty)
+        out.pieces.push(Piece { x, w, from: from_i, to: i, span: k, level: lv[from_i], ink0: n0, ink1: out.ink.len() })
+        x += w
+    }
+    if i < lim {
+        close(mut out, spans, f, p0, out.pieces.len(), from, i, how)
+        from = i
+        p0 = out.pieces.len()
+        x = how.hang
+    }
+    i
+}
+
+/// Finishes a line: vertical metrics, visual order, alignment.
+priv fn close(mut out: Laid, spans: Vec<Span>, f: Fonts, a: u64, b: u64, from: u64, to: u64, how: How) {
+    let up: f32 = 0.0
+    let dn: f32 = 0.0
+    let tall: f32 = 0.0
+    for i in a..b {
+        let sp = spans[out.pieces[i].span]
+        if sp.obj >= 0 {
+            up = std.f32.max(up, sp.h)
+            dn = std.f32.max(dn, sp.d)
+            if sp.h + sp.d > sp.sty.size * how.lead { tall = std.f32.max(tall, sp.h + sp.d + 6.0) }
+        } else {
+            up = std.f32.max(up, f.ascent(sp.sty.face) * sp.sty.size)
+            dn = std.f32.max(dn, f.descent(sp.sty.face) * sp.sty.size)
+            tall = std.f32.max(tall, sp.sty.size * how.lead)
+        }
+    }
+    if a == b {
+        let st = near_style(spans, from)
+        up = f.ascent(st.face) * st.size
+        dn = f.descent(st.face) * st.size
+        tall = st.size * how.lead
+    }
+    tall = std.f32.max(tall, up + dn)
+    // Right-to-left stretches are turned around, deepest first.
+    let end = b
+    if b > a {
+        let top: u8 = 0
+        for i in a..b { top = std.num.max(top, out.pieces[i].level) }
+        if top > 0 { reorder(mut out, a, b, top, if out.rtl { 1 } else { 0 }, if out.lines.len() > 0 { how.hang } else { 0.0 }) }
+    }
+    let w: f32 = 0.0
+    for i in a..b { w = std.f32.max(w, out.pieces[i].x + out.pieces[i].w) }
+    // Trailing spaces hang outside the measure.
+    let hang: f32 = 0.0
+    if b > a && !out.rtl { let l = out.pieces[b - 1]; if l.ink1 > l.ink0 && spans[l.span].obj < 0 && l.level == 0 { hang = space_w(out, l) } }
+    let first = if out.lines.len() > 0 { how.hang } else { 0.0 }
+    let shift: f32 = if how.align == CENTRE { (how.width - (w - hang)) / 2.0 } else if (how.align == END) != out.rtl { how.width - (w - hang) } else { 0.0 }
+    if out.rtl && how.align == START { shift = how.width - w - first }
+    if how.wrap == false { shift = 0.0 }
+    if shift != 0.0 {
+        for i in a..b {
+            out.pieces[i].x += shift
+            for g in out.pieces[i].ink0..out.pieces[i].ink1 { out.ink[g].x += shift }
+        }
+    }
+    out.lines.push(Line { y: out.h, h: tall, base: (tall - up - dn) / 2.0 + up, from, to, p0: a, p1: end, w: w - hang })
+    out.h += tall
+    out.w = std.f32.max(out.w, w - hang)
+}
+
+/// Whether a piece is only spaces, by its glyphs all sharing one advance and no ink is not known
+/// here, so the source range tells: spaces are one byte each.
+priv fn space_w(out: Laid, p: Piece) -> f32 {
+    let n = p.ink1 - p.ink0
+    if n == p.to - p.from && n > 0 {
+        let same = true
+        for i in p.ink0..p.ink1 { if out.ink[i].gid != out.ink[p.ink0].gid { same = false } }
+        if same && out.ink[p.ink0].adv < 0.4 * 16.0 && n == 1 { return 0.0 }
+    }
+    0.0
+}
+
+priv fn near_style(spans: Vec<Span>, at: u64) -> Sty {
+    let st = Sty.new(SOFT, 16.0, 0xFF000000)
+    for s in spans { if s.from <= at { st = s.sty } }
+    if spans.len() > 0 && spans[0].from > at { st = spans[0].sty }
+    st
+}
+
+priv fn reorder(mut out: Laid, a: u64, b: u64, top: u8, base: u8, x0: f32) {
+    let order: Vec<u64> = []
+    for i in a..b { order.push(i) }
+    let lv = top
+    while lv > 0 {
+        let i: u64 = 0
+        while i < order.len() {
+            if out.pieces[order[i]].level < lv { i += 1; continue }
+            let j = i
+            while j < order.len() && out.pieces[order[j]].level >= lv { j += 1 }
+            let (l, r) = (i, j - 1)
+            while l < r { order.swap(l, r); l += 1; r -= 1 }
+            i = j
+        }
+        lv -= 1
+    }
+    let x = x0
+    for i in order {
+        let p = out.pieces[i]
+        let move_by = x - p.x
+        out.pieces[i].x = x
+        if p.level % 2 == 1 {
+            // Letters inside the piece run right to left; marks stay on their letter.
+            let e = x + p.w
+            let run = x
+            for g in p.ink0..p.ink1 {
+                let q = out.ink[g]
+                let own = q.x - (p.x + (run - x))
+                out.ink[g].x = e - (run - x) - q.adv + own
+                run += q.adv
+            }
+        } else {
+            for g in p.ink0..p.ink1 { out.ink[g].x += move_by }
+        }
+        x += p.w
+    }
+}
+
+// ── Finding places ──────────────────────────────────────────────────────────────────────────
+
+/// Which line holds byte `at`. At a soft break the later line wins unless `up` is set.
+pub fn Laid.line_at(l: Laid, at: u64) -> u64 {
+    let n = l.lines.len()
+    for i in 0..n {
+        let k = l.lines[i]
+        if at < k.to || i + 1 == n { return i }
+        if at == k.to && l.lines[i + 1].from > k.to { return i }
+    }
+    0
+}
+
+/// Where the caret stands before byte `at`: x, and the line's top and height.
+pub fn Laid.caret(l: Laid, at: u64) -> (f32, f32, f32) {
+    if l.lines.len() == 0 { return (0.0, 0.0, 20.0) }
+    let k = l.lines[l.line_at(at)]
+    let edge: f32 = if l.rtl { 1.0e9 } else { 0.0 }
+    let best: Option<f32> = .None
+    for i in k.p0..k.p1 {
+        let p = l.pieces[i]
+        if at >= p.from && at < p.to { best = .Some(inside(l, p, at)); break }
+        if at == p.to { best = .Some(if p.level % 2 == 1 { p.x } else { p.x + p.w }) }
+    }
+    if best is .Some(x) { return (x, k.y, k.h) }
+    let _ = edge
+    // An empty line: where the first letter would go.
+    (if l.rtl { l.w } else { 0.0 }, k.y, k.h)
+}
+
+priv fn inside(l: Laid, p: Piece, at: u64) -> f32 {
+    let before: f32 = 0.0
+    if p.ink1 == p.ink0 { return if p.level % 2 == 1 { p.x + p.w } else { p.x } }
+    for g in p.ink0..p.ink1 { if l.ink[g].at.to_u64() < at { before += l.ink[g].adv } }
+    if p.level % 2 == 1 { p.x + p.w - before } else { p.x + before }
+}
+
+/// The byte nearest a point.
+pub fn Laid.hit(l: Laid, text: [u8], x: f32, y: f32) -> u64 {
+    let n = l.lines.len()
+    if n == 0 { return 0 }
+    let i: u64 = 0
+    while i + 1 < n && y >= l.lines[i].y + l.lines[i].h { i += 1 }
+    let k = l.lines[i]
+    if k.p0 == k.p1 { return k.from }
+    let best = k.from
+    let near: f32 = 1.0e9
+    for q in k.p0..k.p1 {
+        let p = l.pieces[q]
+        let at = p.from
+        loop {
+            let c = if at == p.to { if p.level % 2 == 1 { p.x } else { p.x + p.w } } else { inside(l, p, at) }
+            // A box is entered from either side, never in the middle.
+            let d = std.f32.abs(c - x)
+            if d < near && at <= k.to { near = d; best = at }
+            if at >= p.to { break }
+            if p.ink0 == p.ink1 { at = p.to } else { at += 1; while at < p.to && text[at] >= 128 && text[at] < 192 { at += 1 } }
+        }
+    }
+    best
+}
+
+/// Boxes that cover `a..b` on each line, for selections and highlights.
+pub fn Laid.ranges(l: Laid, a: u64, b: u64, mut out: Vec<(f32, f32, f32, f32)>) {
+    for k in l.lines {
+        if b < k.from || a > k.to { continue }
+        for i in k.p0..k.p1 {
+            let p = l.pieces[i]
+            let s = std.num.max(a, p.from)
+            let e = std.num.min(b, p.to)
+            if s >= e { continue }
+            let x0 = if s == p.from { if p.level % 2 == 1 { p.x + p.w } else { p.x } } else { inside(l, p, s) }
+            let x1 = if e == p.to { if p.level % 2 == 1 { p.x } else { p.x + p.w } } else { inside(l, p, e) }
+            let l0 = std.f32.min(x0, x1)
+            let w = std.f32.abs(x1 - x0)
+            let n = out.len()
+            if n > 0 && out[n - 1].1 == k.y && std.f32.abs(out[n - 1].0 + out[n - 1].2 - l0) < 0.6 { out[n - 1].2 = l0 + w - out[n - 1].0 } else { out.push((l0, k.y, w, k.h)) }
+        }
+        if b > k.to && k.to >= a && k.p0 == k.p1 { out.push((0.0, k.y, 5.0, k.h)) }
+    }
+}

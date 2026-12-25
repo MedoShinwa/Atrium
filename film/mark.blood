@@ -1,0 +1,236 @@
+/// The app's mark as a thing that can be held: a tile with a round belly, and on it a book that is
+/// a heart. It comes out of the blood, and the blood runs off it.
+namespace film
+
+const TILE: str = "M32 1.5C55.5 1.5 62.5 8.5 62.5 32C62.5 55.5 55.5 62.5 32 62.5C8.5 62.5 1.5 55.5 1.5 32C1.5 8.5 8.5 1.5 32 1.5Z"
+const PAGE_A: str = "M31 21.4C27.7 15.2 22.5 12.4 17.2 12.8C11 13.3 7.6 18.2 7.8 24.2C8.2 35.2 20.2 41 31 53Z"
+const PAGE_B: str = "M33 21.4C36.3 15.2 41.5 12.4 46.8 12.8C53 13.3 56.4 18.2 56.2 24.2C55.8 35.2 43.8 41 33 53Z"
+const LINES: str = "M14.8 22.6L26 24.4M14.6 28.2L26 30M18.6 33.8L26 35.2"
+const SPARK: str = "M43.6 19.4C44.4 24.9 46 26.5 51.4 27.3C46 28.1 44.4 29.7 43.6 35.2C42.8 29.7 41.2 28.1 35.8 27.3C41.2 26.5 42.8 24.9 43.6 19.4Z"
+
+const GRID: u64 = 512
+/// Half the tile, and half its thickness.
+const HALF: f32 = 0.92
+const THICK: f32 = 0.15
+
+/// How far each point of the tile's face is from the edge of the tile and of the pages, in the
+/// world's measure, and how much of it is written on.
+pub struct Mark { pub tile: Vec<f32>, pub book: Vec<f32>, pub ink: Vec<f32> }
+
+fn cover(mut n: Pen, d: str, wide: f32) -> Vec<f32> {
+    let p = Plate.new(GRID, GRID)
+    let k = GRID.to_f32() / 70.0
+    n.p.clear()
+    n.p.svg(d, k, 3.0 * k, 3.0 * k)
+    if wide > 0.0 {
+        let b = vein.Box { x: 0, y: 0, w: GRID.to_i64(), h: GRID.to_i64() }
+        n.r.reset(b)
+        n.p.stroke(mut n.r, wide * k, 0.0)
+        n.m.clear()
+        n.r.finish(mut n.m)
+        return [v.to_f32() / 255.0 for v in n.m]
+    }
+    n.lay(mut p, grey(1.0), grey(1.0), 0.0, 1.0)
+    [v.x for v in p.px]
+}
+
+/// Distance to the edge for every point, below zero inside. Two sweeps, each point asking its
+/// neighbours which edge they know.
+fn reach(m: Vec<f32>) -> Vec<f32> {
+    let n = GRID.to_i64()
+    let one = 2.0 * HALF * 70.0 / 61.0 / GRID.to_f32()
+    let out: Vec<f32> = Vec.filled(GRID * GRID, 0.0f32)
+    for side in 0..2u8 {
+        let near: Vec<(f32, f32)> = Vec.filled(GRID * GRID, (1.0e6f32, 1.0e6f32))
+        for y in 0..n { for x in 0..n {
+            let i = (y * n + x).to_u64()
+            let v = if side == 0 { m[i] } else { 1.0 - m[i] }
+            // A point the edge runs through knows how far it is by how much of it is covered.
+            if v >= 0.5 { near[i] = (0.0, 0.0) }
+        } }
+        for way in 0..2u8 { for yy in 0..n {
+            let y = if way == 0 { yy } else { n - 1 - yy }
+            for turn in 0..2u8 { for xx in 0..n {
+                let x = if turn == 0 { xx } else { n - 1 - xx }
+                let i = (y * n + x).to_u64()
+                let best = near[i]
+                let bd = best.0 * best.0 + best.1 * best.1
+                let back: i64 = if way == 0 { -1 } else { 1 }
+                let here: i64 = if turn == 0 { -1 } else { 1 }
+                for q in [(here, 0i64), (0i64, back), (-1i64, back), (1i64, back)] {
+                    let (a, b) = (x + q.0, y + q.1)
+                    if a < 0 || b < 0 || a >= n || b >= n { continue }
+                    let v = near[(b * n + a).to_u64()]
+                    let (dx, dy) = (v.0.abs() + q.0.abs().to_f32(), v.1.abs() + q.1.abs().to_f32())
+                    let dd = dx * dx + dy * dy
+                    if dd < bd { bd = dd; best = (dx, dy) }
+                }
+                near[i] = best
+            } }
+        } }
+        for i in 0..out.len() {
+            let l = std.f32.sqrt(near[i].0 * near[i].0 + near[i].1 * near[i].1)
+            if side == 0 { if l > 0.0 { out[i] = (l - 0.5) * one } } else if l > 0.0 { out[i] = -(l - 0.5) * one }
+        }
+    }
+    // Smooth over the steps between points.
+    let g = GRID
+    for _ in 0..7u8 {
+        let a = out.clone()
+        for y in 1..g - 1 { for x in 1..g - 1 { let i = y * g + x; out[i] = (a[i] * 4.0 + (a[i - 1] + a[i + 1] + a[i - g] + a[i + g]) * 2.0 + a[i - g - 1] + a[i - g + 1] + a[i + g - 1] + a[i + g + 1]) / 16.0 } }
+    }
+    out
+}
+
+pub fn Mark.new(mut n: Pen) -> Mark {
+    let tile = cover(mut n, TILE, 0.0)
+    let a = cover(mut n, PAGE_A, 0.0)
+    let b = cover(mut n, PAGE_B, 0.0)
+    let book: Vec<f32> = [lo(a[i] + b[i], 1.0) for i in 0..a.len()]
+    let l = cover(mut n, LINES, 2.5)
+    let k = cover(mut n, SPARK, 0.0)
+    Mark { tile: reach(tile), book: reach(book), ink: [lo(l[i] + k[i], 1.0) for i in 0..l.len()] }
+}
+
+/// Between the four nearest points of a face of the mark; `x` and `y` in the tile's own measure.
+@inline @overflow(wrap)
+fn face_at(v: Vec<f32>, x: f32, y: f32) -> f32 {
+    let k = GRID.to_f32() * 61.0 / 70.0 / (2.0 * HALF)
+    let u = lo(hi(x * k + GRID.to_f32() * 0.5, 0.0), GRID.to_f32() - 2.0)
+    let w = lo(hi(GRID.to_f32() * 0.5 - y * k, 0.0), GRID.to_f32() - 2.0)
+    let (a, b) = (u.to_u64(), w.to_u64())
+    let (fx, fy) = (u - a.to_f32(), w - b.to_f32())
+    let i = b * GRID + a
+    mix(mix(v[i], v[i + 1], fx), mix(v[i + GRID], v[i + GRID + 1], fx), fy)
+}
+
+/// Distance to the tile and to the pages.
+fn body(m: Mark, p: V3) -> (f32, f32) {
+    let r = std.f32.sqrt(p.x * p.x + p.y * p.y)
+    // Outside the picture of distances, the way back to it counts too.
+    let (ox, oy) = (hi(p.x.abs() - HALF * 1.12, 0.0), hi(p.y.abs() - HALF * 1.12, 0.0))
+    let out = std.f32.sqrt(ox * ox + oy * oy)
+    let e: f32 = 0.05
+    let a = face_at(m.tile, p.x, p.y) + out + e
+    // Its belly: thicker in the middle.
+    let belly = THICK + 0.024 * hi(1.0 - r * r, -0.6)
+    let b = p.z.abs() - belly + e
+    let tile = std.f32.sqrt(hi(a, 0.0) * hi(a, 0.0) + hi(b, 0.0) * hi(b, 0.0)) + lo(hi(a, b), 0.0) - e
+    let f: f32 = 0.022
+    if p.z < 0.0 || out > 0.3 { return (tile * 0.92, 9.0) }
+    let c = face_at(m.book, p.x, p.y) + out + f
+    // Pages rise from the fold outwards, as an open book does.
+    let rise = 0.055 + 0.05 * sat(1.0 - (p.x.abs() - 0.30).abs() / 0.5)
+    let g = (p.z - belly).abs() - rise + f
+    let book = std.f32.sqrt(hi(c, 0.0) * hi(c, 0.0) + hi(g, 0.0) * hi(g, 0.0)) + lo(hi(c, g), 0.0) - f
+    (tile * 0.92, book * 0.92)
+}
+
+/// How thick the blood still is on a place of the face: it runs down in fingers.
+fn coat(w: World, s: Shot, x: f32, y: f32) -> f32 {
+    let k = s.drain
+    if k >= 1.0 { return 0.0 }
+    let a = swirl_at(w, x * 74.0 + 40.0, 11.0)
+    let b = swirl_at(w, x * 171.0 + 90.0, 63.0)
+    let own = 1.0 + 0.62 * a + 0.35 * b
+    let edge = 1.15 - 2.9 * k * k * (0.72 + 0.5 * own) - 0.20 * a * k
+    let lump = 0.10 * swirl_at(w, x * 60.0, y * 38.0 + s.t * 9.0)
+    let sheet = soft(0.10, -0.06, y - edge + lump)
+    // What stays behind in thin threads until the end.
+    let thread = soft(0.30, 0.62, swirl_at(w, x * 210.0 + 300.0, 180.0 + y * 3.0)) * soft(0.95, 0.55, k) * soft(0.9, 0.2, y - edge)
+    hi(sheet, thread * 0.8)
+}
+
+fn whole(w: World, s: Shot, pose: Pose, p: V3, alone: bool) -> f32 {
+    let (a, b) = body(w.mark, pose.within(p))
+    let v = lo(a, b)
+    if alone || s.cling <= 0.0 { return v }
+    // Where it meets the sea the blood climbs a little.
+    let h = p.y
+    let k = s.cling
+    let q = sat(0.5 + 0.5 * (h - v) / k)
+    mix(h, v, q) - k * q * (1.0 - q)
+}
+
+/// The mark along a line of sight. `alone` leaves the sea out: for mirrors.
+pub fn logo_ray(w: World, s: Shot, o: V3, d: V3, alone: bool) -> (f32, V3) {
+    let .Some(pose) = s.logo else { return (0.0, NONE) }
+    // A ball around it, wide enough for the hem where it meets the sea.
+    let c = o.sub(pose.at)
+    let r: f32 = if alone { 1.35 } else { 2.0 }
+    let b = c.dot(d)
+    let q = b * b - (c.dot(c) - r * r)
+    if q <= 0.0 { return (0.0, NONE) }
+    let t = hi(-b - std.f32.sqrt(q), 0.0)
+    let end = -b + std.f32.sqrt(q)
+    if end <= 0.0 { return (0.0, NONE) }
+    let hit = false
+    let small: f32 = if alone { 0.005 } else { 0.0014 }
+    for _ in 0..80u32 {
+        let p = o.plus(d, t)
+        let v = whole(w, s, pose, p, alone)
+        if v < small { hit = true; break }
+        t += v * 0.94
+        if t > end { break }
+    }
+    if !hit { return (0.0, NONE) }
+    let p = o.plus(d, t)
+    let l = pose.within(p)
+    let (dt, db) = body(w.mark, l)
+    let own = lo(dt, db)
+    // The sea itself is drawn by the sea, but for the hem that clings.
+    let hold = if alone || own < 0.004 { 1.0f32 } else { soft(s.cling * 0.85 + 0.005, s.cling * 0.25 + 0.004, own) }
+    if hold <= 0.0 { return (0.0, NONE) }
+    let e: f32 = 0.0022
+    let v = whole(w, s, pose, p, alone)
+    let n = v3(whole(w, s, pose, v3(p.x + e, p.y, p.z), alone) - v, whole(w, s, pose, v3(p.x, p.y + e, p.z), alone) - v, whole(w, s, pose, v3(p.x, p.y, p.z + e), alone) - v).unit()
+    let hem = if alone { 0.0 } else { soft(0.004, 0.02, own) }
+    let th = hi(coat(w, s, l.x, l.y), hem)
+    let clean = NONE
+    if th < 0.999 { clean = skin(w, s, d, n, l, db < dt, pose) }
+    if th <= 0.001 { return (t, clean) }
+    // The edge of the running blood is round, so it shines there.
+    let g: f32 = 0.012
+    let (cx, cy) = (coat(w, s, l.x + g, l.y) - coat(w, s, l.x - g, l.y), coat(w, s, l.x, l.y + g) - coat(w, s, l.x, l.y - g))
+    // It never lies flat: slow folds go down with it.
+    let (fx, fy) = (l.x * 95.0 + l.z * 60.0, l.y * 26.0 + s.t * 26.0)
+    let fold = swirl_at(w, fx + 3.0, fy) - swirl_at(w, fx - 3.0, fy)
+    let fall = swirl_at(w, fx, fy + 3.0) - swirl_at(w, fx, fy - 3.0)
+    let m = n.plus(pose.x, -cx * 0.55 - fold * 1.1 * th).plus(pose.y, -cy * 0.55 - fall * 0.8 * th).unit()
+    let c = clean.mix(wet(w, s, d, m, 0.09 + 0.25 * (1.0 - th)).plus(sky(s, d.mirror(m)), 0.09), soft(0.0, 0.35, th))
+    if hold < 1.0 && d.y < -0.001 { c = sea(w, s, o, d, -o.y / d.y).c.mix(c, hold) }
+    (t, c)
+}
+
+/// Colours from the top of the tile to its foot.
+fn glow(t: f32) -> V3 {
+    let a = v3(0.88, 0.052, 0.040)
+    let b = v3(0.56, 0.009, 0.019)
+    let c = v3(0.15, 0.002, 0.009)
+    if t < 0.5 { a.mix(b, t * 2.0) } else { b.mix(c, t * 2.0 - 1.0) }
+}
+
+fn skin(w: World, s: Shot, d: V3, n: V3, l: V3, page: bool, pose: Pose) -> V3 {
+    let c = hi(-d.dot(n), 0.0)
+    let f = 0.04 + 0.96 * powi5(1.0 - c)
+    let r = sky(s, d.mirror(n))
+    let key = hi(n.dot(s.key), 0.0)
+    let fill = 0.5 + 0.5 * n.dot(v3(0.0, 0.3, 0.95))
+    let rim = hi(n.dot(s.rim), 0.0)
+    let e: f32 = 0.0
+    for q in s.lamps { e += q.power }
+    let under = hi(0.25 - n.y, 0.0) * e
+    let light = v3(1.0, 0.92, 0.89).scale((key * 0.95 + fill * 0.34) * s.gleam).plus(v3(1.0, 0.10, 0.08), rim * 1.0 * s.gleam + under * 0.30).add(v3(0.02, 0.006, 0.006))
+    let v = 0.5 - l.y / (2.0 * HALF)
+    if page {
+        // Paper, darker towards the fold, with its lines and its spark.
+        let fold = sat(1.0 - l.x.abs() / 0.16)
+        let ink = if l.z > THICK { face_at(w.mark.ink, l.x, l.y) } else { 0.0 }
+        let paper = v3(1.02, 0.97, 0.95).scale(1.0 - 0.45 * fold * fold)
+        return paper.mix(glow(0.2 + v * 0.5), ink).mul(light).plus(r, f * 0.4)
+    }
+    // The pages throw a soft shadow on the tile.
+    let near = if l.z > 0.0 { soft(0.13, 0.0, face_at(w.mark.book, l.x - 0.02, l.y + 0.045)) } else { 0.0 }
+    let base = glow(sat(v * 1.02 + l.x * 0.12))
+    base.mul(light.scale(1.0 - 0.55 * near)).plus(base, 0.10 * s.gleam).plus(r, f * 0.9 + 0.015)
+}

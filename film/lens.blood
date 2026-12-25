@@ -1,0 +1,248 @@
+/// From light to a picture: how each point is looked at, what glows, and what film does to it.
+namespace film
+
+pub const W: u64 = 1920
+pub const H: u64 = 1080
+
+/// The picture while it is made: light, distance, and at a quarter of the size the light of words
+/// that shines up through the air.
+pub struct Reel { pub w: u64, pub h: u64, pub light: Plate, far: Vec<f32>, beam: Vec<f32> }
+
+pub fn Reel.new(w: u64, h: u64) -> Reel { Reel { w, h, light: Plate.new(w, h), far: Vec.filled(w * h, 0.0f32), beam: Vec.filled((w / 4) * (h / 4), 0.0f32) } }
+
+@inline(always)
+fn ray(s: Shot, w: f32, h: f32, x: f32, y: f32) -> V3 { s.ahead.plus(s.right, (x - w * 0.5) / (h * 0.5) * s.wide).plus(s.up, (h * 0.5 - y) / (h * 0.5) * s.wide).unit() }
+
+@inline(always)
+fn tame(c: V3) -> f32 { let m = hi(c.x, hi(c.y, c.z)); m / (1.0 + m) }
+
+/// Where a place in the world is on the picture, and how far in front.
+fn place(s: Shot, w: f32, h: f32, p: V3) -> (f32, f32, f32) {
+    let d = p.sub(s.eye)
+    let z = d.dot(s.ahead)
+    let k = h * 0.5 / s.wide / (if z.abs() < 0.0001 { 0.0001f32 } else { z })
+    (w * 0.5 + d.dot(s.right) * k, h * 0.5 - d.dot(s.up) * k, z)
+}
+
+/// The world, once for every point, and four times more where neighbours differ.
+pub fn Reel.shoot(mut r: Reel, w: World, s: Shot) {
+    let (fw, fh) = (r.w.to_f32(), r.h.to_f32())
+    for i in 0..r.beam.len() { r.beam[i] = 0.0 }
+    let qw = r.w / 4
+    let qh = r.h / 4
+    for y in 0..r.h { for x in 0..r.w {
+        let q = look(w, s, s.eye, ray(s, fw, fh, x.to_f32() + 0.5, y.to_f32() + 0.5))
+        let i = y * r.w + x
+        r.light.px[i] = q.c
+        r.far[i] = q.far
+        if q.beam > 0.0 && y / 4 < qh && x / 4 < qw { r.beam[y / 4 * qw + x / 4] += q.beam * 0.0625 }
+    } }
+    let last: Vec<f32> = [tame(c) for c in r.light.px]
+    for y in 1..r.h - 1 { for x in 1..r.w - 1 {
+        let i = y * r.w + x
+        let v = last[i]
+        let d = hi(hi((v - last[i - 1]).abs(), (v - last[i + 1]).abs()), hi((v - last[i - r.w]).abs(), (v - last[i + r.w]).abs()))
+        if d < 0.075 { continue }
+        let c = r.light.px[i]
+        let k = 1.0 / (1.0 + hi(c.x, hi(c.y, c.z)))
+        let sum = c.scale(k)
+        let all = k
+        for o in [(0.125f32, 0.375f32), (0.875f32, 0.625f32), (0.375f32, 0.875f32), (0.625f32, 0.125f32)] {
+            let g = look(w, s, s.eye, ray(s, fw, fh, x.to_f32() + o.0, y.to_f32() + o.1)).c
+            let m = 1.0 / (1.0 + hi(g.x, hi(g.y, g.z)))
+            sum = sum.plus(g, m)
+            all += m
+        }
+        r.light.px[i] = sum.scale(1.0 / all)
+    } }
+}
+
+/// Drops in the air: small balls, drawn out along their way.
+pub fn Reel.rain(mut r: Reel, w: World, s: Shot, v: Vec<Drop>) {
+    let (fw, fh) = (r.w.to_f32(), r.h.to_f32())
+    let f = fh * 0.5 / s.wide
+    for q in v {
+        let (cx, cy, z) = place(s, fw, fh, q.at)
+        if z < 0.25 { continue }
+        let rad = hi(q.r * f / z, 0.35)
+        if rad > 260.0 { continue }
+        let faint = lo(q.r * f / z / 0.7, 1.0)
+        // Its way over the picture during one picture.
+        let (gx, gy) = (q.go.dot(s.right), -q.go.dot(s.up))
+        let sp = std.f32.sqrt(gx * gx + gy * gy)
+        let long = 1.0 + lo(sp * 0.16, 1.1)
+        let (ux, uy) = if sp > 0.01 { (gx / sp, gy / sp) } else { (0.0f32, 1.0f32) }
+        let m = rad * long + 1.5
+        let (x0, x1) = (hi(cx - m, 0.0), lo(cx + m, fw - 1.0))
+        let (y0, y1) = (hi(cy - m, 0.0), lo(cy + m, fh - 1.0))
+        if x1 <= x0 || y1 <= y0 { continue }
+        for y in y0.to_u64()..y1.to_u64() + 1 { for x in x0.to_u64()..x1.to_u64() + 1 {
+            let i = y * r.w + x
+            if r.far[i] < z { continue }
+            let (dx, dy) = (x.to_f32() + 0.5 - cx, y.to_f32() + 0.5 - cy)
+            let a = (dx * ux + dy * uy) / long
+            let b = dx * uy - dy * ux
+            let l = std.f32.sqrt(a * a + b * b) / rad
+            let on = sat((1.0 - l) * rad + 0.5) * faint
+            if on <= 0.0 { continue }
+            let e = lo(l, 0.985)
+            let nz = std.f32.sqrt(1.0 - e * e)
+            // Back from the drawn-out shape to a ball.
+            let (px, py) = ((a * ux + b * uy) / rad, (a * uy - b * ux) / rad)
+            let k = if l > 0.985 { 0.985 / l } else { 1.0 }
+            let n = s.right.scale(px * k).plus(s.up, -py * k).plus(s.ahead, -nz).unit()
+            let c = wet(w, s, q.at.sub(s.eye).unit(), n, 0.22 + 0.16 * nz)
+            r.light.px[i] = r.light.px[i].mix(c, on)
+        } }
+    }
+}
+
+/// Light that stands in the air above lit words: each point gathers what lies between it and the
+/// lamp far below.
+pub fn Reel.shafts(mut r: Reel, s: Shot) {
+    if s.words.len() == 0 { return }
+    let best: u64 = 0
+    for i in 0..s.words.len() { if s.words[i].power > s.words[best].power { best = i } }
+    let at = s.words[best].at
+    let (fw, fh) = (r.w.to_f32(), r.h.to_f32())
+    let (lx, ly, z) = place(s, fw, fh, v3(at.x, -3.4, at.z))
+    if z < 0.2 { return }
+    let (qw, qh) = (r.w / 4, r.h / 4)
+    let (gx, gy) = (lx / 4.0, ly / 4.0)
+    let a = r.beam.clone()
+    for pass in 0..2u8 {
+        let reach: f32 = if pass == 0 { 0.42 } else { 0.035 }
+        let o: Vec<f32> = Vec.filled(qw * qh, 0.0f32)
+        for y in 0..qh { for x in 0..qw {
+            let (dx, dy) = ((gx - x.to_f32()) * reach / 26.0, (gy - y.to_f32()) * reach / 26.0)
+            let sum: f32 = 0.0
+            let k: f32 = 1.0
+            let (px, py) = (x.to_f32(), y.to_f32())
+            for _ in 0..26u8 {
+                if px >= 0.0 && py >= 0.0 { let (i, j) = (px.to_u64(), py.to_u64()); if i < qw && j < qh { sum += a[j * qw + i] * k } }
+                px += dx
+                py += dy
+                if pass == 0 { k *= 0.952 }
+            }
+            o[y * qw + x] = sum / 26.0
+        } }
+        a = o
+    }
+    // Back at full size, soft between the points.
+    for y in 0..r.h { for x in 0..r.w {
+        let (u, v) = (hi(x.to_f32() / 4.0 - 0.375, 0.0), hi(y.to_f32() / 4.0 - 0.375, 0.0))
+        let (i, j) = (std.num.min(u.to_u64(), qw - 2), std.num.min(v.to_u64(), qh - 2))
+        let (p, q) = (lo(u - i.to_f32(), 1.0), lo(v - j.to_f32(), 1.0))
+        let c = j * qw + i
+        let e = mix(mix(a[c], a[c + 1], p), mix(a[c + qw], a[c + qw + 1], p), q)
+        if e > 0.0005 { let g = y * r.w + x; r.light.px[g] = r.light.px[g].plus(v3(0.62, 0.050, 0.036), e) }
+    } }
+}
+
+/// Dust in the light, near and far, some of it out of focus.
+pub fn Reel.dust(mut r: Reel, s: Shot, focus: f32) {
+    let (fw, fh) = (r.w.to_f32(), r.h.to_f32())
+    let f = fh * 0.5 / s.wide
+    let size: V3 = v3(9.0, 5.0, 9.0)
+    for i in 0..420u32 {
+        let k = i * 7 + 70001
+        let rise = 0.05 + 0.12 * dice(k + 3)
+        let p = v3(dice(k) * size.x + 0.25 * std.f32.sin(s.t * 0.4 + dice(k + 5) * TAU), dice(k + 1) * size.y + s.t * rise, dice(k + 2) * size.z + 0.25 * std.f32.cos(s.t * 0.33 + dice(k + 6) * TAU))
+        // The cloud goes along with the camera without being seen to.
+        let q = v3(around(p.x - s.eye.x, size.x), around(p.y - s.eye.y, size.y), around(p.z - s.eye.z, size.z))
+        let at = s.eye.add(q)
+        if at.y < 0.03 { continue }
+        let z = q.dot(s.ahead)
+        if z < 0.35 { continue }
+        let edge = lo(lo(1.0 - q.x.abs() / (size.x * 0.5), 1.0 - q.y.abs() / (size.y * 0.5)), 1.0 - q.z.abs() / (size.z * 0.5))
+        let e: f32 = 0.10 * s.sky
+        for l in s.lamps { let (dx, dz) = (at.x - l.x, at.z - l.z); e += l.power * std.f32.exp(-(dx * dx + dz * dz) / (l.wide * l.wide * 1.6) - at.y * 0.55) }
+        let blur = (1.0 / z - 1.0 / focus).abs() * 26.0
+        let rad = lo(hi(f * 0.0052 * (0.5 + dice(k + 4)) / z, 0.9) + blur, 44.0)
+        let power = lo(2.6 / (rad * rad), 1.3) * sat(edge * 5.0) * (0.35 + 2.6 * e) * (0.55 + 0.45 * std.f32.sin(s.t * (1.0 + 2.0 * dice(k + 6)) + dice(k) * 40.0))
+        if power < 0.002 { continue }
+        let c = v3(1.0, 0.20, 0.13).scale(power)
+        let (cx, cy, _) = place(s, fw, fh, at)
+        let (x0, x1) = (hi(cx - rad - 1.0, 0.0), lo(cx + rad + 1.0, fw - 1.0))
+        let (y0, y1) = (hi(cy - rad - 1.0, 0.0), lo(cy + rad + 1.0, fh - 1.0))
+        if x1 <= x0 || y1 <= y0 { continue }
+        for y in y0.to_u64()..y1.to_u64() + 1 { for x in x0.to_u64()..x1.to_u64() + 1 {
+            let g = y * r.w + x
+            if r.far[g] < z { continue }
+            let (dx, dy) = (x.to_f32() + 0.5 - cx, y.to_f32() + 0.5 - cy)
+            let l = std.f32.sqrt(dx * dx + dy * dy)
+            let on = sat(rad - l + 0.5) * (0.75 + 0.25 * sat(l / rad))
+            if on > 0.0 { r.light.px[g] = r.light.px[g].plus(c, on) }
+        } }
+    }
+}
+
+@inline(always)
+fn around(v: f32, size: f32) -> f32 { v - size * std.f32.floor(v / size + 0.5) }
+
+/// What is bright spills over: near, far and very far.
+pub fn Reel.bloom(mut r: Reel, k: f32) {
+    let a = r.light.small(4)
+    for i in 0..a.px.len() {
+        let c = a.px[i]
+        let m = hi(c.x, hi(c.y, c.z))
+        let e = hi(m - 0.42, 0.0)
+        a.px[i] = c.scale(lo(e / (m + 0.0001), 1.0) * lo(1.0, 5.0 / (m + 0.0001)))
+    }
+    a.blur(2)
+    let b = a.small(2)
+    b.blur(5)
+    let c = b.small(2)
+    c.blur(11)
+    let (fw, fh) = (1.0 / r.w.to_f32(), 1.0 / r.h.to_f32())
+    for y in 0..r.h {
+        let v = (y.to_f32() + 0.5) * fh
+        for x in 0..r.w {
+            let u = (x.to_f32() + 0.5) * fw
+            let q = a.at(u, v).scale(0.20).plus(b.at(u, v), 0.26).plus(c.at(u, v), 0.42)
+            let i = y * r.w + x
+            r.light.px[i] = r.light.px[i].plus(q, k)
+        }
+    }
+}
+
+/// Curves of the film: 4096 steps from light to a byte, in quarters of a step.
+pub fn curve() -> Vec<f32> {
+    let v: Vec<f32> = []
+    for i in 0..4097u32 {
+        let x = i.to_f32() / 4096.0
+        v.push(255.0 * (if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 }))
+    }
+    v
+}
+
+/// Develops the picture: highlights roll off towards white, corners fall off, a little grain.
+@overflow(wrap)
+pub fn Reel.develop(r: Reel, curve: Vec<f32>, n: u32, open: f32, corners: f32, mut out: Vec<u8>) {
+    out.clear()
+    out.reserve(r.w * r.h * 3)
+    let (hw, hh) = (r.w.to_f32() * 0.5, r.h.to_f32() * 0.5)
+    let seed = n * 1664525u32 + 1013904223u32
+    for y in 0..r.h {
+        let dy = (y.to_f32() - hh) / hh
+        for x in 0..r.w {
+            let dx = (x.to_f32() - hw) / hw
+            let q = dx * dx * 0.62 + dy * dy * 0.38
+            let k = open * (1.0 - corners * q * (0.55 + 0.45 * q))
+            let c = r.light.px[y * r.w + x].scale(k)
+            // Very bright red leans to coral, as it does in an eye.
+            let much = hi(c.x - 0.55, 0.0)
+            let (a, b, d) = (c.x, c.y + much * 0.070, c.z + much * 0.045)
+            seed = seed * 1664525u32 + 1013904223u32
+            let grain = ((seed >> 16) & 1023).to_f32() / 1023.0 - 0.5
+            for v in [a, b, d] {
+                // A soft foot keeps the dark parts dark.
+                let e = (1.0 - std.f32.exp(-v * 1.42)) * (v + 0.004) / (v + 0.030)
+                let i = sat(e) * 4095.0
+                let j = i.to_u64()
+                let f = curve[j] + (curve[j + 1] - curve[j]) * (i - j.to_f32())
+                out.push((lo(hi(f + grain * (1.0 + f * 0.022), 0.0), 255.0) + 0.5).to_u8())
+            }
+        }
+    }
+}

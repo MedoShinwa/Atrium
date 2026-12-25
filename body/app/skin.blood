@@ -1,0 +1,114 @@
+/// Colour. Arteries are red and veins are blue, here as in an atlas: links out are red, links in
+/// are blue, and everything else is flesh.
+namespace atrium.skin
+
+@derive(Copy)
+pub struct Skin {
+    dark: bool
+    bg: u32
+    side: u32
+    lift: u32
+    line: u32
+    ink: u32
+    soft: u32
+    faint: u32
+    art: u32
+    ven: u32
+    on_art: u32
+    sel: u32
+    good: u32
+    warn: u32
+    /// Code: keyword, text, comment, number, type, function.
+    code: [u32; 6]
+}
+
+pub fn named(t: str, hue: f64) -> Skin {
+    match t {
+        "chalk" => Skin {
+            dark: false, bg: 0xFFFBF6F9, side: 0xFFF1E7EE, lift: 0xFFFFFFFF, line: 0xFFDFCBD7, ink: 0xFF33101C, soft: 0xFF75495A, faint: 0xFFA98797, art: 0xFFC8102E, ven: 0xFF35559E,
+            on_art: 0xFFFFFFFF, sel: 0x3CDC143C, good: 0xFF2E8B57, warn: 0xFFB45F06, code: [0xFFB3123B, 0xFF2F6B4F, 0xFF9A7A88, 0xFF7A4BB0, 0xFF35559E, 0xFF8A4B08],
+        },
+        "arterial" => Skin {
+            dark: true, bg: 0xFF6E0714, side: 0xFF5A0510, lift: 0xFF85101F, line: 0xFF99232F, ink: 0xFFFFF3EF, soft: 0xFFF3B9B0, faint: 0xFFCB7F7B, art: 0xFFFFD0C2, ven: 0xFFB8D0FF,
+            on_art: 0xFF5A0510, sel: 0x46FFFFFF, good: 0xFFA6E3BE, warn: 0xFFFFD27A, code: [0xFFFFD0C2, 0xFFBFE8C9, 0xFFD08E89, 0xFFFFD27A, 0xFFB8D0FF, 0xFFFFE3A8],
+        },
+        "venous" => Skin {
+            dark: true, bg: 0xFF191833, side: 0xFF131228, lift: 0xFF252347, line: 0xFF37345F, ink: 0xFFECEAF8, soft: 0xFFAFABD0, faint: 0xFF77739F, art: 0xFFFF5C6C, ven: 0xFF8FB2FF,
+            on_art: 0xFF1A0508, sel: 0x4C8FB2FF, good: 0xFF76C893, warn: 0xFFF2B35B, code: [0xFFFF7D8A, 0xFF9ED8A8, 0xFF7E7AA6, 0xFFE0A6FF, 0xFF8FB2FF, 0xFFF2C98A],
+        },
+        "plasma" => Skin {
+            dark: false, bg: 0xFFFDF4CF, side: 0xFFF6E7AE, lift: 0xFFFFFBE6, line: 0xFFE2CC82, ink: 0xFF3B1A0E, soft: 0xFF7D5A2F, faint: 0xFFAB8C55, art: 0xFFB40F2A, ven: 0xFF2F5597,
+            on_art: 0xFFFFFFFF, sel: 0x3CDC143C, good: 0xFF2C7A4B, warn: 0xFFA8560A, code: [0xFFB40F2A, 0xFF35713F, 0xFFA48A56, 0xFF7B3FA0, 0xFF2F5597, 0xFF8C4A05],
+        },
+        "clot" => Skin {
+            dark: true, bg: 0xFF1A1A1A, side: 0xFF141414, lift: 0xFF262424, line: 0xFF363232, ink: 0xFFEDE7E5, soft: 0xFFABA09D, faint: 0xFF766C6A, art: 0xFFFF5463, ven: 0xFF85A7E6,
+            on_art: 0xFF240407, sel: 0x50DC143C, good: 0xFF5FB889, warn: 0xFFF0A24B, code: [0xFFF36A78, 0xFF9CC9A3, 0xFF7C7270, 0xFFD3A5EA, 0xFF85A7E6, 0xFFE8BE84],
+        },
+        "hemoglobin" => Skin {
+            dark: true, bg: hsl(hue, 0.52, 0.09), side: hsl(hue, 0.55, 0.07), lift: hsl(hue, 0.46, 0.15), line: hsl(hue, 0.42, 0.23), ink: hsl(hue, 0.45, 0.94), soft: hsl(hue, 0.28, 0.70), faint: hsl(hue, 0.22, 0.48),
+            art: clear(hue, 0.92, 0.62), ven: clear(hue + 205.0, 0.72, 0.72), on_art: hsl(hue, 0.6, 0.08), sel: (hsl(hue, 0.92, 0.6) & 0xFFFFFF) | 0x50000000, good: 0xFF76C893, warn: 0xFFF2B35B,
+            code: [clear(hue, 0.9, 0.72), 0xFF9ED8A8, clear(hue, 0.2, 0.5), 0xFFE0A6FF, clear(hue + 205.0, 0.72, 0.74), 0xFFF2C98A],
+        },
+        _ => Skin {
+            dark: true, bg: 0xFF2A0C11, side: 0xFF22080D, lift: 0xFF3B141B, line: 0xFF56202A, ink: 0xFFF8E8E4, soft: 0xFFCDA19E, faint: 0xFF92605F, art: 0xFFFF5257, ven: 0xFF86ABEE,
+            on_art: 0xFF2A0508, sel: 0x55DC143C, good: 0xFF6FC493, warn: 0xFFF3AE5A, code: [0xFFFF8285, 0xFFA5D6AE, 0xFF96696A, 0xFFE3ADF0, 0xFF86ABEE, 0xFFF1C68B],
+        },
+    }
+}
+
+pub fn hsl(h0: f64, s: f64, l: f64) -> u32 {
+    let h = std.f64.rem_euclid(h0, 360.0) / 60.0
+    let c = (1.0 - std.f64.abs(2.0 * l - 1.0)) * s
+    let x = c * (1.0 - std.f64.abs(std.f64.rem_euclid(h, 2.0) - 1.0))
+    let m = l - c / 2.0
+    let (r, g, b): (f64, f64, f64) = if h < 1.0 { (c, x, 0.0) } else if h < 2.0 { (x, c, 0.0) } else if h < 3.0 { (0.0, c, x) } else if h < 4.0 { (0.0, x, c) } else if h < 5.0 { (x, 0.0, c) } else { (c, 0.0, x) }
+    0xFF000000 | (byte(r + m) << 16) | (byte(g + m) << 8) | byte(b + m)
+}
+
+/// Blue is dark at a lightness where yellow is bright, so a colour is raised until it reads.
+priv fn clear(hue: f64, s: f64, l0: f64) -> u32 {
+    let l = l0
+    let bg = hsl(hue, 0.5, 0.15)
+    while l < 0.95 && contrast(hsl(hue, s, l), bg) < 4.6 { l += 0.02 }
+    hsl(hue, s, l)
+}
+
+priv fn byte(v: f64) -> u32 { (vein.within64(v, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+
+/// Colours of callouts, stains and dish cards, by meaning.
+pub fn tint(kind: str, s: Skin) -> u32 {
+    match kind {
+        "tip" | "success" | "4" => s.good,
+        "question" | "warning" | "2" => s.warn,
+        "failure" | "danger" | "bug" | "1" => s.art,
+        "example" | "6" => if s.dark { 0xFFC79BF2 } else { 0xFF7A4BB0 },
+        "quote" => s.soft,
+        "3" => if s.dark { 0xFFE8CB5A } else { 0xFF9C7A00 },
+        _ => s.ven,
+    }
+}
+
+/// WCAG contrast, to keep every theme readable.
+pub fn contrast(a: u32, b: u32) -> f64 {
+    let x = light(a)
+    let y = light(b)
+    (std.f64.max(x, y) + 0.05) / (std.f64.min(x, y) + 0.05)
+}
+
+priv fn light(c: u32) -> f64 { 0.2126 * linear(c >> 16) + 0.7152 * linear(c >> 8) + 0.0722 * linear(c) }
+priv fn linear(c: u32) -> f64 { let v = (c & 255).to_f64() / 255.0; if v <= 0.03928 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) } }
+
+test "every theme can be read" {
+    for t in ["oxblood", "chalk", "arterial", "venous", "plasma", "clot"] {
+        let s = named(t, 0.0)
+        for bg in [s.bg, s.side, s.lift] {
+            assert contrast(s.ink, bg) > 9.0
+            assert contrast(s.soft, bg) > 4.5
+            assert contrast(s.art, bg) > 4.0
+            assert contrast(s.ven, bg) > 4.0
+        }
+        assert contrast(s.on_art, s.art) > 4.5
+        for c in s.code { assert contrast(c, s.lift) > 3.0 }
+    }
+    for h in 0..36u64 { let s = named("hemoglobin", h.to_f64() * 10.0); assert contrast(s.ink, s.bg) > 9.0 && contrast(s.soft, s.side) > 4.5 && contrast(s.art, s.bg) > 4.0 }
+}

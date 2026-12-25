@@ -1,0 +1,379 @@
+/// Everything known about the open corpus. Files keep their index for as long as it is open, so a
+/// link can hold a number instead of a path; a deleted file only stops being `alive`.
+namespace atrium.index
+
+pub struct File {
+    path: str
+    media: atrium.md.Media
+    text: str
+    meta: atrium.scan.Meta
+    mtime: f64
+    ctime: f64
+    size: u64
+    alive: bool
+}
+
+pub struct Index {
+    files: Vec<File>
+    /// Lower-case path, and lower-case file name with its extension.
+    by_path: Map<str, u64>
+    by_name: Map<str, Vec<u64>>
+    dirs: Map<str, bool>
+    /// Moves whenever the set of files or a link changes.
+    rev: u64
+    bytes: u64
+}
+
+pub fn Index.new() -> Index { Index { files: [], by_path: Map.new(), by_name: Map.new(), dirs: Map.new(), rev: 1, bytes: 0 } }
+
+pub fn is_note(f: File) -> bool { f.media is .Note }
+
+pub fn find(ix: Index, path: str) -> Option<u64> { ix.by_path.lookup(std.text.lower(path)) }
+
+priv fn name_key(p: str) -> str { std.text.lower(atrium.txt.base(p)) }
+
+priv fn link_name(mut ix: Index, path: str, i: u64) { ix.by_name.push_entry(name_key(path), i) }
+
+priv fn unlink_name(mut ix: Index, path: str, i: u64) {
+    let k = name_key(path)
+    let v: Vec<u64> = ix.by_name.get_cloned(k) ?? []
+    v.retain { x => x != i }
+    ix.by_name.insert(move k, move v)
+}
+
+pub fn add_dir(mut ix: Index, dir: str) {
+    let d = dir.clone()
+    while !d.is_empty() && !ix.dirs.contains(d) {
+        let up = atrium.txt.dir(d)
+        ix.dirs.insert(move d, true)
+        d = up
+        ix.rev += 1
+    }
+}
+
+/// Adds a file or replaces what is known about it. Links are resolved separately.
+pub fn put(mut ix: Index, path: str, move text: str, mtime: f64, ctime: f64, size: u64) -> u64 {
+    ix.rev += 1
+    let media = atrium.md.media_of(atrium.txt.ext(path))
+    let meta = if media is .Note { atrium.scan.scan(text) } else { atrium.scan.Meta.new() }
+    if find(ix, path) is .Some(i) {
+        ix.bytes = ix.bytes - ix.files[i].size + size
+        ix.files[i].text = text
+        ix.files[i].meta = meta
+        ix.files[i].mtime = mtime
+        ix.files[i].size = size
+        return i
+    }
+    let i = ix.files.len()
+    ix.bytes += size
+    link_name(mut ix, path, i)
+    ix.by_path.insert(std.text.lower(path), i)
+    add_dir(mut ix, atrium.txt.dir(path))
+    ix.files.push(File { path: path.clone(), media, text, meta, mtime, ctime, size, alive: true })
+    i
+}
+
+pub fn drop(mut ix: Index, i: u64) {
+    if !ix.files[i].alive { return }
+    ix.rev += 1
+    let p = ix.files[i].path.clone()
+    unlink_name(mut ix, p, i)
+    let _ = ix.by_path.remove(std.text.lower(p))
+    ix.bytes -= std.num.min(ix.bytes, ix.files[i].size)
+    ix.files[i].alive = false
+    ix.files[i].text = ""
+    ix.files[i].meta = atrium.scan.Meta.new()
+}
+
+pub fn drop_dir(mut ix: Index, dir: str) {
+    let under = "$dir/"
+    ix.dirs.retain { k, _ => k != dir && !k.starts_with(under) }
+    ix.rev += 1
+}
+
+/// Gives a file a new path and nothing else.
+pub fn move_file(mut ix: Index, i: u64, to: str) {
+    ix.rev += 1
+    let old = ix.files[i].path.clone()
+    unlink_name(mut ix, old, i)
+    let _ = ix.by_path.remove(std.text.lower(old))
+    link_name(mut ix, to, i)
+    ix.by_path.insert(std.text.lower(to), i)
+    add_dir(mut ix, atrium.txt.dir(to))
+    ix.files[i].path = to.clone()
+    ix.files[i].media = atrium.md.media_of(atrium.txt.ext(to))
+}
+
+pub fn normal(p: str) -> str {
+    let out: Vec<str> = []
+    for part in p.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            let n = out.len()
+            if n > 0 { out.truncate(n - 1) }
+            continue
+        }
+        out.push(part.clone())
+    }
+    std.text.join(out, "/")
+}
+
+/// The file a link target reaches from `from`: an exact path, then one relative to the note, then
+/// the closest file of that name.
+pub fn resolve(ix: Index, target: str, from: str) -> Option<u64> {
+    if target.is_empty() { return find(ix, from) }
+    let here = atrium.txt.dir(from)
+    if target.starts_with("./") || target.starts_with("../") || target.contains("/../") {
+        // A relative link is exact: falling back to the name would hide that Obsidian finds nothing.
+        return exact(ix, normal(atrium.txt.join(here, target)))
+    }
+    let t = normal(target)
+    if t.is_empty() { return .None }
+    if exact(ix, t) is .Some(i) { if t.contains("/") || here.is_empty() { return .Some(i) } }
+    if !here.is_empty() {
+        if exact(ix, "$here/$t") is .Some(i) { return .Some(i) }
+        if exact(ix, t) is .Some(i) { return .Some(i) }
+    }
+    let low = std.text.lower(t)
+    if near(ix, "$low.md", here) is .Some(i) { return .Some(i) }
+    near(ix, low, here)
+}
+
+priv fn exact(ix: Index, p: str) -> Option<u64> {
+    let low = std.text.lower(p)
+    if ix.by_path.lookup("$low.md") is .Some(i) { return .Some(i) }
+    ix.by_path.lookup(low)
+}
+
+priv fn near(ix: Index, full: str, here: str) -> Option<u64> {
+    let .Some(v) = ix.by_name.get_view(atrium.txt.base(full)) else { return .None }
+    let best: Option<u64> = .None
+    let cost: u64 = std.u64.MAX
+    for k in 0..v.len() {
+        let i = v[k]
+        let p = std.text.lower(ix.files[i].path)
+        if p != full && !p.ends_with("/$full") { continue }
+        let c = p.len() + if atrium.txt.dir(ix.files[i].path) == here { 0 } else { 1000 }
+        if c < cost { cost = c; best = .Some(i) }
+    }
+    best
+}
+
+pub fn relink(mut ix: Index, i: u64) {
+    let from = ix.files[i].path.clone()
+    for k in 0..ix.files[i].meta.links.len() {
+        let t = ix.files[i].meta.links[k].target.clone()
+        let to: i64 = if resolve(ix, t, from) is .Some(j) { j.to_i64() } else { -1 }
+        ix.files[i].meta.links[k].to = to
+    }
+}
+
+pub fn relink_all(mut ix: Index) {
+    for i in 0..ix.files.len() { if ix.files[i].alive { relink(mut ix, i) } }
+    ix.rev += 1
+}
+
+@derive(Copy)
+pub struct Back { file: u64, link: u64 }
+
+pub fn backlinks(ix: Index, i: u64) -> Vec<Back> {
+    let out: Vec<Back> = []
+    let me = i.to_i64()
+    for f in 0..ix.files.len() {
+        if f == i { continue }
+        let ls = ix.files[f].meta.links.view_of()
+        for k in 0..ls.len() { if ls[k].to == me { out.push(Back { file: f, link: k }) } }
+    }
+    out
+}
+
+/// Files naming this note without linking to it, with the line of the first mention.
+pub fn mentions(ix: Index, i: u64, limit: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let name = atrium.txt.stem(ix.files[i].path)
+    if name.len() < 3 { return out }
+    for f in 0..ix.files.len() {
+        if f == i || !is_note(ix.files[f]) || !ix.files[f].alive { continue }
+        let s: [u8] = ix.files[f].text
+        let at: u64 = 0
+        while out.len() < limit {
+            let k = std.text.find_fold_from(ix.files[f].text, name, at) catch { NotFound { .. } => break }
+            at = k + name.len()
+            let l = k == 0 || !atrium.txt.is_word(s[k - 1])
+            let r = at >= s.len() || !atrium.txt.is_word(s[at])
+            if !l || !r { continue }
+            let inside = false
+            for x in ix.files[f].meta.links { if k >= x.a && k < x.b { inside = true } }
+            if inside { continue }
+            out.push((f, line_of(s, k)))
+            break
+        }
+    }
+    out
+}
+
+pub fn line_of(s: [u8], at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..at { if s[i] == '\n' { n += 1 } }
+    n
+}
+
+pub fn line_text(s: [u8], n: u64) -> str {
+    let a: u64 = 0
+    for _ in 0..n {
+        let e = atrium.txt.find(s, a, s.len(), '\n')
+        if e >= s.len() { return "" }
+        a = e + 1
+    }
+    atrium.txt.trimmed(s[a..atrium.txt.find(s, a, s.len(), '\n')])
+}
+
+/// The shortest text that links to file `i` from `from` and from nowhere else lands wrong.
+pub fn link_text(ix: Index, i: u64, from: str) -> str {
+    let p = ix.files[i].path.clone()
+    let full = if p.ends_with(".md") { p[0..p.len() - 3].clone() } else { p.clone() }
+    let short = atrium.txt.base(full)
+    if resolve(ix, short, from) is .Some(j) { if j == i { return short } }
+    full
+}
+
+pub struct Edit { file: u64, text: str }
+
+/// Renames files and answers every note whose text has to change so that each link still reaches
+/// what it reached before.
+pub fn rename(mut ix: Index, moves: Vec<(u64, str)>) -> Vec<Edit> {
+    let was: Vec<Vec<i64>> = []
+    for f in ix.files { was.push([l.to for l in f.meta.links]) }
+    for m in moves { move_file(mut ix, m.0, m.1) }
+    relink_all(mut ix)
+    let out: Vec<Edit> = []
+    for f in 0..ix.files.len() {
+        if !ix.files[f].alive { continue }
+        let from = ix.files[f].path.clone()
+        let s: [u8] = ix.files[f].text
+        let text: str = ""
+        let at: u64 = 0
+        for k in 0..ix.files[f].meta.links.len() {
+            let old = was[f][k]
+            let l = ix.files[f].meta.links[k]
+            if old < 0 || l.to == old { continue }
+            // `[[#Heading]]` points at the note itself, whatever it is called.
+            if l.ta == l.tb { continue }
+            let to = link_text(ix, old.to_u64(), from)
+            text.push(atrium.txt.lossy(s[at..l.ta]))
+            if l.wiki {
+                text.push(to)
+            } else {
+                let p = ix.files[old.to_u64()].path.clone()
+                text.push(atrium.txt.percent(p))
+            }
+            at = l.tb
+        }
+        if at > 0 {
+            text.push(atrium.txt.lossy(s[at..s.len()]))
+            out.push(Edit { file: f, text })
+        }
+    }
+    out
+}
+
+/// `base`, `base 1`, `base 2`… until nothing has that path.
+pub fn free_path(ix: Index, dir: str, base: str, ext: str) -> str {
+    let p = atrium.txt.join(dir, "$base$ext")
+    let n: u64 = 1
+    while find(ix, p) is .Some(_) || ix.dirs.contains(p) {
+        p = atrium.txt.join(dir, "$base $n$ext")
+        n += 1
+    }
+    p
+}
+
+pub fn tag_counts(ix: Index) -> Vec<(str, u64)> {
+    let m: Map<str, u64> = Map.new()
+    let shown: Map<str, str> = Map.new()
+    for f in ix.files {
+        if !f.alive { continue }
+        let seen: Set<str> = Set.new()
+        for t in f.meta.tags {
+            let low = std.text.lower(t.name)
+            if seen.insert(low.clone()) {
+                let n = m.get_cloned(low) ?? 0
+                if n == 0 { shown.insert(low.clone(), t.name.clone()) }
+                m.insert(low, n + 1)
+            }
+        }
+    }
+    let out: Vec<(str, u64)> = []
+    m.for_each { k, n => out.push((shown.get_cloned(k) ?? k.clone(), n)) }
+    out.sort_by { a, b => atrium.txt.natural(a.0, b.0) }
+    out
+}
+
+pub fn title(ix: Index, i: u64) -> str {
+    let p = ix.files[i].path
+    if p.ends_with(".md") || p.ends_with(".canvas") { atrium.txt.stem(p) } else { atrium.txt.base(p) }
+}
+
+pub fn notes(ix: Index) -> u64 {
+    let n: u64 = 0
+    for f in ix.files { if f.alive && f.media is .Note { n += 1 } }
+    n
+}
+
+fn sample() -> Index {
+    let ix = Index.new()
+    let _ = put(mut ix, "Home.md", "[[Beta]] [[sub/Gamma]] [g](sub/Gamma.md) ![[p.png]] [[Nope]]", 1.0, 1.0, 10)
+    let _ = put(mut ix, "sub/Beta.md", "[[Gamma]] [[../Home]] Home again #t/x", 1.0, 1.0, 10)
+    let _ = put(mut ix, "sub/Gamma.md", "[[#self]] see beta here", 1.0, 1.0, 10)
+    let _ = put(mut ix, "img/p.png", "", 1.0, 1.0, 10)
+    relink_all(mut ix)
+    ix
+}
+
+test "links resolve the way Obsidian resolves them" {
+    let ix = sample()
+    let l = [x.to for x in ix.files[0].meta.links]
+    assert l[0] == 1 && l[1] == 2 && l[2] == 2 && l[3] == 3 && l[4] == -1
+    assert ix.files[1].meta.links[0].to == 2 && ix.files[1].meta.links[1].to == 0 && ix.files[2].meta.links[0].to == 2
+}
+
+test "backlinks and mentions" {
+    let ix = sample()
+    assert backlinks(ix, 2).len() == 3 && backlinks(ix, 0).len() == 1
+    let m = mentions(ix, 1, 10)
+    assert m.len() == 1 && m[0].0 == 2
+}
+
+test "a rename keeps every link on its target" {
+    let ix = sample()
+    let e = rename(mut ix, [(2, "deep/Delta.md")])
+    assert e.len() == 2
+    assert e[0].text == "[[Beta]] [[Delta]] [g](deep/Delta.md) ![[p.png]] [[Nope]]"
+    assert e[1].text == "[[Delta]] [[../Home]] Home again #t/x"
+}
+
+test "moving a note touches only links that would break" {
+    let ix = sample()
+    let e = rename(mut ix, [(1, "other/place/Beta.md")])
+    // `[[Beta]]` and `[[Gamma]]` still find their notes by name; `../Home` no longer does.
+    assert e.len() == 1 && e[0].text == "[[Gamma]] [[Home]] Home again #t/x"
+}
+
+test "two notes of one name" {
+    let ix = Index.new()
+    let _ = put(mut ix, "a/X.md", "[[X]]", 1.0, 1.0, 1)
+    let _ = put(mut ix, "b/X.md", "[[X]] [[a/X]]", 1.0, 1.0, 1)
+    let _ = put(mut ix, "c/Y.md", "", 1.0, 1.0, 1)
+    relink_all(mut ix)
+    assert ix.files[0].meta.links[0].to == 0 && ix.files[1].meta.links[0].to == 1 && ix.files[1].meta.links[1].to == 0
+    assert link_text(ix, 1, "c/Y.md") == "b/X" && link_text(ix, 0, "a/Z.md") == "X"
+    assert free_path(ix, "a", "X", ".md") == "a/X 1.md"
+}
+
+test "deleting and counting markers" {
+    let ix = sample()
+    assert tag_counts(ix).len() == 1 && notes(ix) == 3
+    drop(mut ix, 1)
+    relink_all(mut ix)
+    assert ix.files[0].meta.links[0].to == -1 && tag_counts(ix).len() == 0 && notes(ix) == 2
+}

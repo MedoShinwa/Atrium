@@ -1,0 +1,2 @@
+/// The film about Atrium: a small ray tracer, its script and its sound, all in Blood.
+Package { name: "film", caps: [.Fs, .Stdio, .Env, .Clock], deps: [Dep { name: "vein" }, Dep { name: "image", source: .Blood }, Dep { name: "audio", source: .Blood, caps: [.Fs] }, Dep { name: "noise", source: .Blood }, Dep { name: "motion", source: .Blood }] }

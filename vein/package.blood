@@ -1,0 +1,6 @@
+/// `vein`: a small software renderer and text engine. No GPU, no C, no system calls: bytes in,
+/// pixels out, so the same frame can be checked on any machine.
+Package {
+    name: "vein"
+    caps: []
+}

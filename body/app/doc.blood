@@ -1,0 +1,784 @@
+/// Lays out the HTML that `heart` writes from Markdown. It only ever meets the tags that writer
+/// allows, so this is a page layout, not a browser: blocks down the page, text in lines, and a
+/// list of places that do something when touched.
+namespace atrium.doc
+
+pub enum Act { Link(str), Ext(str), Tag(str), Check { line: u64 }, Fold(u64), Copy(str), Note(str), Card(str), Lost(str), Zoom(str), Pen(str), Sheet(str) }
+
+pub enum Thing { Check(bool), Picture { src: str }, Formula(vein.Formula), Diagram(mermaid.Scene), Dot(u8), Chevron(bool), Icon(str) }
+
+/// A panel, bar or rule behind the text.
+@derive(Copy)
+pub struct Back { x: f32, y: f32, w: f32, h: f32, r: f32, ring: f32, color: u32 }
+
+pub struct Text { laid: vein.Laid, s: str, x: f32, y: f32 }
+pub struct Put { what: Thing, x: f32, y: f32, w: f32, h: f32, color: u32 }
+@derive(Copy)
+pub struct Zone { x: f32, y: f32, w: f32, h: f32, act: u64 }
+
+pub struct Doc {
+    backs: Vec<Back>
+    texts: Vec<Text>
+    puts: Vec<Put>
+    zones: Vec<Zone>
+    acts: Vec<Act>
+    /// Heading slugs and block ids, and source lines, by height on the page.
+    names: Vec<(str, f32)>
+    lines: Vec<(u64, f32)>
+    w: f32
+    h: f32
+}
+
+/// What the page looks like, apart from its words.
+pub struct Look {
+    skin: atrium.skin.Skin
+    size: f32
+    /// First face of the family: body, bold, italic, bold italic.
+    faces: [u8; 4]
+    head: u8
+    width: f32
+    /// Folds the reader has changed.
+    turned: Map<u64, bool>
+    /// Pixel sizes of pictures already seen.
+    sizes: Map<str, (f32, f32)>
+    lead: f32
+    /// Whether PDFs get the pen and the button for one more page, and whether they start folded.
+    pen: bool = false
+    tucked: bool = false
+}
+
+struct Flow { b: Vec<u8>, i: u64, out: Doc, y: f32, folds: u64, look: Look, shown: bool }
+
+/// A tag at `i`: name range, end of the tag, closing or not.
+@derive(Copy)
+struct Tag { a: u64, b: u64, end: u64, close: bool }
+
+pub fn blank(w: f32) -> Doc { Doc { backs: [], texts: [], puts: [], zones: [], acts: [], names: [], lines: [], w, h: 0.0 } }
+
+pub fn build(mut f: vein.Fonts, html: str, move look: Look) -> Doc {
+    let w = look.width
+    let l = Flow { b: std.bytes.of_str(html), i: 0, out: blank(w), y: 0.0, folds: 0, look, shown: true }
+    let st = vein.Sty.new(l.look.faces[0], l.look.size, l.look.skin.ink)
+    flow(mut f, mut l, "", 0.0, w, st, false)
+    // The last block's bottom margin is not part of the page.
+    l.out.h = l.y
+    l.out
+}
+
+priv fn read(b: [u8], i: u64) -> Tag {
+    let close = i + 1 < b.len() && b[i + 1] == '/'
+    let a = if close { i + 2 } else { i + 1 }
+    let e = a
+    while e < b.len() && atrium.txt.is_alnum(b[e]) { e += 1 }
+    let z = e
+    let q: u8 = 0
+    while z < b.len() {
+        if q != 0 { if b[z] == q { q = 0 } } else if b[z] == '"' || b[z] == '\'' { q = b[z] } else if b[z] == '>' { break }
+        z += 1
+    }
+    Tag { a, b: e, end: std.num.min(z + 1, b.len()), close }
+}
+
+priv fn is(b: [u8], t: Tag, n: [u8]) -> bool { t.b - t.a == n.len() && atrium.txt.starts(b, t.a, n) }
+
+priv fn attr(b: [u8], t: Tag, name: str) -> Option<str> {
+    let n: [u8] = name
+    let i = t.b
+    while i + n.len() < t.end {
+        if (b[i] == ' ') && atrium.txt.starts(b, i + 1, n) {
+            let e = i + 1 + n.len()
+            if b[e] == '=' && b[e + 1] == '"' { return .Some(plain(b[e + 2..atrium.txt.find(b, e + 2, t.end, '"')])) }
+            if b[e] == ' ' || b[e] == '>' { return .Some("") }
+        }
+        if b[i] == '"' { i = atrium.txt.find(b, i + 1, t.end, '"') }
+        i += 1
+    }
+    .None
+}
+
+/// Entities back into characters.
+pub fn plain(s: [u8]) -> str {
+    if atrium.txt.find(s, 0, s.len(), '&') == s.len() { return atrium.txt.lossy(s) }
+    let o = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] != '&' { o.push_byte(s[i]); i += 1; continue }
+        let e = atrium.txt.find(s, i, std.num.min(s.len(), i + 12), ';')
+        if e >= std.num.min(s.len(), i + 12) { o.push_byte('&'); i += 1; continue }
+        let n = atrium.txt.lossy(s[i + 1..e])
+        let hit: str = match n { "amp" => "&", "lt" => "<", "gt" => ">", "quot" => "\"", "nbsp" => "\u{A0}", "mdash" => "—", "ndash" => "–", "hellip" => "…", "copy" => "©", "rarr" => "→", "larr" => "←", "times" => "×", "apos" => "'", "middot" => "·", "bull" => "•", "euro" => "€", "deg" => "°", _ => "" }
+        if !hit.is_empty() { o.push_str(hit) } else if n.starts_with("#") {
+            let v: u64 = if n.len() > 2 && (n.starts_with("#x") || n.starts_with("#X")) { hex(n[2..n.len()].clone()) } else { std.num.parse_u64(n[1..n.len()].clone()) ?? 0 }
+            if v > 0 && v < 0x110000 && !(v >= 0xD800 && v < 0xE000) { let _ = o.push_scalar(v.to_u32()) }
+        } else { o.push_bytes(s[i..e + 1]) }
+        i = e + 1
+    }
+    atrium.txt.lossy(o)
+}
+
+priv fn hex(s: str) -> u64 {
+    let v: u64 = 0
+    let b: [u8] = s
+    for i in 0..std.num.min(b.len(), 6) { let d = atrium.txt.hex(b[i]); if d > 15 { return 0 }; v = v * 16 + d.to_u64() }
+    v
+}
+
+struct Run { s: str, spans: Vec<vein.Span>, things: Vec<(Thing, f32, f32, f32, u32)>, rtl: i8, names: Vec<str> }
+
+priv fn Run.new() -> Run { Run { s: "", spans: [], things: [], rtl: -1, names: [] } }
+
+priv fn say(mut r: Run, t: str, st: vein.Sty) {
+    if t.is_empty() { return }
+    let from = r.s.len()
+    r.s.push(t)
+    let n = r.spans.len()
+    if n > 0 && r.spans[n - 1].obj < 0 && r.spans[n - 1].sty == st { r.spans[n - 1].to = r.s.len() } else { r.spans.push(vein.Span.text(from, r.s.len(), st)) }
+}
+
+/// A box in the line; it stands for one invisible character of the text.
+priv fn hold(mut r: Run, move what: Thing, w: f32, h: f32, d: f32, st: vein.Sty) {
+    let from = r.s.len()
+    r.s.push("\u{FFFC}")
+    r.spans.push(vein.Span { from, to: r.s.len(), sty: st, obj: r.things.len().to_i64(), w, h, d })
+    r.things.push((what, w, h, d, st.color))
+}
+
+/// Sets a run of inline content at the current height and moves down past it.
+priv fn settle(mut f: vein.Fonts, mut l: Flow, move r: Run, x: f32, w: f32, lead: f32, align: u8, gap: f32) {
+    let blank = r.things.len() == 0 && r.s.trim().is_empty()
+    if blank { return }
+    for n in r.names { l.out.names.push((n.clone(), l.y)) }
+    let laid = vein.lay(mut f, r.s, r.spans, vein.How { lead, align, rtl: r.rtl, ..vein.How.new(std.f32.max(w, 24.0)) })
+    let y = l.y
+    for k in laid.lines {
+        for i in k.p0..k.p1 {
+            let p = laid.pieces[i]
+            let sp = laid.spans[p.span]
+            if sp.obj >= 0 {
+                let (_, tw, th, td, col) = r.things[sp.obj.to_u64()].clone()
+                l.out.puts.push(Put { what: r.things[sp.obj.to_u64()].0.clone(), x: x + p.x, y: y + k.y + k.base - th, w: tw, h: th + td, color: col })
+            }
+            if sp.sty.link > 0 {
+                let n = l.out.zones.len()
+                let z = Zone { x: x + p.x, y: y + k.y, w: p.w, h: k.h, act: sp.sty.link.to_u64() - 1 }
+                if n > 0 && l.out.zones[n - 1].act == z.act && l.out.zones[n - 1].y == z.y { l.out.zones[n - 1].w = z.x + z.w - l.out.zones[n - 1].x } else { l.out.zones.push(z) }
+            }
+        }
+    }
+    let h = laid.h
+    l.out.texts.push(Text { laid, s: r.s.clone(), x, y })
+    l.y += h + gap
+}
+
+priv fn act(mut l: Flow, move a: Act) -> u32 { l.out.acts.push(a); l.out.acts.len().to_u32() }
+
+/// Reads blocks and text until the tag that opened this level closes.
+priv fn flow(mut f: vein.Fonts, mut l: Flow, end: str, x: f32, w: f32, base: vein.Sty, tight: bool) {
+    let look = l.look.size
+    let lead = l.look.lead
+    let gap: f32 = if tight { 0.0 } else { look * 0.85 }
+    let r = Run.new()
+    let stack: Vec<(str, vein.Sty)> = []
+    let st = base
+    let b = l.b.clone()
+    let k = l.look.skin
+    while l.i < b.len() {
+        if b[l.i] != '<' {
+            let e = atrium.txt.find(b, l.i, b.len(), '<')
+            let t = plain(b.view_of()[l.i..e]).replace("\n", " ")
+            // White space between blocks is not a paragraph.
+            if !(r.s.is_empty() && r.things.len() == 0 && t.trim().is_empty()) { say(mut r, t, st) }
+            l.i = e
+            continue
+        }
+        let t = read(b, l.i)
+        let name = atrium.txt.lossy(b.view_of()[t.a..t.b])
+        l.i = t.end
+        if t.close {
+            if name == end { settle(mut f, mut l, move r, x, w, lead, vein.START, gap); return }
+            let n = stack.len()
+            if n > 0 && stack[n - 1].0 == name { st = stack[n - 1].1; stack.truncate(n - 1) }
+            continue
+        }
+        if atrium.txt.lossy(b.view_of()[t.a..t.b]) == "br" { say(mut r, "\n", st); continue }
+        if inline(mut f, mut l, mut r, b, t, name, mut st, mut stack) { continue }
+        // A block: what came before it is its own paragraph.
+        let was = std.mem.replace(mut r, Run.new())
+        settle(mut f, mut l, move was, x, w, lead, vein.START, gap)
+        block(mut f, mut l, b, t, name, x, w, base, tight)
+    }
+    settle(mut f, mut l, move r, x, w, lead, vein.START, gap)
+}
+
+priv fn bold(l: Flow, face: u8) -> u8 { if face == l.look.faces[2] { l.look.faces[3] } else if face == vein.MONO { vein.MONO_BOLD } else if face == l.look.head { face } else { l.look.faces[1] } }
+priv fn italic(l: Flow, face: u8) -> u8 { if face == l.look.faces[1] { l.look.faces[3] } else if face == vein.MONO || face == vein.MONO_BOLD || face == l.look.head { face } else { l.look.faces[2] } }
+
+/// Handles a tag that lives inside a line. False when it is a block.
+priv fn inline(mut f: vein.Fonts, mut l: Flow, mut r: Run, b: Vec<u8>, t: Tag, name: str, mut st: vein.Sty, mut stack: Vec<(str, vein.Sty)>) -> bool {
+    let k = l.look.skin
+    let cls = attr(b, t, "class") ?? ""
+    let old = st
+    match name {
+        "strong" | "b" => { st.face = bold(l, st.face) },
+        "em" | "cite" | "dfn" | "var" => { st.face = italic(l, st.face) },
+        "i" => {
+            // Coloured code.
+            if cls.len() == 2 {
+                st.color = match cls { "tk" => k.code[0], "ts" => k.code[1], "tc" => k.code[2], "tn" => k.code[3], "tt" => k.code[4], "tf" | "tp" => k.code[5], "ta" => k.good, "td" => k.art, _ => st.color }
+            } else { st.face = italic(l, st.face) }
+        },
+        "s" | "del" => { st.line = st.line | vein.STRIKE; st.color = k.soft },
+        "u" | "ins" => { st.line = st.line | vein.UNDER },
+        "mark" => { st.back = if k.dark { 0x66C98A1E } else { 0x80FFD84A } },
+        "code" | "kbd" => { st.face = vein.MONO; st.size = st.size * 0.9; st.back = k.lift; st.line = st.line | vein.CODE },
+        "small" => { st.size = st.size * 0.85 },
+        "sub" => { st.size = st.size * 0.72; st.lift = -st.size * 0.22 },
+        "sup" => { st.size = st.size * 0.72; st.lift = st.size * 0.48 },
+        "font" | "abbr" | "q" | "bdi" | "bdo" | "time" | "ruby" | "rt" | "rp" => (),
+        "a" => {
+            if cls == "bid" { r.names.push(attr(b, t, "id") ?? ""); stack.push((name.clone(), old)); return true }
+            let to = attr(b, t, "data-to") ?? ""
+            if cls == "tag" {
+                let g = attr(b, t, "data-tag") ?? ""
+                st.link = act(mut l, .Tag(g))
+                st.color = k.art
+                st.back = (k.art & 0xFFFFFF) | 0x26000000
+                st.line = st.line | vein.CODE
+            } else if cls.contains("wl") {
+                let lost = cls.contains("lost")
+                st.link = act(mut l, if lost { .Lost(to) } else { .Link(to) })
+                st.color = if lost { k.soft } else { k.art }
+                st.line = st.line | if lost { vein.DOTTED } else { vein.UNDER }
+                if cls.contains("et") { st.face = bold(l, st.face); st.line = 0; st.color = k.soft }
+            } else {
+                let h = attr(b, t, "href") ?? ""
+                let here = h.starts_with("#")
+                st.color = if here { k.art } else { k.ven }
+                if !here { st.line = st.line | vein.UNDER }
+                st.link = act(mut l, if here { .Note(h[1..h.len()].clone()) } else { .Ext(h) })
+            }
+            if attr(b, t, "id") is .Some(id) { r.names.push(id) }
+        },
+        "span" => {
+            if cls == "tl" { stack.push((name.clone(), old)); return true }
+            if cls.starts_with("math") {
+                let e = atrium.txt.find_seq(b, l.i, b.len(), b"</span>")
+                let tex = plain(b.view_of()[l.i..e])
+                l.i = e + 7
+                let m = vein.formula(mut f, tex, st.size * 1.12, cls == "math block")
+                let (mw, mh, md) = (m.w, m.h, m.d)
+                hold(mut r, .Formula(m), mw + 2.0, mh, md, st)
+                return true
+            }
+            if css_colour(attr(b, t, "style") ?? "") is .Some(c) { st.color = c }
+        },
+        "input" => return true,
+        "svg" => {
+            let e = atrium.txt.find_seq(b, l.i, b.len(), b"</svg>")
+            l.i = std.num.min(e + 6, b.len())
+            return true
+        },
+        "img" => {
+            let (src, w, h) = frame(attr(b, t, "src") ?? "", attr(b, t, "width") ?? "", attr(b, t, "height") ?? "", l.look.sizes, l.look.width)
+            st.link = act(mut l, .Zoom(src.clone()))
+            hold(mut r, .Picture { src }, w, h, 0.0, st)
+            st = old
+            return true
+        },
+        _ => return false,
+    }
+    stack.push((name.clone(), old))
+    true
+}
+
+/// How large a picture is shown: what was asked for, else its own size, and never wider than the page.
+priv fn frame(src: str, wide: str, high: str, sizes: Map<str, (f32, f32)>, lim: f32) -> (str, f32, f32) {
+    let (iw, ih): (f32, f32) = sizes.get_cloned(src) ?? (0.0, 0.0)
+    let want = (std.num.parse_f64(wide) ?? 0.0).to_f32()
+    let tall = (std.num.parse_f64(high) ?? 0.0).to_f32()
+    let (w, h): (f32, f32) = if iw <= 0.0 { (if want > 0.0 { want } else { 220.0 }, if tall > 0.0 { tall } else { 120.0 }) } else if want > 0.0 && tall > 0.0 { (want, tall) } else if want > 0.0 { (want, want * ih / iw) } else { (iw, ih) }
+    if w > lim { h = h * lim / w; w = lim }
+    (src.clone(), w, h)
+}
+
+/// The same for an `<img>` tag by itself, as the editor meets it.
+pub fn picture(tag: str, sizes: Map<str, (f32, f32)>, lim: f32) -> (str, f32, f32) {
+    let b: [u8] = tag
+    let t = read(b, 0)
+    frame(attr(b, t, "src") ?? "", attr(b, t, "width") ?? "", attr(b, t, "height") ?? "", sizes, lim)
+}
+
+/// `#abc` or `#aabbcc`.
+pub fn colour(s: str) -> Option<u32> { css_colour("color:$s") }
+
+priv fn css_colour(s: str) -> Option<u32> {
+    let at = std.text.find(s, "color:") catch { NotFound { .. } => return .None }
+    if at > 0 && std.text.byte(s, at - 1) == '-' { return .None }
+    let v = s[at + 6..s.len()].trim()
+    let e = std.text.find(v, ";") ?? v.len()
+    let c = std.text.ascii_lower_str(v[0..e].trim())
+    if c.starts_with("#") {
+        let h = c[1..c.len()].clone()
+        if h.len() == 6 { return .Some(0xFF000000 | hex(h).to_u32()) }
+        if h.len() == 3 { let q = hex(h).to_u32(); return .Some(0xFF000000 | ((q >> 8) * 17 << 16) | (((q >> 4) & 15) * 17 << 8) | ((q & 15) * 17)) }
+        return .None
+    }
+    match c { "red" => .Some(0xFFE0303A), "green" => .Some(0xFF3BA55D), "blue" => .Some(0xFF4A7DE0), "orange" => .Some(0xFFE8892B), "purple" => .Some(0xFF9B59B6), "gray" | "grey" => .Some(0xFF888888), "yellow" => .Some(0xFFE0C030), "pink" => .Some(0xFFE88BB0), "black" => .Some(0xFF000000), "white" => .Some(0xFFFFFFFF), _ => .None }
+}
+
+priv fn note_line(mut l: Flow, b: Vec<u8>, t: Tag) { if attr(b, t, "data-l") is .Some(n) { l.out.lines.push((std.num.parse_u64(n) ?? 0, l.y)) } }
+
+/// Direction of the text up to the tag that closes this block.
+priv fn turns(b: Vec<u8>, i: u64, stop: [u8]) -> bool {
+    let e = std.num.min(atrium.txt.find_seq(b, i, b.len(), stop), i + 600)
+    let k = i
+    while k < e {
+        if b[k] == '<' { k = read(b, k).end; continue }
+        let z = std.num.min(atrium.txt.find(b, k, b.len(), '<'), e)
+        for ch in atrium.txt.lossy(b.view_of()[k..z]).chars() { let d = vein.direction(ch); if d == 1 { return false }; if d == 2 { return true } }
+        k = z
+    }
+    false
+}
+
+priv fn block(mut f: vein.Fonts, mut l: Flow, b: Vec<u8>, t: Tag, name: str, x: f32, w: f32, base: vein.Sty, tight: bool) {
+    let k = l.look.skin
+    let size = l.look.size
+    let cls = attr(b, t, "class") ?? ""
+    note_line(mut l, b, t)
+    match name {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            let n = b[t.a + 1] - '0'
+            let s = size * match n { 1 => 1.9, 2 => 1.5, 3 => 1.24, 4 => 1.08, _ => 1.0 }
+            if l.y > 0.0 { l.y += size * (if n <= 2 { 0.75 } else { 0.4 }) }
+            if attr(b, t, "data-h") is .Some(h) { l.out.names.push((h, l.y)) }
+            let keep = l.look.lead
+            l.look.lead = 1.25
+            flow(mut f, mut l, name, x, w, vein.Sty { face: l.look.head, size: s, color: if n > 4 { k.soft } else { k.ink }, ..base }, true)
+            l.look.lead = keep
+            l.y += size * 0.45
+        },
+        "hr" => {
+            l.y += size * 0.6
+            // A rule is a vessel seen from the side: thick in the middle.
+            l.out.backs.push(Back { x: x + w * 0.2, y: l.y, w: w * 0.6, h: 1.0, r: 0.0, ring: 0.0, color: k.line })
+            l.out.backs.push(Back { x: x + w * 0.4, y: l.y - 1.0, w: w * 0.2, h: 3.0, r: 1.5, ring: 0.0, color: k.art })
+            l.y += size * 1.1
+        },
+        "ul" | "ol" => {
+            let n = if name == "ol" { std.num.parse_i64(attr(b, t, "start") ?? "1") ?? 1 } else { 0 }
+            list(mut f, mut l, b, name, x, w, base, n)
+            if !tight { l.y += size * 0.75 }
+        },
+        "blockquote" => {
+            let y0 = l.y
+            let rtl = turns(b, l.i, b"</blockquote>")
+            let pad = size * 1.1
+            flow(mut f, mut l, name, if rtl { x } else { x + pad }, w - pad, vein.Sty { color: k.soft, ..base }, false)
+            let y1 = l.y - size * 0.85
+            l.out.backs.push(Back { x: if rtl { x + w - 3.0 } else { x }, y: y0, w: 3.0, h: std.f32.max(y1 - y0, size), r: 1.5, ring: 0.0, color: k.art })
+        },
+        "pre" => code(mut f, mut l, b, t, x, w),
+        "details" => fold(mut f, mut l, b, t, x, w, base),
+        "div" => {
+            if cls == "callout" { callout(mut f, mut l, b, t, "div", x, w, base) } else if cls == "tw" { table(mut f, mut l, b, x, w, base) } else if cls == "math block" {
+                let e = atrium.txt.find_seq(b, l.i, b.len(), b"</div>")
+                let m = vein.formula(mut f, plain(b.view_of()[l.i..e]), size * 1.2, true)
+                l.i = e + 6
+                l.y += size * 0.3
+                l.out.puts.push(Put { x: x + std.f32.max((w - m.w) / 2.0, 0.0), y: l.y, w: m.w, h: m.h + m.d, color: k.ink, what: .Formula(m.clone()) })
+                l.y += m.h + m.d + size * 1.0
+            } else if cls == "mermaid" { diagram(mut f, mut l, attr(b, t, "data-code") ?? "", x, w); let e = atrium.txt.find_seq(b, l.i, b.len(), b"</div>"); l.i = e + 6 } else if cls == "embed" {
+                let y0 = l.y
+                flow(mut f, mut l, "div", x + size, w - size, base, false)
+                l.out.backs.push(Back { x, y: y0, w: 3.0, h: std.f32.max(l.y - y0 - size * 0.5, size), r: 1.5, ring: 0.0, color: k.ven })
+            } else if cls == "sheet" { sheet(mut f, mut l, b, t, x, w); let e = atrium.txt.find_seq(b, l.i, b.len(), b"</div>"); l.i = std.num.min(e + 6, b.len()) } else if cls == "tube" {
+                let q = atrium.txt.find_seq(b, l.i, b.len(), b"/embed/")
+                let id = if q + 18 < b.len() { atrium.txt.lossy(b.view_of()[q + 7..q + 18]) } else { "" }
+                chip(mut f, mut l, "video", "YouTube video", .Ext("https://www.youtube.com/watch?v=$id"), x, w)
+                let e = atrium.txt.find_seq(b, l.i, b.len(), b"</div>")
+                l.i = e + 6
+            } else { flow(mut f, mut l, "div", x, w, base, tight) }
+        },
+        "video" | "audio" | "iframe" => {
+            let src = attr(b, t, "src") ?? ""
+            let label = if name == "iframe" { "Web page" } else { atrium.txt.unpercent(atrium.txt.base(src)) }
+            chip(mut f, mut l, if name == "audio" { "audio" } else { "video" }, label, if name == "iframe" { .Ext(src) } else { .Card(src) }, x, w)
+        },
+        "section" => {
+            if cls == "footnotes" {
+                l.out.backs.push(Back { x, y: l.y, w: std.f32.min(w, 90.0), h: 1.0, r: 0.0, ring: 0.0, color: k.line })
+                l.y += size * 0.7
+                flow(mut f, mut l, name, x, w, vein.Sty { size: size * 0.88, color: k.soft, ..base }, tight)
+            } else { flow(mut f, mut l, name, x, w, base, tight) }
+        },
+        "table" => { l.i = t.a - 1; table(mut f, mut l, b, x, w, base) },
+        "p" => flow(mut f, mut l, name, x, w, base, false),
+        "li" | "article" | "center" | "figure" | "figcaption" | "aside" | "dl" | "dt" | "dd" | "caption" | "tbody" | "thead" | "tr" | "td" | "th" | "tfoot" => flow(mut f, mut l, name, x, w, base, tight),
+        _ => (),
+    }
+}
+
+priv fn list(mut f: vein.Fonts, mut l: Flow, b: Vec<u8>, end: str, x: f32, w: f32, base: vein.Sty, start: i64) {
+    let k = l.look.skin
+    let size = base.size
+    let n = start
+    let pad = size * 1.65
+    while l.i < b.len() {
+        if b[l.i] != '<' { l.i += 1; continue }
+        let t = read(b, l.i)
+        l.i = t.end
+        if t.close { if is(b, t, end) { return }; continue }
+        if !is(b, t, b"li") { continue }
+        note_line(mut l, b, t)
+        if attr(b, t, "id") is .Some(id) { l.out.names.push((id, l.y)) }
+        let task = attr(b, t, "data-task")
+        let rtl = turns(b, l.i, b"</li>")
+        let tx = if rtl { x } else { x + pad }
+        let y = l.y
+        let row = size * l.look.lead
+        let st = base
+        if task is .Some(c) {
+            let on = c != " "
+            let line = std.num.parse_u64(attr(b, t, "data-l") ?? "0") ?? 0
+            let bx = if rtl { x + w - size * 1.25 } else { x + size * 0.15 }
+            let d = size * 1.12
+            l.out.puts.push(Put { what: .Check(on), x: bx, y: y + (row - d) / 2.0, w: d, h: d, color: k.art })
+            let z = act(mut l, .Check { line })
+            l.out.zones.push(Zone { x: bx - 8.0, y: y - 2.0, w: d + 16.0, h: row + 4.0, act: z.to_u64() - 1 })
+            if on { st.color = k.soft; st.line = vein.STRIKE }
+        } else if end == "ol" {
+            let s = "$n."
+            let ww = f.width(vein.SOFT_BOLD, size * 0.86, s)
+            let r = Run.new()
+            say(mut r, s, vein.Sty { face: vein.SOFT_BOLD, size: size * 0.86, color: k.art, back: 0, line: 0, link: 0, lift: 0.0 })
+            r.rtl = 0
+            settle(mut f, mut l, move r, if rtl { x + w - pad + size * 0.4 } else { x + pad - ww - size * 0.45 }, 200.0, l.look.lead * size / (size * 0.86), vein.START, 0.0)
+            l.y = y
+            n += 1
+        } else {
+            let d = size * 0.42
+            l.out.puts.push(Put { what: .Dot(0), x: if rtl { x + w - size * 0.95 } else { x + size * 0.6 }, y: y + (row - d) / 2.0, w: d, h: d, color: k.art })
+        }
+        flow(mut f, mut l, "li", tx, w - pad, st, true)
+        if l.y < y + row { l.y = y + row }
+        l.y += size * 0.12
+    }
+}
+
+priv fn code(mut f: vein.Fonts, mut l: Flow, b: Vec<u8>, t: Tag, x: f32, w: f32) {
+    let k = l.look.skin
+    let size = l.look.size * 0.86
+    let lang = attr(b, t, "data-lang") ?? ""
+    let e = atrium.txt.find_seq(b, l.i, b.len(), b"</pre>")
+    let r = Run.new()
+    let st = vein.Sty.new(vein.MONO, size, k.ink)
+    let cur = st
+    let i = l.i
+    while i < e {
+        if b[i] == '<' {
+            let q = read(b, i)
+            if is(b, q, b"i") { cur = st; if !q.close { cur.color = match attr(b, q, "class") ?? "" { "tk" => k.code[0], "ts" => k.code[1], "tc" => k.code[2], "tn" => k.code[3], "tt" => k.code[4], "tf" | "tp" => k.code[5], "ta" => k.good, "td" => k.art, _ => k.ink } } }
+            i = q.end
+            continue
+        }
+        let z = std.num.min(atrium.txt.find(b, i, b.len(), '<'), e)
+        say(mut r, plain(b.view_of()[i..z]), cur)
+        i = z
+    }
+    l.i = std.num.min(e + 6, b.len())
+    while r.s.ends_with("\n") { r.s = r.s[0..r.s.len() - 1].clone(); let n = r.spans.len(); if n > 0 { r.spans[n - 1].to = r.s.len(); if r.spans[n - 1].to <= r.spans[n - 1].from { r.spans.truncate(n - 1) } } }
+    if r.s.is_empty() { say(mut r, " ", st) }
+    r.rtl = 0
+    let pad = size * 0.95
+    let y0 = l.y
+    let raw = r.s.clone()
+    let n = l.out.backs.len()
+    l.out.backs.push(Back { x, y: y0, w, h: 0.0, r: 8.0, ring: 0.0, color: k.lift })
+    l.y += pad
+    settle(mut f, mut l, move r, x + pad, w - 2.0 * pad, 1.5, vein.START, pad)
+    l.out.backs[n].h = l.y - y0
+    let copy = act(mut l, .Copy(raw))
+    l.out.zones.push(Zone { x: x + w - 40.0, y: y0, w: 40.0, h: 36.0, act: copy.to_u64() - 1 })
+    l.out.puts.push(Put { what: .Icon("copy"), x: x + w - 28.0, y: y0 + 9.0, w: 16.0, h: 16.0, color: k.soft })
+    if !lang.is_empty() {
+        let q = Run.new()
+        say(mut q, lang, vein.Sty.new(vein.SOFT, size * 0.86, k.soft))
+        q.rtl = 0
+        let y1 = l.y
+        l.y = y0 + 7.0
+        let ww = f.width(vein.SOFT, size * 0.86, lang)
+        settle(mut f, mut l, move q, x + w - 40.0 - ww, 300.0, 1.5, vein.START, 0.0)
+        l.y = y1
+    }
+    l.y += l.look.size * 0.9
+}
+
+priv fn callout(mut f: vein.Fonts, mut l: Flow, b: Vec<u8>, t: Tag, end: str, x: f32, w: f32, base: vein.Sty) {
+    let k = l.look.skin
+    let kind = attr(b, t, "data-kind") ?? "note"
+    let col = atrium.skin.tint(kind, k)
+    let size = l.look.size
+    let y0 = l.y
+    let n = l.out.backs.len()
+    // Words that run to the left have their icon and their edge on the right.
+    let rtl = turns(b, l.i, std.bytes.of_str("</$end>"))
+    l.out.backs.push(Back { x, y: y0, w, h: 0.0, r: 8.0, ring: 0.0, color: (col & 0xFFFFFF) | if k.dark { 0x22000000 } else { 0x18000000 } })
+    l.out.backs.push(Back { x: if rtl { x + w - 4.0 } else { x }, y: y0, w: 4.0, h: 0.0, r: 2.0, ring: 0.0, color: col })
+    let folds = end == "details"
+    let open = attr(b, t, "open") is .Some(_)
+    let id = l.folds
+    if folds { l.folds += 1; if l.look.turned.get_cloned(id) is .Some(v) { open = v } }
+    l.y += size * 0.6
+    let row = size * 1.5
+    // The title line: icon, words, and a chevron when it folds.
+    l.out.puts.push(Put { what: .Icon("c-$kind"), x: if rtl { x + w - size * 2.1 } else { x + size * 1.0 }, y: l.y + (row - size * 1.1) / 2.0, w: size * 1.1, h: size * 1.1, color: col })
+    let title = atrium.txt.find_seq(b, l.i, b.len(), b">")
+    let tt = read(b, l.i)
+    l.i = std.num.max(tt.end, title)
+    let ty = l.y
+    flow(mut f, mut l, atrium.txt.lossy(b.view_of()[tt.a..tt.b]), if rtl { x + size * 1.8 } else { x + size * 2.6 }, w - size * 4.4, vein.Sty { face: vein.SOFT_BOLD, color: col, ..base }, true)
+    if folds {
+        l.out.puts.push(Put { what: .Chevron(open), x: if rtl { x + size * 0.8 } else { x + w - size * 1.8 }, y: ty + (row - size) / 2.0, w: size, h: size, color: col })
+        let z = act(mut l, .Fold(id))
+        l.out.zones.push(Zone { x, y: y0, w, h: l.y - y0 + size * 0.4, act: z.to_u64() - 1 })
+    }
+    let hidden = folds && !open
+    if hidden {
+        // Read the body so that the page after it is found, then forget it.
+        let keep = std.mem.replace(mut l.out, blank(w))
+        let y = l.y
+        flow(mut f, mut l, end, x, w, base, false)
+        l.out = keep
+        l.y = y + size * 0.6
+    } else {
+        l.y += size * 0.25
+        flow(mut f, mut l, end, x + size * 1.0, w - size * 2.0, base, false)
+        l.y -= size * 0.15
+    }
+    l.out.backs[n].h = l.y - y0
+    l.out.backs[n + 1].h = l.y - y0
+    l.y += size * 0.9
+}
+
+priv fn fold(mut f: vein.Fonts, mut l: Flow, b: Vec<u8>, t: Tag, x: f32, w: f32, base: vein.Sty) {
+    if (attr(b, t, "class") ?? "") == "callout" { callout(mut f, mut l, b, t, "details", x, w, base); return }
+    // A plain <details>: treat its summary as the title of a quiet callout.
+    let id = l.folds
+    l.folds += 1
+    let open = l.look.turned.get_cloned(id) ?? (attr(b, t, "open") is .Some(_))
+    let s = atrium.txt.find_seq(b, l.i, b.len(), b"<summary")
+    let size = l.look.size
+    let y0 = l.y
+    if s < b.len() {
+        l.i = read(b, s).end
+        l.out.puts.push(Put { what: .Chevron(open), x, y: l.y + size * 0.25, w: size, h: size, color: l.look.skin.soft })
+        flow(mut f, mut l, "summary", x + size * 1.5, w - size * 1.5, vein.Sty { face: vein.SOFT_BOLD, ..base }, true)
+        let z = act(mut l, .Fold(id))
+        l.out.zones.push(Zone { x, y: y0, w, h: l.y - y0, act: z.to_u64() - 1 })
+    }
+    if open { l.y += size * 0.3; flow(mut f, mut l, "details", x + size * 1.5, w - size * 1.5, base, false) } else {
+        let keep = std.mem.replace(mut l.out, blank(w))
+        let y = l.y
+        flow(mut f, mut l, "details", x, w, base, false)
+        l.out = keep
+        l.y = y + size * 0.6
+    }
+}
+
+/// A row that opens something: a video, a sound, a page.
+priv fn chip(mut f: vein.Fonts, mut l: Flow, ic: str, label: str, move a: Act, x: f32, w: f32) {
+    let k = l.look.skin
+    let size = l.look.size
+    let h = size * 2.9
+    let ww = std.f32.min(w, f.width(vein.SOFT_BOLD, size, label) + size * 4.6)
+    l.out.backs.push(Back { x, y: l.y, w: ww, h, r: 10.0, ring: 0.0, color: k.lift })
+    l.out.puts.push(Put { what: .Icon(ic.clone()), x: x + size * 0.9, y: l.y + (h - size * 1.3) / 2.0, w: size * 1.3, h: size * 1.3, color: k.art })
+    let z = act(mut l, move a)
+    l.out.zones.push(Zone { x, y: l.y, w: ww, h, act: z.to_u64() - 1 })
+    let y = l.y
+    l.y += (h - size * 1.5) / 2.0
+    let r = Run.new()
+    say(mut r, label, vein.Sty.new(vein.SOFT_BOLD, size, k.ink))
+    settle(mut f, mut l, move r, x + size * 3.0, w - size * 4.0, 1.5, vein.START, 0.0)
+    l.y = y + h + size * 0.9
+}
+
+/// One page of a PDF inside a note: a bar with its name, which folds, and the page below it.
+priv fn sheet(mut f: vein.Fonts, mut l: Flow, b: Vec<u8>, t: Tag, x: f32, w: f32) {
+    let k = l.look.skin
+    let path = attr(b, t, "data-path") ?? ""
+    let to = attr(b, t, "data-to") ?? path
+    let page = attr(b, t, "data-page") ?? "1"
+    let src = "pdf:$page:$path"
+    let id = l.folds
+    l.folds += 1
+    let open = l.look.turned.get_cloned(id) ?? !l.look.tucked
+    let (y0, bar) = (l.y, 34.0f32)
+    let (pw, ph): (f32, f32) = l.look.sizes.get_cloned(src) ?? (595.0, 842.0)
+    let tall = if open { w * ph / std.f32.max(pw, 1.0) } else { 0.0 }
+    l.out.backs.push(Back { x, y: y0, w, h: if open { bar + 8.0 } else { bar }, r: 8.0, ring: 0.0, color: k.lift })
+    l.out.puts.push(Put { what: .Chevron(open), x: x + 9.0, y: y0 + 9.0, w: 16.0, h: 16.0, color: k.soft })
+    let z = act(mut l, .Fold(id))
+    l.out.zones.push(Zone { x, y: y0, w: 32.0, h: bar, act: z.to_u64() - 1 })
+    let right = x + w - 6.0
+    if l.look.pen {
+        let deck = atrium.md.media_of(atrium.txt.ext(path)) is .Slides
+        for q in [("pen", atrium.doc.Act.Pen(path.clone())), ("leaf-plus", atrium.doc.Act.Sheet(path.clone()))] {
+            // Slides are opened elsewhere to be changed; they get no more pages from here.
+            if deck && q.0 != "pen" { continue }
+            right -= 30.0
+            l.out.puts.push(Put { what: .Icon(q.0.clone()), x: right + 6.0, y: y0 + 8.0, w: 18.0, h: 18.0, color: k.ink })
+            let n = act(mut l, q.1.clone())
+            l.out.zones.push(Zone { x: right, y: y0 + 1.0, w: 30.0, h: bar - 2.0, act: n.to_u64() - 1 })
+        }
+    }
+    let r = Run.new()
+    let st = vein.Sty.new(vein.SOFT_BOLD, 14.0, k.ink)
+    st.link = act(mut l, .Link(to.clone()))
+    // A long name is cut, so that the bar stays one line high.
+    let name = atrium.txt.stem(path)
+    let room = std.f32.max(right - x - 44.0, 40.0)
+    if f.width(vein.SOFT_BOLD, 14.0, name) > room {
+        while name.len() > 1 && f.width(vein.SOFT_BOLD, 14.0, "$name…") > room { name = name[0..std.text.floor_char_boundary(name, name.len() - 1)].clone() }
+        name.push("…")
+    }
+    say(mut r, name, st)
+    r.rtl = 0
+    l.y = y0 + 6.5
+    settle(mut f, mut l, move r, x + 32.0, room + 12.0, 1.5, vein.START, 0.0)
+    if open {
+        let y = y0 + bar
+        l.out.backs.push(Back { x, y, w, h: tall, r: 0.0, ring: 0.0, color: 0xFFFFFFFF })
+        l.out.puts.push(Put { what: .Picture { src }, x, y, w, h: tall, color: k.ink })
+        let n = act(mut l, .Link(to))
+        l.out.zones.push(Zone { x, y, w, h: tall, act: n.to_u64() - 1 })
+    }
+    l.y = y0 + bar + tall + l.look.size * 0.9
+}
+
+struct Cell { r: Run, align: u8, head: bool, wide: f32, least: f32 }
+
+priv fn table(mut f: vein.Fonts, mut l: Flow, b: Vec<u8>, x: f32, w: f32, base: vein.Sty) {
+    let k = l.look.skin
+    let size = l.look.size * 0.95
+    let grid: Vec<Vec<Cell>> = []
+    let marks: Vec<u64> = []
+    // Collect every cell first: column widths depend on all of them.
+    while l.i < b.len() {
+        if b[l.i] != '<' { l.i += 1; continue }
+        let t = read(b, l.i)
+        l.i = t.end
+        if t.close { if is(b, t, b"table") { break }; continue }
+        if is(b, t, b"tr") { grid.push([]); marks.push(std.num.parse_u64(attr(b, t, "data-l") ?? "0") ?? 0); continue }
+        let th = is(b, t, b"th")
+        if !th && !is(b, t, b"td") { continue }
+        let sty = attr(b, t, "style") ?? ""
+        let align = if sty.contains("center") { vein.CENTRE } else if sty.contains("right") { vein.END } else { vein.START }
+        let r = Run.new()
+        let st = vein.Sty { size, face: if th { vein.SOFT_BOLD } else { base.face }, color: if th { k.soft } else { k.ink }, ..base }
+        let first = st
+        let stack: Vec<(str, vein.Sty)> = []
+        while l.i < b.len() {
+            if b[l.i] != '<' { let e = atrium.txt.find(b, l.i, b.len(), '<'); say(mut r, plain(b.view_of()[l.i..e]), st); l.i = e; continue }
+            let q = read(b, l.i)
+            let name = atrium.txt.lossy(b.view_of()[q.a..q.b])
+            if q.close {
+                if name == "td" || name == "th" { l.i = q.end; break }
+                if name == "tr" || name == "table" { break }
+                l.i = q.end
+                let n = stack.len()
+                if n > 0 && stack[n - 1].0 == name { st = stack[n - 1].1; stack.truncate(n - 1) }
+                continue
+            }
+            l.i = q.end
+            if name == "br" { say(mut r, "\n", first); continue }
+            let _ = inline(mut f, mut l, mut r, b, q, name, mut st, mut stack)
+        }
+        let one = vein.lay(mut f, r.s, r.spans.clone(), vein.How { wrap: false, ..vein.How.new(1.0e6) })
+        let wide: f32 = 0.0
+        let least: f32 = size * 2.0
+        for p in one.pieces { wide = std.f32.max(wide, p.x + p.w); least = std.f32.max(least, std.f32.min(p.w, size * 12.0)) }
+        if grid.len() == 0 { grid.push([]); marks.push(0) }
+        let n = grid.len()
+        grid[n - 1].push(Cell { r, align, head: th, wide, least })
+    }
+    let close = atrium.txt.starts(b, l.i, b"</div>")
+    if close { l.i += 6 }
+    if grid.len() == 0 { return }
+    let pad = size * 0.65
+    let need: Vec<f32> = []
+    let least: Vec<f32> = []
+    for r in grid { for c in 0..r.len() { if c >= need.len() { need.push(r[c].wide); least.push(r[c].least) } else { need[c] = std.f32.max(need[c], r[c].wide); least[c] = std.f32.max(least[c], r[c].least) } } }
+    let cols = need.len()
+    // Too narrow for its longest words: tighter first, then smaller, before any word is broken.
+    let low0: f32 = 0.0
+    for v in least { low0 += v }
+    if low0 > w - pad * 2.0 * cols.to_f32() { pad = size * 0.32 }
+    let left = w - pad * 2.0 * cols.to_f32()
+    if low0 > left {
+        let z = vein.within32(left / low0 * 0.98, 0.7, 1.0)
+        for i in 0..grid.len() { for c in 0..grid[i].len() { for k in 0..grid[i][c].r.spans.len() { grid[i][c].r.spans[k].sty.size *= z } } }
+        for c in 0..cols { need[c] *= z; least[c] *= z }
+    }
+    let room = w - pad * 2.0 * cols.to_f32()
+    let sum: f32 = 0.0
+    for v in need { sum += v }
+    if sum > room {
+        // Share the page: everyone gets their longest word, the rest goes by appetite.
+        let low: f32 = 0.0
+        for v in least { low += v }
+        let spare = std.f32.max(room - low, 0.0)
+        let want: f32 = 0.01
+        for c in 0..cols { want += std.f32.max(need[c] - least[c], 0.0) }
+        for c in 0..cols { let m = if low > room { least[c] * room / low } else { least[c] + spare * std.f32.max(need[c] - least[c], 0.0) / want }; need[c] = std.f32.max(m, size * 1.2) }
+    }
+    let total: f32 = pad * 2.0 * cols.to_f32()
+    for v in need { total += v }
+    // A table whose first heading runs to the left begins on the right.
+    let rtl = grid[0].len() > 0 && vein.is_rtl(grid[0][0].r.s)
+    let x0 = if rtl { x + std.f32.max(w - total, 0.0) } else { x }
+    for i in 0..grid.len() {
+        let top = l.y
+        if marks[i] > 0 { l.out.lines.push((marks[i], top)) }
+        let low = top
+        let cx = if rtl { x0 + total } else { x0 }
+        for c in 0..grid[i].len() {
+            if rtl { cx -= need[c] + 2.0 * pad }
+            l.y = top + pad * 0.6
+            let q = std.mem.replace(mut grid[i][c].r, Run.new())
+            if q.s.is_empty() { l.y += size * 1.45 }
+            settle(mut f, mut l, move q, cx + pad, need[c], 1.45, grid[i][c].align, 0.0)
+            low = std.f32.max(low, l.y + pad * 0.6)
+            if !rtl { cx += need[c] + 2.0 * pad }
+        }
+        l.y = low
+        let head = grid[i].len() > 0 && grid[i][0].head
+        l.out.backs.push(Back { x: x0, y: low - (if head { 2.0 } else { 1.0 }), w: total, h: if head { 2.0 } else { 1.0 }, r: 0.0, ring: 0.0, color: if head { k.art } else { k.line } })
+    }
+    l.y += l.look.size * 0.9
+}
+
+
+priv fn tone(c: u32) -> color.Rgba { color.from_rgba_u32((c << 8) | 0xFF) }
+
+priv fn diagram(mut f: vein.Fonts, mut l: Flow, src: str, x: f32, w: f32) {
+    let k = l.look.skin
+    let style = mermaid.Style {
+        max_width: w, text: tone(k.ink), muted: tone(k.soft), surface: tone(k.bg), surface_border: tone(k.line), node_fill: tone(k.lift), node_border: tone(k.art), line: tone(k.soft),
+        cluster_fill: tone(k.side), cluster_border: tone(k.line), label_bg: tone(k.bg), ..mermaid.Style.dark()
+    }
+    let got: Option<mermaid.Scene> = try { Option.Some(mermaid.layout(mermaid.parse(src)?, style)?) } catch { _ => Option.None }
+    if got is .Some(s) {
+        let (sw, sh) = (s.width, s.height)
+        let z = std.f32.min(1.0, w / std.f32.max(sw, 1.0))
+        l.out.puts.push(Put { what: .Diagram(s.clone()), x: x + (w - sw * z) / 2.0, y: l.y, w: sw * z, h: sh * z, color: k.ink })
+        l.y += sh * z + l.look.size
+    } else {
+        let r = Run.new()
+        say(mut r, "This kind of diagram can't be drawn yet; here is its source.\n", vein.Sty.new(vein.SOFT_ITALIC, l.look.size * 0.9, k.soft))
+        say(mut r, src, vein.Sty.new(vein.MONO, l.look.size * 0.82, k.soft))
+        r.rtl = 0
+        settle(mut f, mut l, move r, x, w, 1.5, vein.START, l.look.size)
+    }
+}

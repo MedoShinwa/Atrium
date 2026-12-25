@@ -1,0 +1,430 @@
+/// Windows itself: the only part of the app that knows Win32. Everything here is a plain call or a
+/// short run of them; what they mean to the app is decided elsewhere.
+namespace glass
+
+@repr(C) @derive(Copy)
+pub struct WndClass { size: u32, style: u32, proc: std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>, cls_extra: i32, wnd_extra: i32, inst: u64, icon: u64, cursor: u64, brush: u64, menu: u64, name: u64, small: u64 }
+
+@repr(C) @derive(Copy)
+pub struct WinMsg { hwnd: u64, message: u32, pad: u32, wparam: u64, lparam: i64, time: u32, x: i32, y: i32, private_: u32 }
+
+@repr(C) @derive(Copy)
+pub struct Paint { hdc: u64, erase: i32, l: i32, t: i32, r: i32, b: i32, restore: i32, inc: i32, reserved: [u8; 32], tail: u32 }
+
+@repr(C) @derive(Copy)
+pub struct BmpInfo { size: u32, w: i32, h: i32, planes: u16, bits: u16, comp: u32, image: u32, xp: i32, yp: i32, used: u32, important: u32 }
+
+@repr(C) @derive(Copy)
+pub struct Rect { l: i32, t: i32, r: i32, b: i32 }
+
+/// How far the frame reaches into the window. Windows counts these left, right, top, bottom.
+@repr(C) @derive(Copy)
+pub struct Margins { l: i32, r: i32, t: i32, b: i32 }
+
+@repr(C) @derive(Copy)
+pub struct Point { x: i32, y: i32 }
+
+@repr(C) @derive(Copy)
+pub struct Track { size: u32, flags: u32, hwnd: u64, hover: u32, pad: u32 }
+
+@repr(C) @derive(Copy)
+pub struct Compose { style: u32, x: i32, y: i32, l: i32, t: i32, r: i32, b: i32 }
+
+pub extern service Win {
+    fn register(c: WndClass) -> u16 = "RegisterClassExW";
+    fn create(ex: u32, @ptr cls: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, inst: u64, param: u64) -> u64 = "CreateWindowExW";
+    fn destroy(h: u64) -> i32 = "DestroyWindow";
+    fn alloc(flags: u32, n: u64) -> u64 = "GlobalAlloc";
+    fn free(p: u64) -> u64 = "GlobalFree";
+    fn lock(p: u64) -> u64 = "GlobalLock";
+    fn unlock(p: u64) -> i32 = "GlobalUnlock";
+    fn size_of(p: u64) -> u64 = "GlobalSize";
+    fn poke(to: u64, @ptr from: [u8], n: u64) = "RtlMoveMemory";
+    fn poke16(to: u64, @ptr from: [u16], n: u64) = "RtlMoveMemory";
+    fn peek(@ptr mut to: [u8], from: u64, n: u64) = "RtlMoveMemory";
+    fn show(h: u64, how: i32) -> i32 = "ShowWindow";
+    fn next(mut m: WinMsg, h: u64, a: u32, b: u32, remove: u32) -> i32 = "PeekMessageW";
+    fn translate(m: WinMsg) -> i32 = "TranslateMessage";
+    fn dispatch(m: WinMsg) -> i64 = "DispatchMessageW";
+    fn def(h: u64, m: u32, w: u64, l: i64) -> i64 = "DefWindowProcW";
+    fn quit(code: i32) = "PostQuitMessage";
+    fn post(h: u64, m: u32, w: u64, l: i64) -> i32 = "PostMessageW";
+    fn send(h: u64, m: u32, w: u64, l: i64) -> i64 = "SendMessageW";
+    fn begin(h: u64, mut p: Paint) -> u64 = "BeginPaint";
+    fn end(h: u64, p: Paint) -> i32 = "EndPaint";
+    fn invalidate(h: u64, r: Option<Rect>, erase: i32) -> i32 = "InvalidateRect";
+    fn dc(h: u64) -> u64 = "GetDC";
+    fn undc(h: u64, d: u64) -> i32 = "ReleaseDC";
+    fn put(dc: u64, x: i32, y: i32, w: u32, h: u32, sx: i32, sy: i32, first: u32, lines: u32, @ptr bits: [u32], info: BmpInfo, usage: u32) -> i32 = "SetDIBitsToDevice";
+    fn stretch(dc: u64, x: i32, y: i32, w: i32, h: i32, sx: i32, sy: i32, sw: i32, sh: i32, @ptr bits: [u32], info: BmpInfo, usage: u32, rop: u32) -> i32 = "StretchDIBits";
+    fn client(h: u64, mut r: Rect) -> i32 = "GetClientRect";
+    fn bounds(h: u64, mut r: Rect) -> i32 = "GetWindowRect";
+    fn place(h: u64, after: u64, x: i32, y: i32, w: i32, h2: i32, flags: u32) -> i32 = "SetWindowPos";
+    fn cursor(inst: u64, name: u64) -> u64 = "LoadCursorW";
+    fn set_cursor(c: u64) -> u64 = "SetCursor";
+    fn capture(h: u64) -> u64 = "SetCapture";
+    fn uncapture() -> i32 = "ReleaseCapture";
+    fn key_state(vk: i32) -> i16 = "GetKeyState";
+    fn wait(n: u32, @ptr handles: [u64], ms: u32, mask: u32, flags: u32) -> u32 = "MsgWaitForMultipleObjectsEx";
+    fn set_long(h: u64, i: i32, v: i64) -> i64 = "SetWindowLongPtrW";
+    fn get_long(h: u64, i: i32) -> i64 = "GetWindowLongPtrW";
+    fn dpi(h: u64) -> u32 = "GetDpiForWindow";
+    fn system_dpi() -> u32 = "GetDpiForSystem";
+    fn metric(i: i32) -> i32 = "GetSystemMetrics";
+    fn metric_dpi(i: i32, dpi: u32) -> i32 = "GetSystemMetricsForDpi";
+    fn to_client(h: u64, mut p: Point) -> i32 = "ScreenToClient";
+    fn to_screen(h: u64, mut p: Point) -> i32 = "ClientToScreen";
+    fn zoomed(h: u64) -> i32 = "IsZoomed";
+    fn iconic(h: u64) -> i32 = "IsIconic";
+    fn track(mut t: Track) -> i32 = "TrackMouseEvent";
+    fn double_time() -> u32 = "GetDoubleClickTime";
+    fn pointer_type(id: u32, mut kind: u32) -> i32 = "GetPointerType";
+    fn timer(h: u64, id: u64, ms: u32, proc: u64) -> u64 = "SetTimer";
+    fn untimer(h: u64, id: u64) -> i32 = "KillTimer";
+    fn front(h: u64) -> i32 = "SetForegroundWindow";
+    fn desk() -> u64 = "GetDesktopWindow";
+    fn find(@ptr cls: [u16], title: u64) -> u64 = "FindWindowW";
+    fn icon(inst: u64, name: u64, kind: u32, w: i32, h: i32, flags: u32) -> u64 = "LoadImageW";
+    fn monitor(h: u64, flags: u32) -> u64 = "MonitorFromWindow";
+    fn placement(h: u64, @ptr mut info: [u8]) -> i32 = "GetWindowPlacement";
+    fn put_back(h: u64, @ptr info: [u8]) -> i32 = "SetWindowPlacement";
+    fn stay_awake(flags: u32) -> u32 = "SetThreadExecutionState";
+    fn reg_open(root: u64, @ptr path: [u16], options: u32, access: u32, mut out: u64) -> i32 = "RegOpenKeyExW";
+    fn reg_value(k: u64, i: u32, @ptr mut name: [u16], mut n: u32, reserved: u64, mut kind: u32, @ptr mut data: [u8], mut size: u32) -> i32 = "RegEnumValueW";
+    fn reg_close(k: u64) -> i32 = "RegCloseKey";
+    fn monitor_info(m: u64, @ptr mut info: [u8]) -> i32 = "GetMonitorInfoW";
+    fn message_box(h: u64, @ptr text: [u16], @ptr title: [u16], kind: u32) -> i32 = "MessageBoxW";
+
+    fn clip_open(h: u64) -> i32 = "OpenClipboard";
+    fn clip_close() -> i32 = "CloseClipboard";
+    fn clip_empty() -> i32 = "EmptyClipboard";
+    fn clip_set(kind: u32, h: u64) -> u64 = "SetClipboardData";
+    fn clip_get(kind: u32) -> u64 = "GetClipboardData";
+    fn clip_has(kind: u32) -> i32 = "IsClipboardFormatAvailable";
+    fn clip_kind(@ptr name: [u16]) -> u32 = "RegisterClipboardFormatW";
+
+    fn ime(h: u64) -> u64 = "ImmGetContext";
+    fn unime(h: u64, c: u64) -> i32 = "ImmReleaseContext";
+    fn ime_place(c: u64, f: Compose) -> i32 = "ImmSetCompositionWindow";
+
+    fn run(h: u64, @ptr verb: [u16], @ptr file: [u16], @ptr args: [u16], dir: u64, how: i32) -> u64 = "ShellExecuteW";
+    fn file_op(@ptr mut op: [u8]) -> i32 = "SHFileOperationW";
+    fn drops(h: u64, on: i32) = "DragAcceptFiles";
+    fn drop_file(d: u64, i: u32, @ptr mut name: [u16], n: u32) -> u32 = "DragQueryFileW";
+    fn drop_count(d: u64, i: u32, name: u64, n: u32) -> u32 = "DragQueryFileW";
+    fn drop_point(d: u64, mut p: Point) -> i32 = "DragQueryPoint";
+    fn drop_end(d: u64) = "DragFinish";
+    fn folder(h: u64, id: i32, token: u64, flags: u32, @ptr mut path: [u16]) -> i32 = "SHGetFolderPathW";
+
+    fn open_name(@ptr mut o: [u8]) -> i32 = "GetOpenFileNameW";
+    fn save_name(@ptr mut o: [u8]) -> i32 = "GetSaveFileNameW";
+    fn print_dialog(@ptr mut o: [u8]) -> i32 = "PrintDlgW";
+    fn doc_start(dc: u64, @ptr info: [u8]) -> i32 = "StartDocW";
+    fn doc_end(dc: u64) -> i32 = "EndDoc";
+    fn page_start(dc: u64) -> i32 = "StartPage";
+    fn page_end(dc: u64) -> i32 = "EndPage";
+    fn caps(dc: u64, i: i32) -> i32 = "GetDeviceCaps";
+    fn dc_free(dc: u64) -> i32 = "DeleteDC";
+
+    fn com(h: u64, flags: u32) -> i32 = "CoInitializeEx";
+    fn make(@ptr cls: [u8], outer: u64, ctx: u32, @ptr iid: [u8], mut out: u64) -> i32 = "CoCreateInstance";
+    fn com_free(p: u64) = "CoTaskMemFree";
+    fn shell_item(@ptr path: [u16], ctx: u64, @ptr iid: [u8], mut out: u64) -> i32 = "SHCreateItemFromParsingName";
+
+    fn dwm(h: u64, attr: u32, @ptr v: [u32], n: u32) -> i32 = "DwmSetWindowAttribute";
+    fn dwm_edge(h: u64, m: Margins) -> i32 = "DwmExtendFrameIntoClientArea";
+    fn flush() -> i32 = "DwmFlush";
+
+    fn module(name: u64) -> u64 = "GetModuleHandleW";
+    fn module_path(h: u64, @ptr mut path: [u16], n: u32) -> u32 = "GetModuleFileNameW";
+    fn first(@ptr path: [u16], level: i32, @ptr mut data: [u8], op: i32, filter: u64, flags: u32) -> u64 = "FindFirstFileExW";
+    fn after(h: u64, @ptr mut data: [u8]) -> i32 = "FindNextFileW";
+    fn done(h: u64) -> i32 = "FindClose";
+    fn watch(@ptr path: [u16], deep: i32, what: u32) -> u64 = "FindFirstChangeNotificationW";
+    fn rewatch(h: u64) -> i32 = "FindNextChangeNotification";
+    fn unwatch(h: u64) -> i32 = "FindCloseChangeNotification";
+    fn poll(h: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    fn zone(@ptr mut data: [u8]) -> u32 = "GetTimeZoneInformation";
+    fn mutex(sec: u64, own: i32, @ptr name: [u16]) -> u64 = "CreateMutexW";
+    fn error() -> u32 = "GetLastError";
+    fn process() -> u64 = "GetCurrentProcess";
+    fn trim(p: u64, lo: u64, hi: u64) -> i32 = "SetProcessWorkingSetSize";
+    fn clock(mut t: u64) = "GetSystemTimeAsFileTime";
+    fn std_get(which: i32) -> u64 = "GetStdHandle";
+    fn std_set(which: i32, h: u64) -> i32 = "SetStdHandle";
+    fn file(@ptr path: [u16], access: u32, share: u32, sec: u64, how: u32, flags: u32, like: u64) -> u64 = "CreateFileW";
+    fn close(h: u64) -> i32 = "CloseHandle";
+    fn play(snd: u64, inst: u64, flags: u32) -> i32 = "PlaySoundW";
+    fn ear_open(mut dev: u64, which: u32, @ptr kind: [u8], h: u64, user: u64, flags: u32) -> u32 = "waveInOpen";
+    fn ear_ready(dev: u64, part: u64, n: u32) -> u32 = "waveInPrepareHeader";
+    fn ear_done(dev: u64, part: u64, n: u32) -> u32 = "waveInUnprepareHeader";
+    fn ear_give(dev: u64, part: u64, n: u32) -> u32 = "waveInAddBuffer";
+    fn ear_start(dev: u64) -> u32 = "waveInStart";
+    fn ear_stop(dev: u64) -> u32 = "waveInReset";
+    fn ear_close(dev: u64) -> u32 = "waveInClose";
+
+    @c_symbol("sg_proc") fn proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+}
+
+// ── Text and memory ─────────────────────────────────────────────────────────────────────────
+
+/// UTF-16 with a zero at the end.
+pub fn wide(s: str) -> Vec<u16> {
+    let o: Vec<u16> = Vec.with_capacity(s.len() + 1)
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c >= 0x10000 { let v = c - 0x10000; o.push((0xD800 + (v >> 10)).to_u16()); o.push((0xDC00 + (v & 0x3FF)).to_u16()) } else { o.push(c.to_u16()) }
+    }
+    o.push(0)
+    o
+}
+
+pub fn narrow(w: [u16]) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < w.len() && w[i] != 0 {
+        let c = w[i].to_u32()
+        i += 1
+        if c >= 0xD800 && c < 0xDC00 && i < w.len() && w[i] >= 0xDC00 && w[i] < 0xE000 { c = 0x10000 + ((c - 0xD800) << 10) + (w[i].to_u32() - 0xDC00); i += 1 }
+        if c >= 0xD800 && c < 0xE000 { c = 0xFFFD }
+        let _ = b.push_scalar(c)
+    }
+    std.text.from_utf8_lossy(b)
+}
+
+pub fn le(d: [u8], at: u64, n: u64) -> u64 { let v: u64 = 0; for i in 0..n { v = v | (d[at + i].to_u64() << (8 * i)) }; v }
+
+pub fn set(mut d: [u8], at: u64, n: u64, v: u64) { for i in 0..n { d[at + i] = ((v >> (8 * i)) & 255).to_u8() } }
+
+pub fn peek64(p: u64) -> u64 needs { Win } { let b: [u8; 8] = [0u8; 8]; Win.peek(mut b, p, 8); le(b, 0, 8) }
+
+pub fn grab(p: u64, n: u64) -> Vec<u8> needs { Win } { let v: Vec<u8> = Vec.filled(n, 0u8); if n > 0 { Win.peek(mut v, p, n) }; v }
+
+/// A copy of UTF-16 text that outlives the call, for structures that hold a pointer to it.
+pub fn park(s: str) -> u64 needs { Win } { let w = wide(s); let p = Win.alloc(0x40, w.len() * 2); Win.poke16(p, w, w.len() * 2); p }
+
+pub fn wide_at(p: u64, limit: u64) -> str needs { Win } {
+    let out: Vec<u16> = []
+    let at: u64 = 0
+    while at < limit {
+        // Never past the page this letter is on: the next one may not exist.
+        let n = std.num.max(std.num.min(limit - at, (4096 - (p + at * 2) % 4096) / 2), 1)
+        let b = grab(p + at * 2, n * 2)
+        for i in 0..n { let c = le(b, i * 2, 2).to_u16(); if c == 0 { return narrow(out) }; out.push(c) }
+        at += n
+    }
+    narrow(out)
+}
+
+pub fn slash(p: str) -> str { p.replace("/", "\\") }
+
+// ── Clipboard ───────────────────────────────────────────────────────────────────────────────
+
+priv const TEXT: u32 = 13
+priv const DROP: u32 = 15
+priv const DIB: u32 = 8
+
+/// Another program may hold the clipboard for a moment, so this asks a few times.
+priv fn clip(h: u64) -> bool needs { Win } {
+    for _ in 0..12u64 { if Win.clip_open(h) != 0 { return true }; let _ = Win.poll(Win.process(), 15) }
+    false
+}
+
+pub fn copy(h: u64, s: str) -> bool needs { Win } {
+    if !clip(h) { return false }
+    let _ = Win.clip_empty()
+    let w = wide(s.replace("\r\n", "\n").replace("\n", "\r\n"))
+    let g = Win.alloc(2, w.len() * 2)
+    let p = Win.lock(g)
+    Win.poke16(p, w, w.len() * 2)
+    let _ = Win.unlock(g)
+    let ok = Win.clip_set(TEXT, g) != 0
+    let _ = Win.clip_close()
+    ok
+}
+
+/// Puts a file itself on the clipboard, for pasting into a folder or another program.
+pub fn copy_file(h: u64, path: str) -> bool needs { Win } {
+    if !clip(h) { return false }
+    let _ = Win.clip_empty()
+    let w = wide(slash(path))
+    w.push(0)
+    let g = Win.alloc(0x42, 20 + w.len() * 2)
+    let p = Win.lock(g)
+    let head: Vec<u8> = Vec.filled(20, 0u8)
+    set(mut head, 0, 4, 20)
+    set(mut head, 16, 4, 1)
+    Win.poke(p, head, 20)
+    Win.poke16(p + 20, w, w.len() * 2)
+    let _ = Win.unlock(g)
+    let ok = Win.clip_set(DROP, g) != 0
+    let _ = Win.clip_close()
+    ok
+}
+
+pub enum Clip { Nothing, Text(str), Files(Vec<str>), Picture { name: str, bytes: Vec<u8> } }
+
+pub fn paste(h: u64) -> Clip needs { Win } {
+    let png = Win.clip_kind(wide("PNG"))
+    if !clip(h) { return .Nothing }
+    let out: Clip = .Nothing
+    if Win.clip_has(DROP) != 0 { out = .Files(dropped(Win.clip_get(DROP))) } else if Win.clip_has(TEXT) != 0 {
+        let g = Win.clip_get(TEXT)
+        let p = Win.lock(g)
+        if p != 0 { out = .Text(wide_at(p, Win.size_of(g) / 2)); let _ = Win.unlock(g) }
+    } else if Win.clip_has(png) != 0 {
+        let g = Win.clip_get(png)
+        let p = Win.lock(g)
+        if p != 0 { out = .Picture { name: "png", bytes: grab(p, Win.size_of(g)) }; let _ = Win.unlock(g) }
+    } else if Win.clip_has(DIB) != 0 {
+        let g = Win.clip_get(DIB)
+        let p = Win.lock(g)
+        if p != 0 { out = .Picture { name: "dib", bytes: grab(p, Win.size_of(g)) }; let _ = Win.unlock(g) }
+    }
+    let _ = Win.clip_close()
+    out
+}
+
+pub fn dropped(d: u64) -> Vec<str> needs { Win } {
+    let out: Vec<str> = []
+    let n = Win.drop_count(d, 0xFFFFFFFF, 0, 0)
+    for i in 0..n {
+        let k = Win.drop_count(d, i, 0, 0)
+        let b: Vec<u16> = Vec.filled(k.to_u64() + 1, 0u16)
+        let _ = Win.drop_file(d, i, mut b, k + 1)
+        out.push(narrow(b))
+    }
+    out
+}
+
+// ── The shell ───────────────────────────────────────────────────────────────────────────────
+
+pub fn launch(h: u64, what: str) -> bool needs { Win } { Win.run(h, wide("open"), wide(what), wide(""), 0, 1) > 32 }
+
+/// Asks which program a file should open in.
+pub fn choose_app(h: u64, what: str) -> bool needs { Win } { Win.run(h, wide("openas"), wide(what), wide(""), 0, 1) > 32 }
+
+pub fn reveal(h: u64, path: str, folder: bool) needs { Win } {
+    if folder { let _ = Win.run(h, wide("open"), wide(slash(path)), wide(""), 0, 1) } else { let _ = Win.run(h, wide("open"), wide("explorer.exe"), wide("/select,\"${slash(path)}\""), 0, 1) }
+}
+
+/// Sends a file or folder to the Recycle Bin.
+pub fn recycle(h: u64, path: str) -> bool needs { Win } {
+    let w = wide(slash(path))
+    w.push(0)
+    let p = Win.alloc(0x40, w.len() * 2)
+    Win.poke16(p, w, w.len() * 2)
+    let o: Vec<u8> = Vec.filled(56, 0u8)
+    set(mut o, 0, 8, h)
+    set(mut o, 8, 4, 3)
+    set(mut o, 16, 8, p)
+    // Undoable, no questions, no progress window; but Windows asks first where there is no Recycle Bin.
+    set(mut o, 32, 2, 0x40 | 0x10 | 0x4 | 0x400 | 0x4000)
+    let r = Win.file_op(mut o)
+    let _ = Win.free(p)
+    r == 0 && le(o, 36, 4) == 0
+}
+
+pub fn known(id: i32) -> str needs { Win } { let b: Vec<u16> = Vec.filled(300, 0u16); if Win.folder(0, id, 0, 0, mut b) != 0 { return "" }; narrow(b) }
+
+/// The fonts Windows has, by the names it lists them under, and their files: those of the computer,
+/// then those this person installed.
+pub fn fonts() -> Vec<(str, str)> needs { Win } {
+    let out: Vec<(str, str)> = []
+    for root in [0xFFFFFFFF80000002u64, 0xFFFFFFFF80000001] {
+        let k: u64 = 0
+        if Win.reg_open(root, wide("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts"), 0, 0x20019, mut k) != 0 { continue }
+        for i in 0..5000u32 {
+            let name: Vec<u16> = Vec.filled(400, 0u16)
+            let data: Vec<u8> = Vec.filled(1040, 0u8)
+            let (n, kind, size): (u32, u32, u32) = (399, 0, 1038)
+            let r = Win.reg_value(k, i, mut name, mut n, 0, mut kind, mut data, mut size)
+            // 259 is the end; anything else is one that is too long to be a font.
+            if r == 259 { break }
+            if r != 0 || kind != 1 { continue }
+            let w: Vec<u16> = []
+            for j in 0..(size / 2).to_u64() { w.push(le(data, 2 * j, 2).to_u16()) }
+            w.push(0)
+            out.push((narrow(name), narrow(w)))
+        }
+        let _ = Win.reg_close(k)
+    }
+    out
+}
+
+pub fn exe_path() -> str needs { Win } { let b: Vec<u16> = Vec.filled(2048, 0u16); let _ = Win.module_path(0, mut b, 2047); narrow(b) }
+
+/// 32 bits read as a signed number.
+pub fn signed(v: u64) -> i64 { let x = v & 0xFFFFFFFF; if x >= 0x80000000 { x.to_i64() - 0x100000000 } else { x.to_i64() } }
+
+/// Milliseconds since 1970.
+pub fn now() -> f64 needs { Win } { let t: u64 = 0; Win.clock(mut t); t.to_f64() / 10000.0 - 11644473600000.0 }
+
+/// Minutes east of Greenwich, summer time included.
+pub fn zone() -> i64 needs { Win } {
+    let b: Vec<u8> = Vec.filled(172, 0u8)
+    let k = Win.zone(mut b)
+    let bias = signed(le(b, 0, 4))
+    let extra = if k == 2 { signed(le(b, 168, 4)) } else { signed(le(b, 84, 4)) }
+    -(bias + extra)
+}
+
+// ── Asking for files ─────────────────────────────────────────────────────────────────────────
+
+/// `filter` as `Name|*.ext|Name|*.ext`. Answers "" when nothing was chosen.
+pub fn pick_file(h: u64, title: str, filter: str, name: str, ext: str, save: bool) -> str needs { Win } {
+    let buf: Vec<u16> = Vec.filled(4096, 0u16)
+    let nm = wide(name)
+    for i in 0..std.num.min(nm.len(), 4000) { buf[i] = nm[i] }
+    let pb = Win.alloc(0x40, 8192)
+    Win.poke16(pb, buf, 8192)
+    let f: Vec<u16> = []
+    for c in wide(filter) { f.push(if c == 124 { 0 } else { c }) }
+    f.push(0)
+    let pf = Win.alloc(0x40, f.len() * 2)
+    Win.poke16(pf, f, f.len() * 2)
+    let pt = park(title)
+    let pe = park(ext)
+    let o: Vec<u8> = Vec.filled(152, 0u8)
+    set(mut o, 0, 4, 152)
+    set(mut o, 8, 8, h)
+    set(mut o, 24, 8, pf)
+    set(mut o, 44, 4, 1)
+    set(mut o, 48, 8, pb)
+    set(mut o, 56, 4, 4096)
+    set(mut o, 88, 8, pt)
+    set(mut o, 96, 4, 0x80000 | 0x4 | 0x800 | 0x8 | (if save { 0x2 } else { 0x1000 }))
+    set(mut o, 104, 8, pe)
+    let ok = if save { Win.save_name(mut o) } else { Win.open_name(mut o) }
+    let out = if ok != 0 { wide_at(pb, 4096) } else { "" }
+    for p in [pb, pf, pt, pe] { let _ = Win.free(p) }
+    out
+}
+
+// ── Folders ─────────────────────────────────────────────────────────────────────────────────
+
+pub struct Found { name: str, dir: bool, size: u64, mtime: f64, ctime: f64 }
+
+priv fn when(lo: u64, hi: u64) -> f64 { ((hi << 32) | lo).to_f64() / 10000.0 - 11644473600000.0 }
+
+/// Everything directly inside a folder, sizes and times included, in one sweep.
+pub fn list(path: str) -> Vec<Found> needs { Win } {
+    let out: Vec<Found> = []
+    let d: Vec<u8> = Vec.filled(592, 0u8)
+    let p = slash(path)
+    let full = if p.len() > 200 && !p.starts_with("\\\\") { "\\\\?\\$p" } else { p }
+    let h = Win.first(wide("$full\\*"), 1, mut d, 0, 0, 2)
+    if h == 0xFFFFFFFFFFFFFFFF || h == 0 { return out }
+    loop {
+        let attr = le(d, 0, 4)
+        let w: Vec<u16> = []
+        for i in 0..260u64 { let c = le(d, 44 + 2 * i, 2).to_u16(); if c == 0 { break }; w.push(c) }
+        let name = narrow(w)
+        // Folders that point elsewhere are left alone; files kept in the cloud are ordinary files.
+        let link = attr & 0x400 != 0 && attr & 0x10 != 0 && le(d, 36, 4) & 0x20000000 != 0
+        if name != "." && name != ".." && !link { out.push(Found { name, dir: attr & 0x10 != 0, size: (le(d, 28, 4) << 32) | le(d, 32, 4), mtime: when(le(d, 20, 4), le(d, 24, 4)), ctime: when(le(d, 4, 4), le(d, 8, 4)) }) }
+        if Win.after(h, mut d) == 0 { break }
+    }
+    let _ = Win.done(h)
+    out
+}

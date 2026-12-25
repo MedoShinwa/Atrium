@@ -1,0 +1,130 @@
+/// The first prosthetic: handwritten notes. After the Obsidian plugin "Handwritten Notes" 1.4.0 by
+/// FBarrCa (MIT): a pen that opens a PDF in the app people write in, one more page at its end, and
+/// new PDFs made from templates and placed in a note.
+namespace atrium.app
+
+pub fn hand_on(a: App) -> bool { pref(a, "hand") == "on" }
+
+/// Names of the templates that come with the app.
+pub const PAPERS: [str; 3] = ["blank.pdf", "lined.pdf", "squared.pdf"]
+
+/// "college-ruled.pdf" as "College ruled".
+pub fn paper_name(n: str) -> str {
+    let t = atrium.txt.stem(n).replace("-", " ").replace("_", " ").trim()
+    if t.is_empty() { return n.clone() }
+    let e = std.text.floor_char_boundary(t, 1)
+    if e == 0 { return t }
+    "${std.text.ascii_upper_str(t[0..e].clone())}${t[e..t.len()]}"
+}
+
+/// The folder new handwritten notes go in.
+pub fn paper_dir(a: App) -> str {
+    let h = here(a)
+    if conf(a, "hand_beside") == "on" && !h.is_empty() { return atrium.txt.dir(h) }
+    clean_path(conf(a, "hand_dir"))
+}
+
+/// "Surgery-note-2026-12-24-4-36-9", as the plugin names them.
+priv fn quick_name(a: App) -> str {
+    let h = here(a)
+    let n = clock(a)
+    "${if h.is_empty() { "" } else { "${atrium.txt.stem(h)}-" }}note-${atrium.clock.format(n, "YYYY-MM-DD-H-m-s")}"
+}
+
+/// The commands. Those that place a note need a cell that is being written.
+pub fn hand_do(mut a: App, id: str) {
+    let p = here(a)
+    let note = ext_of(p) == "md"
+    let place = id == "hand-embed" || id == "hand-quick-embed" || id == "hand-quick-both" || id == "hand-quick-to-embed"
+    if place && !note { drip(mut a, say(a, "Open a cell first. The handwritten note is placed where the caret is."), false); return }
+    match id {
+        "hand-pen" => if ext_of(p) == "pdf" { on(mut a, .OpenOut(p), "") } else { drip(mut a, "Open a PDF first.", false) },
+        "hand-page" => hand_page(mut a, if ext_of(p) == "pdf" { p } else { "" }),
+        "hand-new" | "hand-embed" => {
+            fx(mut a, "hand-list", [conf(a, "hand_stems")])
+            a.modal = .Some(.Hand(HandForm { page: false, name: atrium.txt.stem(atrium.index.free_path(a.ix, paper_dir(a), "New note", ".pdf")), dir: paper_dir(a), paper: conf(a, "hand_fav"), pdf: "", place }))
+            fx(mut a, "focus", ["hand-name"])
+        },
+        "hand-quick" | "hand-quick-embed" | "hand-quick-both" => make_note(mut a, quick_name(a), paper_dir(a), conf(a, "hand_fav"), id),
+        "hand-quick-to" | "hand-quick-to-embed" => palette(mut a, .HandDir(id.clone())),
+        _ => (),
+    }
+}
+
+/// The form for one more page at the end of a PDF.
+pub fn hand_page(mut a: App, pdf: str) {
+    fx(mut a, "hand-list", [conf(a, "hand_stems")])
+    a.modal = .Some(.Hand(HandForm { page: true, name: "", dir: "", paper: conf(a, "hand_fav"), pdf: pdf.clone(), place: false }))
+}
+
+pub fn hand_set(mut a: App, key: str, v: str) {
+    let .Some(.Hand(f0)) = a.modal else { return }
+    let f = f0.clone()
+    match key { "name" => f.name = v.clone(), "dir" => f.dir = v.clone(), "paper" => f.paper = v.clone(), "pdf" => f.pdf = v.clone(), _ => () }
+    a.modal = .Some(.Hand(f))
+}
+
+/// A folder or a PDF was picked from the palette.
+pub fn hand_to(mut a: App, what: str, path: str) {
+    if what == "pdf" { hand_set(mut a, "pdf", path); return }
+    if what == "form" { hand_set(mut a, "dir", path); fx(mut a, "value", ["hand-dir", path.clone()]); return }
+    make_note(mut a, quick_name(a), path, conf(a, "hand_fav"), what)
+}
+
+pub fn hand_go(mut a: App) {
+    let .Some(.Hand(f0)) = a.modal else { return }
+    let f = f0.clone()
+    if f.page {
+        if f.pdf.is_empty() { drip(mut a, "Choose the PDF that gets the page.", false); return }
+        a.modal = .None
+        fx(mut a, "hand-page", [f.pdf, f.paper, conf(a, "hand_stems")])
+        return
+    }
+    let bad = bad_name(f.name)
+    if !bad.is_empty() { drip(mut a, bad, true); return }
+    let dir = clean_path(f.dir)
+    if !dir.is_empty() && !is_dir(a, dir) && conf(a, "hand_make") != "on" { drip(mut a, if is_plain(a) { "There is no folder named \"$dir\". Atrium can make it if you allow that in Settings, Plugins." } else { "There is no vessel named \"$dir\". Atrium can make it if you allow that in Vitals, Prosthetics." }, true); return }
+    let name = f.name.trim()
+    let n = if std.text.lower(name).ends_with(".pdf") { name[0..name.len() - 4].clone() } else { name }
+    if atrium.index.find(a.ix, atrium.txt.join(dir, "$n.pdf")) is .Some(_) { drip(mut a, "\"$n.pdf\" is already there. Pick another name.", true); return }
+    a.modal = .None
+    make_note(mut a, n, dir, f.paper, if f.place { "hand-embed" } else { "hand-new" })
+}
+
+priv fn make_note(mut a: App, name: str, dir: str, paper: str, then: str) {
+    let to = atrium.index.free_path(a.ix, dir, name, ".pdf")
+    fx(mut a, "hand-make", [to, paper.clone(), conf(a, "hand_stems"), then.clone()])
+}
+
+/// The PDF is on disk: place it, open it, or both, as the command says.
+pub fn hand_made(mut a: App, path: str, then: str) {
+    let place = then == "hand-embed" || then == "hand-quick-embed" || then == "hand-quick-both" || then == "hand-quick-to-embed"
+    if place && ext_of(here(a)) == "md" {
+        if atrium.index.find(a.ix, path) is .Some(i) { let l = atrium.index.link_text(a.ix, i, here(a)); fx(mut a, "insert-line", ["![[$l]]"]) }
+    }
+    if then == "hand-quick-both" { fx(mut a, "outside", [path.clone()]) }
+    if then == "hand-new" || then == "hand-quick" || then == "hand-quick-to" { open(mut a, path, if conf(a, "hand_tab") == "on" { TAB } else { HERE }) }
+    drip(mut a, "${atrium.txt.base(path)} is ready.", false)
+}
+
+/// What the plugin was told in Obsidian counts here too, until it is changed here.
+pub fn hand_import(mut m: Map<str, str>, s: str) {
+    let v = parse_json(s)
+    if !v.is_object() { return }
+    for k in [("useRelativePaths", "hand_beside"), ("createFolderIfNotExists", "hand_make"), ("openInNewTab", "hand_tab"), ("collapseEmbeds", "hand_fold")] {
+        if v.get_view(k.0) is .Some(.Bool(b)) { m.insert(k.1.clone(), if b { "on" } else { "off" }) }
+    }
+    let d = clean_path(js(v, "defaultPath"))
+    if !d.is_empty() || js(v, "defaultPath").trim() == "/" { m.insert("hand_dir", d) }
+    if !js(v, "favoriteTemplate").is_empty() { m.insert("hand_fav", js(v, "favoriteTemplate")) }
+    if v.get_view("templatesAtCustom") is .Some(.Bool(b)) { if b { m.insert("hand_stems", clean_path(js(v, "templatesPath"))) } }
+}
+
+test "the plugin's own settings are understood" {
+    let m: Map<str, str> = Map.new()
+    hand_import(mut m, "{\"defaultPath\":\"/handwritten-notes/\",\"useRelativePaths\":true,\"collapseEmbeds\":false,\"favoriteTemplate\":\"lined.pdf\",\"templatesAtCustom\":true,\"templatesPath\":\"/My paper/\"}")
+    assert m.get_cloned("hand_dir") == .Some("handwritten-notes") && m.get_cloned("hand_beside") == .Some("on") && m.get_cloned("hand_fold") == .Some("off")
+    assert m.get_cloned("hand_fav") == .Some("lined.pdf") && m.get_cloned("hand_stems") == .Some("My paper") && m.get_cloned("hand_tab") is .None
+    hand_import(mut m, "nonsense")
+    assert paper_name("college-ruled.pdf") == "College ruled" && paper_name("ورق.pdf") == "ورق"
+}

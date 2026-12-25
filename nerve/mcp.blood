@@ -1,0 +1,458 @@
+/// MCP, the way AI models are given tools: the server side (`Gate`) and the client side (`Far`),
+/// in the version of 2026-07-28 and in the ones that begin with `initialize`.
+namespace atrium.mcp
+
+pub const NEW: str = "2026-07-28"
+const OLD: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+/// The largest request that is read.
+const MOST: u64 = 4_000_000
+
+pub struct Tool { name: str, title: str, about: str, schema: str, writes: bool }
+
+/// `Filed` is a picture that lies on disk: only its name, its size in bytes and what it weighs in
+/// the memory of a model are kept at hand.
+pub enum Piece { Text(str), Picture { mime: str, data: Vec<u8> }, Filed { mime: str, name: str, size: u64, toks: u64 } }
+
+/// Width and height of a JPEG or a PNG, from its first bytes.
+pub fn sides(d: [u8]) -> (u64, u64) {
+    let n = d.len()
+    if n > 24 && d[0] == 0x89 && d[1] == 'P' { return (d[18].to_u64() * 256 + d[19].to_u64() + d[17].to_u64() * 65536, d[22].to_u64() * 256 + d[23].to_u64() + d[21].to_u64() * 65536) }
+    if n < 4 || d[0] != 0xFF || d[1] != 0xD8 { return (0, 0) }
+    let i: u64 = 2
+    while i + 9 < n {
+        if d[i] != 0xFF { i += 1; continue }
+        let m = d[i + 1]
+        if m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC { return (d[i + 7].to_u64() * 256 + d[i + 8].to_u64(), d[i + 5].to_u64() * 256 + d[i + 6].to_u64()) }
+        if m == 0xFF || (m >= 0xD0 && m <= 0xD8) { i += 1; continue }
+        i += 2 + d[i + 2].to_u64() * 256 + d[i + 3].to_u64()
+    }
+    (0, 0)
+}
+
+/// About how many tokens a picture takes. Most models cut it into tiles of 28 or 32 pixels.
+pub fn weight(d: [u8]) -> u64 { let (w, h) = sides(d); if w == 0 { 1200 } else { std.num.max(w * h / 900, 64) + 20 } }
+
+/// A string as JSON.
+pub fn q(s: str) -> str { std.json.encode(s) }
+
+pub fn read(s: [u8]) -> Option<std.json.Value> { try { .Some(std.json.Value.parse_bytes(s)?) } catch { std.json.Bad { .. } => .None } }
+
+/// The text under `k`, or "".
+pub fn text(v: std.json.Value, k: str) -> str { let .Some(x) = v.get_view(k) else { return "" }; x.as_str() ?? "" }
+
+/// What stands under `k`, as a value of its own.
+pub fn under(v: std.json.Value, k: str) -> std.json.Value { let .Some(x) = v.get_view(k) else { return .Null }; x.to_owned() }
+
+pub fn items(v: std.json.Value) -> Vec<std.json.Value> { let o: Vec<std.json.Value> = []; for i in 0..v.len() { if v.at_view(i) is .Some(x) { o.push(x.to_owned()) } }; o }
+
+pub fn b64(d: [u8]) -> str { std.enc.base64_str(d, .Standard) }
+
+// ── The server ──────────────────────────────────────────────────────────────────────────────
+
+struct Line { id: u64, r: atrium.http.Reader, head: Option<atrium.http.Head>, body: Vec<u8>, busy: bool, peer: str }
+
+/// A tool that a model wants to use; it is answered with `Gate.answer`, now or later.
+pub struct Call { n: u64, line: u64, id: str, modern: bool, keep: bool, sse: bool, peer: str, tool: str, args: std.json.Value }
+
+pub struct Out { line: u64, bytes: Vec<u8>, shut: bool }
+
+pub struct Gate {
+    /// What a client must know to be let in.
+    key: str
+    version: str
+    guide: str
+    tools: Vec<Tool>
+    lines: Vec<Line>
+    /// Calls that nobody has looked at yet, and those whose answer is awaited.
+    fresh: Vec<Call>
+    open: Vec<Call>
+    out: Vec<Out>
+    next: u64
+    /// Name of the last client that greeted, and when anything was last asked.
+    who: str
+    asked: u64
+}
+
+pub fn Gate.new(version: str) -> Gate { Gate { key: "", version: version.clone(), guide: "", tools: [], lines: [], fresh: [], open: [], out: [], next: 1, who: "", asked: 0 } }
+
+pub fn Gate.enter(mut g: Gate, line: u64, peer: str) { g.lines.push(Line { id: line, r: atrium.http.Reader.new(false, MOST), head: .None, body: [], busy: false, peer: peer.clone() }) }
+
+pub fn Gate.leave(mut g: Gate, line: u64) {
+    g.lines.retain { l => l.id != line }
+    g.fresh.retain { c => c.line != line }
+    g.open.retain { c => c.line != line }
+}
+
+pub fn Gate.hear(mut g: Gate, line: u64, d: [u8]) {
+    let .Some(i) = g.lines.find_index({ l => l.id == line }) else { return }
+    g.lines[i].r.feed(d)
+    g.go(line)
+}
+
+/// Reads on until a request has to wait for its answer.
+fn Gate.go(mut g: Gate, line: u64) {
+    loop {
+        let .Some(i) = g.lines.find_index({ l => l.id == line }) else { return }
+        if g.lines[i].busy { return }
+        match g.lines[i].r.next() {
+            .More => return,
+            .Head(h) => {
+                // Some clients ask before they send a long body.
+                if std.text.lower(h.get("expect")).contains("100-continue") { g.out.push(Out { line, bytes: std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"), shut: false }) }
+                g.lines[i].head = .Some(h)
+                g.lines[i].body.clear()
+            },
+            .Body(b) => g.lines[i].body.push_bytes(b),
+            .End => {
+                let .Some(h0) = g.lines[i].head else { return }
+                let h = h0.clone()
+                g.lines[i].head = .None
+                let b = std.mem.replace(mut g.lines[i].body, Vec.new<u8>())
+                let p = g.lines[i].peer.clone()
+                g.request(line, p, h, b)
+            },
+            .Bad(n) => { g.out.push(Out { line, bytes: atrium.http.answer(n, cors(), [], false), shut: true }); return },
+        }
+    }
+}
+
+/// Web pages may ask from anywhere, because the key is what lets them in.
+fn cors() -> Vec<(str, str)> { [("Access-Control-Allow-Origin", "*"), ("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version, WWW-Authenticate"), ("Cache-Control", "no-store")] }
+
+fn Gate.say(mut g: Gate, line: u64, status: u64, kind: str, body: [u8], keep: bool) {
+    let h = cors()
+    if !kind.is_empty() { h.push(("Content-Type", kind.clone())) }
+    if status == 401 { h.push(("WWW-Authenticate", "Bearer")) }
+    if status == 405 { h.push(("Allow", "POST, OPTIONS")) }
+    g.out.push(Out { line, bytes: atrium.http.answer(status, h, body, keep), shut: !keep })
+}
+
+/// Compares every byte, so that the time it takes tells nothing about the key.
+fn same(a: str, b: str) -> bool {
+    let (x, y) = (std.bytes.of_str(a), std.bytes.of_str(b))
+    if x.len() != y.len() || x.len() == 0 { return false }
+    let d: u8 = 0
+    for i in 0..x.len() { d = d | (x[i] ^ y[i]) }
+    d == 0
+}
+
+fn Gate.request(mut g: Gate, line: u64, peer: str, h: atrium.http.Head, body: Vec<u8>) {
+    let w = h.first.split(" ")
+    let method = w[0].clone()
+    let full = if w.len() > 1 { w[1].clone() } else { "/" }
+    let keep = std.text.lower(h.get("connection")) != "close" && (w.len() > 2 && w[2] == "HTTP/1.1")
+    let path = full[0..(atrium.http.spot(full, "?") ?? full.len())].clone()
+    if method == "OPTIONS" {
+        let c = cors()
+        c.push(("Access-Control-Allow-Methods", "POST, GET, DELETE, OPTIONS"))
+        let want = h.get("access-control-request-headers")
+        c.push(("Access-Control-Allow-Headers", if want.is_empty() { "Content-Type, Authorization, Accept, MCP-Protocol-Version, Mcp-Session-Id, Mcp-Method, Mcp-Name" } else { want }))
+        c.push(("Access-Control-Allow-Private-Network", "true"))
+        c.push(("Access-Control-Max-Age", "86400"))
+        g.out.push(Out { line, bytes: atrium.http.answer(204, c, [], keep), shut: !keep })
+        return
+    }
+    if path == "/" && (method == "GET" || method == "HEAD") { g.say(line, 200, "text/plain; charset=utf-8", std.bytes.of_str(if method == "HEAD" { "" } else { "Atrium is listening. AI models connect to /mcp with the key from its settings.\n" }), keep); return }
+    let inside = path == "/mcp" || path == "/mcp/" || path.starts_with("/mcp/")
+    if !inside { g.say(line, 404, "application/json", std.bytes.of_str("{\"error\":\"There is nothing here. The address ends in /mcp.\"}"), keep); return }
+    let auth = h.get("authorization")
+    let given = if std.text.lower(auth).starts_with("bearer ") { auth[7..auth.len()].trim().clone() } else if path.len() > 5 { let k = path[5..path.len()].clone(); if k.ends_with("/") { k[0..k.len() - 1].clone() } else { k } } else { atrium.http.query(full, "key") }
+    if !same(given, g.key) { g.say(line, 401, "application/json", std.bytes.of_str("{\"error\":\"The key is missing or wrong. It is shown in Atrium under Vitals, MCP server.\"}"), keep); return }
+    if method != "POST" { g.say(line, 405, "", [], keep); return }
+    let sse = h.get("accept").contains("text/event-stream") && !h.get("accept").contains("application/json") && !h.get("accept").contains("*/*")
+    let .Some(v) = read(body) else { g.fail(line, 400, "null", -32700, "That isn't JSON.", "", keep, sse); return }
+    if !v.is_object() { g.fail(line, 400, "null", -32600, "One request at a time, please.", "", keep, sse); return }
+    let m = text(v, "method")
+    let id = if v.get_view("id") is .Some(x) { std.json.encode(x) } else { "" }
+    // Answers and notices need no answer.
+    if m.is_empty() { g.say(line, if id.is_empty() { 400 } else { 202 }, "", [], keep); return }
+    if id.is_empty() { g.say(line, 202, "", [], keep); return }
+    let params = under(v, "params")
+    let meta = under(params, "_meta")
+    let told = h.get("mcp-protocol-version")
+    let meant = text(meta, "io.modelcontextprotocol/protocolVersion")
+    let modern = told == NEW || !meant.is_empty()
+    if modern {
+        if !told.is_empty() && !meant.is_empty() && told != meant { g.fail(line, 400, id, -32020, "The header MCP-Protocol-Version says something else than the request.", "", keep, sse); return }
+        let hm = plain(h.get("mcp-method"))
+        if !hm.is_empty() && hm != m { g.fail(line, 400, id, -32020, "The header Mcp-Method says something else than the request.", "", keep, sse); return }
+        let hn = plain(h.get("mcp-name"))
+        if m == "tools/call" && !hn.is_empty() && hn != text(params, "name") { g.fail(line, 400, id, -32020, "The header Mcp-Name says something else than the request.", "", keep, sse); return }
+        let ver = if meant.is_empty() { told.clone() } else { meant.clone() }
+        if ver != NEW { g.fail(line, 400, id, -32022, "This version of MCP isn't known here.", "{\"supported\":[${q(NEW)}],\"requested\":${q(ver)}}", keep, sse); return }
+    }
+    g.asked += 1
+    let info = if modern { under(meta, "io.modelcontextprotocol/clientInfo") } else { under(params, "clientInfo") }
+    if !text(info, "name").is_empty() { g.who = text(info, "name") }
+    let me = "{\"name\":\"atrium\",\"title\":\"Atrium\",\"version\":${q(g.version)}}"
+    match m {
+        "initialize" => {
+            let want = text(params, "protocolVersion")
+            let ver = OLD[0].clone()
+            for k in 0..OLD.len() { if OLD[k] == want { ver = OLD[k].clone() } }
+            g.result(line, id, "{\"protocolVersion\":${q(ver)},\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":$me,\"instructions\":${q(g.guide)}}", keep, sse)
+        },
+        "server/discover" => g.result(line, id, "{\"resultType\":\"complete\",\"supportedVersions\":[${q(NEW)}],\"capabilities\":{\"tools\":{}},\"_meta\":{\"io.modelcontextprotocol/serverInfo\":$me},\"instructions\":${q(g.guide)},\"ttlMs\":60000,\"cacheScope\":\"private\"}", keep, sse),
+        "ping" => g.result(line, id, if modern { "{\"resultType\":\"complete\"}" } else { "{}" }, keep, sse),
+        "tools/list" => {
+            let o: str = "{\"tools\":["
+            for i in 0..g.tools.len() { if i > 0 { o.push(",") }; o.push(tool_json(g.tools[i])) }
+            o.push(if modern { "],\"resultType\":\"complete\",\"ttlMs\":60000,\"cacheScope\":\"private\"}" } else { "]}" })
+            g.result(line, id, o, keep, sse)
+        },
+        "tools/call" => {
+            let name = text(params, "name")
+            if g.tools.find_index({ t => t.name == name }) is .None { g.fail(line, 200, id, -32602, "There is no tool called $name.", "", keep, sse); return }
+            let args = under(params, "arguments")
+            // Small models sometimes write the arguments as text.
+            if args.as_str() is .Some(s) { args = read(std.bytes.of_str(s)) ?? std.json.Value.Null }
+            let c = Call { n: g.next, line, id, modern, keep, sse, peer: peer.clone(), tool: name, args }
+            g.next += 1
+            g.fresh.push(c.clone())
+            g.open.push(c)
+            if g.lines.find_index({ l => l.id == line }) is .Some(i) { g.lines[i].busy = true }
+        },
+        _ => g.fail(line, if modern { 404 } else { 200 }, id, -32601, "Atrium has no $m.", "", keep, sse),
+    }
+}
+
+/// Header values that aren't plain letters come wrapped.
+fn plain(s: str) -> str {
+    if !s.starts_with("=?base64?") || !s.ends_with("?=") || s.len() < 11 { return s.clone() }
+    let v = std.enc.base64_decode_vec(std.bytes.of_str(s[9..s.len() - 2].clone()), .Standard) ?? []
+    std.text.from_utf8_lossy(v)
+}
+
+fn tool_json(t: Tool) -> str {
+    "{\"name\":${q(t.name)},\"title\":${q(t.title)},\"description\":${q(t.about)},\"inputSchema\":${t.schema},\"annotations\":{\"title\":${q(t.title)},\"readOnlyHint\":${!t.writes},\"destructiveHint\":false,\"openWorldHint\":false}}"
+}
+
+fn Gate.result(mut g: Gate, line: u64, id: str, body: str, keep: bool, sse: bool) { g.send(line, 200, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$body}"), keep, sse) }
+
+fn Gate.fail(mut g: Gate, line: u64, status: u64, id: str, code: i64, why: str, data: str, keep: bool, sse: bool) {
+    g.send(line, status, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${q(why)}${if data.is_empty() { "" } else { ",\"data\":$data" }}}}"), keep, sse)
+}
+
+fn Gate.send(mut g: Gate, line: u64, status: u64, body: Vec<u8>, keep: bool, sse: bool) {
+    if !sse { g.say(line, status, "application/json", body, keep); return }
+    let o: Vec<u8> = Vec.with_capacity(body.len() + 32)
+    o.push_str("event: message\ndata: ")
+    o.push_bytes(body)
+    o.push_str("\n\n")
+    g.say(line, status, "text/event-stream", o, keep)
+}
+
+/// Hands over the calls that nobody has looked at yet.
+pub fn Gate.calls(mut g: Gate) -> Vec<Call> { std.mem.replace(mut g.fresh, Vec.new<Call>()) }
+
+/// Whether anyone still waits for call `n`.
+pub fn Gate.waits(g: Gate, n: u64) -> bool { g.open.find_index({ c => c.n == n }) is .Some(_) }
+
+pub fn Gate.answer(mut g: Gate, n: u64, pieces: Vec<Piece>, bad: bool) {
+    let .Some(i) = g.open.find_index({ c => c.n == n }) else { return }
+    let c = g.open[i].clone()
+    g.open.retain { x => x.n != n }
+    let o: Vec<u8> = []
+    o.push_str("{\"jsonrpc\":\"2.0\",\"id\":${c.id},\"result\":{\"content\":[")
+    for k in 0..pieces.len() {
+        if k > 0 { o.push_str(",") }
+        match pieces[k] {
+            .Text(t) => o.push_str("{\"type\":\"text\",\"text\":${q(t)}}"),
+            .Picture { mime, data } => { o.push_str("{\"type\":\"image\",\"mimeType\":${q(mime)},\"data\":\""); o.push_str(b64(data)); o.push_str("\"}") },
+            .Filed { .. } => o.push_str("{\"type\":\"text\",\"text\":\"[A picture]\"}"),
+        }
+    }
+    o.push_str("],\"isError\":$bad${if c.modern { ",\"resultType\":\"complete\"" } else { "" }}}}")
+    g.send(c.line, 200, o, c.keep, c.sse)
+    if g.lines.find_index({ l => l.id == c.line }) is .Some(l) { g.lines[l].busy = false }
+    if c.keep { g.go(c.line) }
+}
+
+pub fn Gate.take(mut g: Gate) -> Vec<Out> { std.mem.replace(mut g.out, Vec.new<Out>()) }
+
+// ── The client ──────────────────────────────────────────────────────────────────────────────
+
+@derive(Eq)
+pub enum Stage { Idle, Greet, Note, List, Ready, Lost(str) }
+
+/// A server of tools somewhere else, such as the one that makes PDFs.
+pub struct Far { url: str, key: str, session: str, version: str, name: str, guide: str, stage: Stage, tools: Vec<Tool>, page: str, next: u64,
+    /// Set while an answer is still to come through another line.
+    waits: u64 }
+
+pub struct Ask { heads: Vec<(str, str)>, body: str, id: u64 }
+
+pub fn Far.new(url: str, key: str) -> Far { Far { url: url.clone(), key: key.clone(), session: "", version: "", name: "", guide: "", stage: .Idle, tools: [], page: "", next: 1, waits: 0 } }
+
+fn Far.ask(mut f: Far, method: str, params: str, quiet: bool) -> Ask {
+    let h: Vec<(str, str)> = [("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")]
+    if !f.version.is_empty() { h.push(("MCP-Protocol-Version", f.version.clone())) }
+    if !f.session.is_empty() { h.push(("Mcp-Session-Id", f.session.clone())) }
+    if !f.key.is_empty() { h.push(("Authorization", "Bearer ${f.key}")) }
+    let id = f.next
+    f.next += 1
+    let p = if params.is_empty() { "" } else { ",\"params\":$params" }
+    Ask { heads: h, body: if quiet { "{\"jsonrpc\":\"2.0\",\"method\":${q(method)}$p}" } else { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${q(method)}$p}" }, id }
+}
+
+/// The next thing to say while getting to know each other.
+pub fn Far.step(mut f: Far, me: str) -> Option<Ask> {
+    match f.stage {
+        .Idle => { f.stage = .Greet; f.session = ""; f.version = ""; f.tools.clear(); f.page = ""; .Some(f.ask("initialize", "{\"protocolVersion\":${q(OLD[0])},\"capabilities\":{},\"clientInfo\":{\"name\":\"atrium\",\"version\":${q(me)}}}", false)) },
+        .Note => .Some(f.ask("notifications/initialized", "", true)),
+        .List => .Some(f.ask("tools/list", if f.page.is_empty() { "{}" } else { "{\"cursor\":${q(f.page)}}" }, false)),
+        _ => .None,
+    }
+}
+
+/// Takes the whole answer to the last step.
+pub fn Far.heard(mut f: Far, status: u64, head: atrium.http.Head, body: Vec<u8>) {
+    if status >= 400 || status == 0 {
+        f.stage = .Lost(match status { 401 | 403 => "The server wants a key, or another one.", 404 => "There is no MCP server at that address. It usually ends in /mcp.", 0 => "The server hung up.", _ => "The server answered with error $status." })
+        return
+    }
+    if f.stage is .Greet {
+        let .Some(v) = message(head, body, f.next - 1) else { f.stage = .Lost("What answered isn't an MCP server."); return }
+        let r = under(v, "result")
+        f.version = text(r, "protocolVersion")
+        f.session = head.get("mcp-session-id")
+        f.name = text(under(r, "serverInfo"), "name")
+        f.guide = text(r, "instructions")
+        if f.version.is_empty() { f.stage = .Lost("The server didn't say hello."); return }
+        f.stage = .Note
+        return
+    }
+    if f.stage is .Note { f.stage = .List; return }
+    if f.stage is .List {
+        let .Some(v) = message(head, body, f.next - 1) else { f.stage = .Lost("The server didn't list its tools."); return }
+        let r = under(v, "result")
+        for t in items(under(r, "tools")) {
+            let s = under(t, "inputSchema")
+            f.tools.push(Tool { name: text(t, "name"), title: text(t, "title"), about: text(t, "description"), schema: if s.is_object() { std.json.encode(s) } else { "{\"type\":\"object\"}" }, writes: true })
+        }
+        f.page = text(r, "nextCursor")
+        if f.page.is_empty() || f.tools.len() > 400 { f.stage = .Ready }
+    }
+}
+
+pub fn Far.call(mut f: Far, tool: str, args: str) -> Ask { f.ask("tools/call", "{\"name\":${q(tool)},\"arguments\":${if args.trim().is_empty() { "{}" } else { args }}}", false) }
+
+/// The message with this id, from an answer that is plain JSON or a stream of events.
+pub fn message(head: atrium.http.Head, body: Vec<u8>, id: u64) -> Option<std.json.Value> {
+    if !head.get("content-type").contains("text/event-stream") { return read(body) }
+    let e = atrium.http.Events.new()
+    let v = e.feed(body)
+    for x in e.shut() { v.push(x.clone()) }
+    for m in v {
+        if read(std.bytes.of_str(m.1)) is .Some(j) { if j.get_view("id") is .Some(x) { if x.as_u64() is .Some(n) { if n == id { return .Some(j) } } } }
+    }
+    .None
+}
+
+/// What a tool gave back.
+pub fn pieces(v: std.json.Value) -> (Vec<Piece>, bool) {
+    let e = under(v, "error")
+    if !e.is_null() { return ([.Text(text(e, "message"))], true) }
+    let r = under(v, "result")
+    let o: Vec<Piece> = []
+    for c in items(under(r, "content")) {
+        match text(c, "type") {
+            "text" => o.push(.Text(text(c, "text"))),
+            "image" => o.push(.Picture { mime: text(c, "mimeType"), data: std.enc.base64_decode_vec(std.bytes.of_str(text(c, "data")), .Standard) ?? [] }),
+            "resource_link" => o.push(.Text("${text(c, "name")}: ${text(c, "uri")}")),
+            "resource" => o.push(.Text(text(under(c, "resource"), "text"))),
+            _ => (),
+        }
+    }
+    if o.len() == 0 && !under(r, "structuredContent").is_null() { o.push(.Text(std.json.encode(under(r, "structuredContent")))) }
+    (o, under(r, "isError").as_bool() ?? false)
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────────────────────────
+
+fn gate() -> Gate {
+    let g = Gate.new("9.9.9")
+    g.key = "k3y"
+    g.tools.push(Tool { name: "list", title: "List", about: "Lists \"things\".", schema: "{\"type\":\"object\"}", writes: false })
+    g
+}
+
+fn post(mut g: Gate, line: u64, path: str, heads: str, body: str) -> str {
+    g.hear(line, std.bytes.of_str("POST $path HTTP/1.1\r\nHost: x\r\n${heads}Content-Length: ${body.len()}\r\n\r\n$body"))
+    let o: str = ""
+    for x in g.take() { o.push(std.text.from_utf8_lossy(x.bytes)) }
+    o
+}
+
+test "only who has the key is let in" {
+    let g = gate()
+    g.enter(1, "10.0.0.2")
+    let ping = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+    assert post(mut g, 1, "/mcp", "", ping).starts_with("HTTP/1.1 401 ")
+    assert post(mut g, 1, "/mcp/nope", "", ping).starts_with("HTTP/1.1 401 ")
+    assert post(mut g, 1, "/mcp/k3y", "", ping).ends_with("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}")
+    assert post(mut g, 1, "/mcp", "Authorization: Bearer k3y\r\n", ping).starts_with("HTTP/1.1 200 ")
+    assert post(mut g, 1, "/mcp?key=k3y", "", ping).starts_with("HTTP/1.1 200 ")
+    assert post(mut g, 1, "/else", "", ping).starts_with("HTTP/1.1 404 ")
+    g.key = ""
+    assert post(mut g, 1, "/mcp", "Authorization: Bearer \r\n", ping).starts_with("HTTP/1.1 401 ")
+    g.hear(1, std.bytes.of_str("OPTIONS /mcp HTTP/1.1\r\nOrigin: http://a\r\nAccess-Control-Request-Headers: x-one\r\n\r\n"))
+    let o = g.take()
+    assert o.len() == 1 && std.text.from_utf8_lossy(o[0].bytes).contains("Access-Control-Allow-Headers: x-one") && std.text.from_utf8_lossy(o[0].bytes).starts_with("HTTP/1.1 204 ")
+}
+
+test "both ways of greeting" {
+    let g = gate()
+    g.enter(1, "10.0.0.2")
+    let a = post(mut g, 1, "/mcp/k3y", "", "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"tester\",\"version\":\"1\"}}}")
+    assert a.contains("\"id\":\"a\"") && a.contains("\"protocolVersion\":\"2025-06-18\"") && g.who == "tester"
+    assert post(mut g, 1, "/mcp/k3y", "", "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").starts_with("HTTP/1.1 202 ")
+    let l = post(mut g, 1, "/mcp/k3y", "", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+    assert l.contains("\"name\":\"list\"") && !l.contains("ttlMs")
+    let m = "{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"new\",\"version\":\"1\"},\"io.modelcontextprotocol/clientCapabilities\":{}}}"
+    let d = post(mut g, 1, "/mcp/k3y", "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: server/discover\r\n", "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"server/discover\",\"params\":$m}")
+    assert d.contains("\"supportedVersions\":[\"2026-07-28\"]") && d.contains("\"resultType\":\"complete\"")
+    assert post(mut g, 1, "/mcp/k3y", "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: ping\r\n", "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"server/discover\",\"params\":$m}").contains("-32020")
+    let f = post(mut g, 1, "/mcp/k3y", "", "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2031-01-01\"}}}")
+    assert f.starts_with("HTTP/1.1 400 ") && f.contains("-32022") && f.contains("2031-01-01")
+}
+
+test "a call waits for its answer, and what comes after it too" {
+    let g = gate()
+    g.enter(4, "10.0.0.2")
+    assert post(mut g, 4, "/mcp/k3y", "", "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"list\",\"arguments\":{\"a\":\"b\"}}}") == ""
+    assert post(mut g, 4, "/mcp/k3y", "", "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"}") == ""
+    let c = g.calls()
+    assert c.len() == 1 && c[0].tool == "list" && text(c[0].args, "a") == "b" && g.calls().len() == 0
+    g.answer(c[0].n, [.Text("one\ntwo"), .Picture { mime: "image/png", data: [1u8, 2, 3] }], false)
+    let o = g.take()
+    assert o.len() == 2 && std.text.from_utf8_lossy(o[0].bytes).contains("{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"AQID\"}") && std.text.from_utf8_lossy(o[1].bytes).contains("\"id\":8")
+    assert post(mut g, 4, "/mcp/k3y", "", "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\"}}").contains("-32602")
+}
+
+/// The server and the client of this file, face to face.
+fn between(mut g: Gate, mut f: Far, a: Ask) -> (atrium.http.Head, Vec<u8>) {
+    let .Some(u) = atrium.http.url(f.url) else { return (atrium.http.Head { first: "", heads: [] }, []) }
+    g.enter(9, "x")
+    g.hear(9, atrium.http.ask("POST", u, a.heads, std.bytes.of_str(a.body)))
+    for c in g.calls() { g.answer(c.n, [.Text("got ${text(c.args, "x")}")], false) }
+    let r = atrium.http.Reader.new(true, 100000)
+    for o in g.take() { r.feed(o.bytes) }
+    g.leave(9)
+    let (h, b) = (atrium.http.Head { first: "", heads: [] }, Vec.new<u8>())
+    loop { match r.next() { .Head(x) => h = x, .Body(d) => b.push_bytes(d), _ => break } }
+    (h, b)
+}
+
+test "the client greets, lists and calls" {
+    let g = gate()
+    let f = Far.new("http://h/mcp", "k3y")
+    for _ in 0..5u64 { if f.step("1") is .Some(a) { let (h, b) = between(mut g, mut f, a); f.heard(h.status(), h, b) } }
+    assert f.stage == .Ready && f.tools.len() == 1 && f.tools[0].about == "Lists \"things\"." && f.name == "atrium"
+    let a = f.call("list", "{\"x\":\"y\"}")
+    let (h, b) = between(mut g, mut f, a)
+    assert message(h, b, a.id) is .Some(v) && pieces(v).0.len() == 1 && pieces(v).0[0] is .Text(t) && t == "got y"
+    let z = Far.new("http://h/mcp", "wrong")
+    if z.step("1") is .Some(k) { let (h2, b2) = between(mut g, mut z, k); z.heard(h2.status(), h2, b2) }
+    assert z.stage is .Lost(_)
+}

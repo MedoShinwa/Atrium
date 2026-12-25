@@ -1,0 +1,898 @@
+/// What the app looks like around the page: title bar, ribbon, panels, status, and everything
+/// that floats. Each function draws a part of the state and leaves zones to press.
+namespace atrium.view
+
+/// The mark on a grid of 64: a tile, and on it an open book that is a heart. Its two pages are the
+/// heart's two atria; one holds what was written, the other the spark that helps.
+pub const TILE: str = "M32 1.5C55.5 1.5 62.5 8.5 62.5 32C62.5 55.5 55.5 62.5 32 62.5C8.5 62.5 1.5 55.5 1.5 32C1.5 8.5 8.5 1.5 32 1.5Z"
+pub const PAGE_A: str = "M31 21.4C27.7 15.2 22.5 12.4 17.2 12.8C11 13.3 7.6 18.2 7.8 24.2C8.2 35.2 20.2 41 31 53Z"
+pub const PAGE_B: str = "M33 21.4C36.3 15.2 41.5 12.4 46.8 12.8C53 13.3 56.4 18.2 56.2 24.2C55.8 35.2 43.8 41 33 53Z"
+pub const LINES: str = "M14.8 22.6L26 24.4M14.6 28.2L26 30M18.6 33.8L26 35.2"
+pub const SPARK: str = "M43.6 19.4C44.4 24.9 46 26.5 51.4 27.3C46 28.1 44.4 29.7 43.6 35.2C42.8 29.7 41.2 28.1 35.8 27.3C41.2 26.5 42.8 24.9 43.6 19.4Z"
+
+/// The colour of the tile from its top, 0, to its foot, 1.
+pub fn glow(t: f64) -> u32 { if t < 0.45 { vein.blend(0xFFFF6A55, 0xFFEE1C36, t / 0.45) } else { vein.blend(0xFFEE1C36, 0xFFA00022, (t - 0.45) / 0.55) } }
+
+/// How far the heart is squeezed at a moment of its beat, 0 at rest.
+pub fn squeeze(ms: f64, bpm: f64) -> f32 {
+    let p = std.f64.fract(ms / 1000.0 * bpm / 60.0)
+    let a = std.f64.exp(-(p - 0.12) * (p - 0.12) / 0.0035)
+    let b = std.f64.exp(-(p - 0.33) * (p - 0.33) / 0.004) * 0.55
+    (a + b).to_f32()
+}
+
+/// The mark, `h` wide and high. The book beats on its tile.
+pub fn heart(mut u: atrium.ui.Ui, x: f32, y: f32, h: f32, beat: f32) {
+    let k = h / 64.0
+    // Large, the tile gets its light in bands; small, one colour does.
+    let n: u64 = if h > 60.0 { 32 } else { 1 }
+    for i in 0..n {
+        if n > 1 { let t = i.to_f32() / n.to_f32(); u.l.clip_to(x - 1.0, y + h * t, h + 2.0, h / n.to_f32() + 0.02) }
+        let from = u.l.mark()
+        u.l.path.svg(TILE, k, x, y)
+        u.l.shape(from, glow(if n > 1 { (i.to_f64() + 0.5) / n.to_f64() } else { 0.42 }))
+        if n > 1 { u.l.pop_clip() }
+    }
+    let z = k * (0.98 + beat * 0.09)
+    let (ox, oy) = (x + 32.0 * (k - z), y + 33.0 * (k - z))
+    for p in [PAGE_A, PAGE_B] { let from = u.l.mark(); u.l.path.svg(p, z, ox, oy); u.l.shape(from, 0xFFFFFFFF) }
+    if h < 28.0 { return }
+    let ink = glow(0.45)
+    let a = u.l.mark()
+    u.l.path.svg(LINES, z, ox, oy)
+    u.l.stroke(a, z * 2.5, 0.0, ink)
+    let s = u.l.mark()
+    u.l.path.svg(SPARK, z, ox, oy)
+    u.l.shape(s, ink)
+}
+
+/// Floats of a `Scene` as shapes, its top left at `x, y`.
+pub fn scene(mut u: atrium.ui.Ui, s: atrium.graph.Scene, x: f32, y: f32) {
+    let r = std.bytes.Reader.new(s.ops)
+    let keep = (u.l.ox, u.l.oy)
+    u.l.ox += x * u.l.k
+    u.l.oy += y * u.l.k
+    while r.remaining() >= 4 {
+        let op = fl(mut r)
+        if op == 1.0 {
+            let c = tone(u.s, fl(mut r), fl(mut r))
+            let w = fl(mut r)
+            let n = fl(mut r).to_u64()
+            let from = u.l.mark()
+            for i in 0..n {
+                let (ax, ay, bx, by) = (fl(mut r), fl(mut r), fl(mut r), fl(mut r))
+                u.l.path.point(ax, ay)
+                u.l.path.point(bx, by)
+                u.l.path.end(false)
+                if i % 300 == 299 { u.l.stroke(from, w, 0.0, c); from = u.l.mark() }
+            }
+            u.l.stroke(from, w, 0.0, c)
+        } else if op == 2.0 {
+            let c = tone(u.s, fl(mut r), fl(mut r))
+            let n = fl(mut r).to_u64()
+            for _ in 0..n { let (cx, cy, cr) = (fl(mut r), fl(mut r), fl(mut r)); u.l.cell(cx, cy, cr, 0.0, c) }
+        } else if op == 3.0 {
+            let c = tone(u.s, fl(mut r), fl(mut r))
+            let (size, tx, ty) = (fl(mut r), fl(mut r), fl(mut r))
+            let a = fl(mut r).to_u64()
+            let n = fl(mut r).to_u64()
+            let t = atrium.txt.lossy(s.text.view_of()[a..a + n])
+            u.word_mid(vein.SOFT, size, t, tx, ty + size * 0.6, c)
+        } else if op == 4.0 {
+            let a = fl(mut r)
+            let n = fl(mut r).to_u64()
+            let c = vein.fade(u.s.art, (a * 34.0).to_u32())
+            for _ in 0..n { let (cx, cy, cr, t) = (fl(mut r), fl(mut r), fl(mut r), fl(mut r)); u.l.cell(cx, cy, cr, t, c) }
+        } else if op == 5.0 {
+            let c = tone(u.s, fl(mut r), fl(mut r))
+            let w = fl(mut r)
+            let n = fl(mut r).to_u64()
+            let from = u.l.mark()
+            for _ in 0..n { let (px, py) = (fl(mut r), fl(mut r)); u.l.path.point(px, py) }
+            u.l.path.end(false)
+            u.l.stroke(from, w, 0.0, c)
+        } else { break }
+    }
+    u.l.ox = keep.0
+    u.l.oy = keep.1
+}
+
+priv fn fl(mut r: std.bytes.Reader) -> f32 { std.f32.from_bits(r.u32_le() ?? 0) }
+
+priv fn tone(s: atrium.skin.Skin, c: f32, a: f32) -> u32 {
+    let base = match c.to_u64() { 0 => vein.blend(s.line, s.soft, 0.35), 1 => s.art, 2 => s.ink, 3 => s.faint, 4 => s.warn, 5 => s.good, 6 => vein.blend(s.art, 0xFFFFFFFF, 0.2), 7 => s.ven, 8 => vein.blend(s.art, s.soft, 0.35), 9 => vein.blend(s.ven, s.soft, 0.3), 10 => vein.blend(s.warn, s.soft, 0.3), 11 => vein.blend(s.good, s.soft, 0.3), 12 => 0xFFB98BD9, 13 => 0xFFD98BA8, _ => s.soft }
+    vein.fade(base, (vein.within32(a, 0.0, 1.0) * 255.0).to_u32())
+}
+
+// ── The frame around the page ───────────────────────────────────────────────────────────────
+
+pub fn bar_h(u: atrium.ui.Ui) -> f32 { if u.touch { 46.0 } else { 38.0 } }
+pub fn status_h(u: atrium.ui.Ui) -> f32 { if u.touch { 34.0 } else { 26.0 } }
+pub fn rib_w(u: atrium.ui.Ui) -> f32 { if u.touch { 54.0 } else { 46.0 } }
+pub fn row_h(u: atrium.ui.Ui) -> f32 { if u.touch { 44.0 } else { 28.0 } }
+
+/// Everything in the title bar but the heart, which moves.
+pub fn title_bar(a: atrium.app.App, mut u: atrium.ui.Ui, active: bool) {
+    let h = bar_h(u)
+    u.l.rect(0.0, 0.0, u.w, h, u.s.side)
+    let _ = u.zone(0.0, 0.0, u.w, h, .Caption)
+    win_buttons(a, mut u, h)
+    if a.stage is .Ready {
+        let name = if a.focus { u.say("Release the tourniquet") } else { a.name.clone() }
+        let w = std.f32.min(u.measure(vein.SOFT_BOLD, 13.5, name), 200.0)
+        let hot = u.tap(0.0, 0.0, w + 58.0, h, if a.focus { .Tourniquet } else { .Left("heart") })
+        u.tip("The Heart: this corpus and its pulse")
+        if hot { u.l.round(4.0, 4.0, w + 50.0, h - 8.0, 6.0, u.lit(false, true)) }
+        let _ = u.word(vein.SOFT_BOLD, 13.5, name, 44.0, h / 2.0, 200.0, if active { u.s.ink } else { u.s.soft })
+        if !a.focus {
+            let room = u.w - 150.0 - (w + 70.0)
+            let sw = std.f32.min(340.0, room - 20.0)
+            if sw > 110.0 {
+                let sx = std.f32.max((u.w - sw) / 2.0, w + 74.0)
+                if sx + sw > u.w - 150.0 { sx = u.w - 150.0 - sw }
+                let hh = u.tap(sx, 6.0, sw, h - 12.0, .Finder)
+                u.tip("Vein finder: jump to a cell")
+                u.l.round(sx, 6.0, sw, h - 12.0, (h - 12.0) / 2.0, if hh { u.s.lift } else { u.s.bg })
+                u.l.ring(sx, 6.0, sw, h - 12.0, (h - 12.0) / 2.0, 1.0, u.s.line)
+                let (soft, faint) = (u.s.soft, u.s.faint)
+                u.icon("finder", sx + 11.0, h / 2.0 - 7.0, 14.0, soft)
+                let _ = u.word(vein.SOFT, 12.5, u.say("Find a cell"), sx + 32.0, h / 2.0, sw - 90.0, soft)
+                if !u.touch && sw > 200.0 { let _ = u.word_end(vein.SOFT, 11.5, atrium.app.key_label(atrium.app.key_of_id(a, "finder")), sx + sw - 13.0, h / 2.0, faint) }
+            }
+        }
+    }
+}
+
+priv fn win_buttons(a: atrium.app.App, mut u: atrium.ui.Ui, h: f32) {
+    let x = u.w - 138.0
+    for i in 0..3u64 {
+        let bx = x + i.to_f32() * 46.0
+        let hot = u.zone(bx, 0.0, 46.0, h, .Win(i.to_u8()))
+        u.tip(match i { 0 => "Minimise", 1 => if a.max { "Restore" } else { "Maximise" }, _ => "Close" })
+        if hot { u.l.rect(bx, 0.0, 46.0, h, if i == 2 { 0xFFC42B1C } else { u.lit(false, true) }) }
+        let c = if hot && i == 2 { 0xFFFFFFFF } else { u.s.ink }
+        let cx = bx + 23.0
+        let cy = h / 2.0
+        match i {
+            0 => u.l.rect(cx - 5.0, cy, 10.0, 1.0, c),
+            1 => if a.max { u.l.ring(cx - 5.0, cy - 3.0, 8.0, 8.0, 1.5, 1.0, c); u.l.rect(cx - 3.0, cy - 5.0, 8.0, 1.0, c); u.l.rect(cx + 4.0, cy - 5.0, 1.0, 8.0, c) } else { u.l.ring(cx - 5.0, cy - 5.0, 10.0, 10.0, 1.5, 1.0, c) },
+            _ => { u.l.line(cx - 4.5, cy - 4.5, cx + 4.5, cy + 4.5, 1.1, c); u.l.line(cx - 4.5, cy + 4.5, cx + 4.5, cy - 4.5, 1.1, c) },
+        }
+    }
+}
+
+const RIBBON: [(str, str, str); 12] = [
+    ("tree", "tree", "Vascular tree: files"), ("assay", "search", "Assay: search every cell"), ("markers", "marker", "Markers: tags"), ("pulses", "pulse", "Pulse points: bookmarks"), ("", "", ""),
+    ("map", "map", "Circulation: graph of every link"), ("daily", "drop", "Daily draw: today's cell"), ("dish", "dish", "New Petri dish: canvas"), ("stem", "stem", "Stem cells: insert a template"), ("reflex", "reflex", "Reflexes: every command"), ("hand-new", "pencil", "New handwritten note"), ("chat", "cyborg", "Chat with cyborgs"),
+]
+
+pub fn ribbon(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, h: f32) {
+    let w = rib_w(u)
+    let b: f32 = if u.touch { 46.0 } else { 36.0 }
+    u.l.rect(x, y, w, h, u.s.side)
+    u.l.rect(x + w - 1.0, y, 1.0, h, u.s.line)
+    let map = atrium.app.tab_of(a) is .Some(t) && t.at is .Map
+    let talk = atrium.app.tab_of(a) is .Some(t) && t.at is .Chat(_)
+    // Nothing may be missing for want of height: the buttons get lower first, and where even that
+    // isn't enough the upper ones scroll.
+    let v: Vec<(str, str, str)> = []
+    let lines: f32 = 0.0
+    for r in RIBBON { if r.0 == "hand-new" && !atrium.app.hand_on(a) || r.0 == "chat" && atrium.app.pref(a, "ai") != "on" { continue }; if r.0.is_empty() { lines += 1.0 }; v.push((r.0.clone(), r.1.clone(), r.2.clone())) }
+    let n = v.len().to_f32() - lines
+    let least: f32 = if u.touch { 34.0 } else { 28.0 }
+    b = vein.within32((h - 20.0 - lines * 11.0) / (n + 2.0), least, b)
+    let all = n * b + lines * 11.0
+    let room = h - 2.0 * b - 20.0
+    let long = all > room + 0.5
+    let cy = y + 6.0
+    if long { cy -= u.open("ribbon", x, y + 6.0, w, room) }
+    for r in v {
+        if r.0.is_empty() { u.l.rect(x + 12.0, cy + 5.0, w - 25.0, 1.0, u.s.line); cy += 11.0; continue }
+        let side = r.0 == "tree" || r.0 == "assay" || r.0 == "markers" || r.0 == "pulses"
+        let on = if side { a.left && a.left_tab == r.0 } else { r.0 == "map" && map || r.0 == "chat" && talk }
+        rib(mut u, r.1, r.2, x, cy, w, b, on, if side { .Left(r.0.clone()) } else { .Do(r.0.clone()) })
+        cy += b
+    }
+    if long {
+        u.close("ribbon", all)
+        u.l.rect(x + 8.0, y + 6.0 + room, w - 17.0, 1.0, u.s.line)
+    }
+    rib(mut u, "trash", "Spleen: deleted cells", x, y + h - 2.0 * b - 6.0, w, b, false, .Do("spleen"))
+    rib(mut u, "vitals", "Vitals: settings", x, y + h - b - 6.0, w, b, false, .Vitals("look"))
+}
+
+priv fn rib(mut u: atrium.ui.Ui, ic: str, tip: str, x: f32, y: f32, w: f32, b: f32, on: bool, move m: atrium.app.Msg) {
+    let hot = u.tap(x, y, w - 1.0, b, move m)
+    u.tip(tip)
+    if on || hot { u.l.round(x + 5.0, y + 2.0, w - 11.0, b - 4.0, 7.0, u.lit(on, hot)) }
+    if on { u.l.round(x, y + 8.0, 3.0, b - 16.0, 1.5, u.s.art) }
+    let c = if on { u.s.art } else if hot { u.s.ink } else { u.s.soft }
+    let g: f32 = if u.touch { 22.0 } else { 18.0 }
+    u.icon(ic, x + (w - 1.0 - g) / 2.0, y + (b - g) / 2.0, g, c)
+}
+
+/// The title of a panel; answers its height.
+pub fn head(mut u: atrium.ui.Ui, title0: str, x: f32, y: f32, w: f32) -> f32 {
+    let title = u.say(title0)
+    let h: f32 = if u.touch { 48.0 } else { 38.0 }
+    let c = u.s.ink
+    let _ = u.word(vein.SOFT_BOLD, 14.0, title, x + 14.0, y + h / 2.0, w - 20.0, c)
+    h
+}
+
+pub fn left_panel(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, h: f32, ecg: bool) {
+    let _ = u.zone(x, y, w, h, .Block)
+    u.l.rect(x, y, w, h, u.s.side)
+    u.l.rect(x + w - 1.0, y, 1.0, h, u.s.line)
+    u.l.clip_to(x, y, w - 1.0, h)
+    match a.left_tab {
+        "heart" => heart_panel(a, mut u, x, y, w, h),
+        "assay" => assay(a, mut u, x, y, w, h),
+        "markers" => markers(a, mut u, x, y, w, h),
+        "pulses" => pulses(a, mut u, x, y, w, h),
+        _ => tree(a, mut u, x, y, w, h),
+    }
+    u.l.pop_clip()
+    if !a.narrow { let _ = u.zone(x + w - 4.0, y, 8.0, h, .Grip(0)) }
+}
+
+priv fn none(mut u: atrium.ui.Ui, s: str, x: f32, y: f32, w: f32) -> f32 { let c = u.s.soft; let t = u.say(s); u.para(vein.SOFT, 13.0, t, x + 16.0, y + 8.0, w - 32.0, c) + 18.0 }
+
+// ── The vascular tree ───────────────────────────────────────────────────────────────────────
+
+/// For each depth, the rows between an open vessel and the branch that leads to the open cell:
+/// that stretch carries blood.
+priv fn warm(a: atrium.app.App, cur: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if cur.is_empty() { return out }
+    let from: i64 = -1
+    for i in 0..a.rows.len() {
+        let r = a.rows[i]
+        let on = r.path == cur || (r.dir && cur.starts_with("${r.path}/"))
+        if !on { continue }
+        if r.depth > 0 && from >= 0 { out.push((from.to_u64(), i)) }
+        from = i.to_i64()
+    }
+    out
+}
+
+priv fn tree(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y0: f32, w: f32, h0: f32) {
+    let hh = head(mut u, "Vascular tree", x, y0, w)
+    let b = u.unit()
+    let by = y0 + (hh - b) / 2.0
+    let cur = atrium.app.here(a)
+    u.button("cell-plus", "New cell", x + w - 3.0 * b - 8.0, by, b, false, .NewCell(atrium.app.new_dir(a, cur)))
+    u.button("vessel-plus", "New vessel (folder)", x + w - 2.0 * b - 8.0, by, b, false, .NewVessel(""))
+    u.button("sort", "Sort and fold", x + w - b - 8.0, by, b, false, .MenuSort)
+    let y = y0 + hh
+    let h = h0 - hh
+    let n = a.rows.len()
+    let _ = u.zone(x, y, w - 1.0, h, .Block)
+    u.menu(.MenuDir(""))
+    u.takes("")
+    if n == 0 {
+        let t = none(mut u, "Nothing here yet. Make the first cell and links will grow from it.", x, y, w)
+        let _ = u.words("New cell", x + 16.0, y + t, true, .NewCell(""))
+        return
+    }
+    let rh = row_h(u)
+    let at = u.open("tree", x, y, w - 1.0, h)
+    let first = (at / rh).to_u64()
+    let last = std.num.min(n, ((at + h) / rh).to_u64() + 2)
+    let hot_path = warm(a, cur)
+    let step: f32 = 15.0
+    for i in std.num.min(first, n)..last {
+        let r = a.rows[i]
+        let ry = y + i.to_f32() * rh - at
+        let live = !r.dir && r.path == cur
+        let way = r.dir && cur.starts_with("${r.path}/")
+        let mid = ry + rh / 2.0
+        let hot = u.tap(x, ry, w - 1.0, rh, if r.dir { .Fold(r.path.clone()) } else { .Open { path: r.path.clone(), how: atrium.app.HERE } })
+        u.menu(if r.dir { .MenuDir(r.path.clone()) } else { .MenuFile(r.path.clone()) })
+        u.carry(r.path)
+        if r.dir { u.takes(r.path) } else { u.takes(atrium.txt.dir(r.path)) }
+        let target = u.dragging && u.drag != r.path && r.dir && u.py >= ry && u.py < ry + rh && u.px >= x && u.px < x + w
+        if live || hot || target { u.l.round(x + 5.0, ry + 1.0, w - 11.0, rh - 2.0, 6.0, if target { vein.fade(u.s.art, 90) } else { u.lit(live, hot) }) }
+        // Branches thin out with depth; the way to the open cell runs red.
+        let gx = x + 18.0
+        for k in 0..r.depth {
+            let lx = gx + k.to_f32() * step
+            let red = k < hot_path.len() && i > hot_path[k].0 && i <= hot_path[k].1
+            let tip = red && i == hot_path[k].1
+            let wide: f32 = std.f32.max(2.4 - k.to_f32() * 0.4, 1.0)
+            let c = if red { u.s.art } else { u.s.line }
+            if k + 1 == r.depth {
+                let from = u.l.mark()
+                u.l.path.point(lx, ry)
+                u.l.path.cubic(lx, ry, lx, ry + rh * 0.36, lx + 1.0, mid, lx + step * 0.72, mid)
+                u.l.path.end(false)
+                u.l.stroke(from, wide, 0.0, if tip { u.s.art } else { u.s.line })
+                let more = i + 1 < n && a.rows[i + 1].depth >= r.depth && !tip
+                let more2 = tail(a, i, r.depth)
+                if (more || more2) && !(tip && !more2) { u.l.line(lx, ry, lx, ry + rh, wide, if red && !tip { c } else { u.s.line }) }
+                if red && !tip { u.l.line(lx, ry, lx, ry + rh, wide, c) }
+            } else if red {
+                if !tip { u.l.line(lx, ry, lx, ry + rh, wide, c) }
+            } else if tail(a, i, k + 1) { u.l.line(lx, ry, lx, ry + rh, wide, c) }
+        }
+        let ix = gx + r.depth.to_f32() * step - 5.0
+        let ic = if r.dir { if r.open { "vessel-open" } else { "vessel" } } else { atrium.app.icon_of(r.path) }
+        let tone = if live || way { u.s.art } else if r.dir { u.s.soft } else { u.s.faint }
+        u.icon(ic, ix, mid - 7.5, 15.0, tone)
+        let tx = ix + 22.0
+        if a.renaming == r.path && a.left_tab == "tree" && !(r.path == cur && u.want == "title") {
+            let s = atrium.ui.slot("rename", if r.dir || !r.ext.is_empty() { atrium.txt.base(r.path) } else { atrium.txt.stem(r.path) }, "")
+            s.enter = .Renamed(r.path.clone())
+            s.blur = .Renamed(r.path.clone())
+            s.escape = .CancelRename
+            u.l.round(tx - 4.0, ry + 2.0, x + w - tx - 6.0, rh - 4.0, 4.0, u.s.bg)
+            u.l.ring(tx - 4.0, ry + 2.0, x + w - tx - 6.0, rh - 4.0, 4.0, 1.0, u.s.art)
+            u.field(move s, tx, ry + 2.0, x + w - tx - 14.0, rh - 4.0)
+            continue
+        }
+        let name = if r.ext.is_empty() { r.name.clone() } else { atrium.txt.stem(r.path) }
+        let side: f32 = if !r.ext.is_empty() { u.measure(vein.SOFT, 11.0, r.ext) + 14.0 } else if r.dir && r.kids > 0 { 34.0 } else { 14.0 }
+        let c = if live { u.s.ink } else if r.dir { u.s.ink } else { vein.blend(u.s.soft, u.s.ink, 0.45) }
+        let _ = u.word(if live || way { vein.SOFT_BOLD } else { vein.SOFT }, 13.5, name, tx, mid, x + w - tx - side, c)
+        let faint = u.s.faint
+        if !r.ext.is_empty() { let _ = u.word_end(vein.SOFT, 11.0, r.ext, x + w - 14.0, mid, faint) } else if r.dir && r.kids > 0 && (hot || !r.open) { let _ = u.word_end(vein.SOFT, 11.5, "${r.kids}", x + w - 14.0, mid, faint) }
+    }
+    u.close("tree", n.to_f32() * rh + 40.0)
+}
+
+/// Whether a vessel at this depth still has something below row `i`.
+priv fn tail(a: atrium.app.App, i: u64, depth: u64) -> bool {
+    let k = i + 1
+    while k < a.rows.len() && k < i + 400 {
+        if a.rows[k].depth < depth { return false }
+        if a.rows[k].depth == depth { return true }
+        k += 1
+    }
+    k < a.rows.len()
+}
+
+// ── The Heart ───────────────────────────────────────────────────────────────────────────────
+
+priv fn heart_panel(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y0: f32, w: f32, h0: f32) {
+    let hh = head(mut u, "The Heart", x, y0, w)
+    let y = y0 + hh
+    let at = u.open("heart", x, y, w - 1.0, h0 - hh)
+    let cy = y - at
+    heart(mut u, x + 18.0, cy + 6.0, 74.0, 0.0)
+    let (ink, soft) = (u.s.ink, u.s.soft)
+    let _ = u.word(vein.SOFT_HEAVY, 17.0, a.name, x + 100.0, cy + 32.0, w - 112.0, ink)
+    let _ = u.word(vein.SOFT, 13.0, "${(a.bpm + 0.5).to_u64()} beats a minute", x + 100.0, cy + 54.0, w - 112.0, soft)
+    cy += 96.0
+    let links: u64 = 0
+    for f in a.ix.files { if f.alive { links += f.meta.links.len() } }
+    for r in [("Cells", atrium.txt.group(atrium.index.notes(a.ix))), ("Vessels", atrium.txt.group(a.ix.dirs.len())), ("Links", atrium.txt.group(links)), ("Volume", atrium.txt.bytes(a.ix.bytes))] { cy += fact(mut u, r.0, r.1, x, cy, w) }
+    cy += 14.0
+    cy += calendar(a, mut u, x + 10.0, cy, w - 21.0)
+    cy += 14.0
+    for r in [("Open another corpus", "body", atrium.app.Msg.Pick("open")), ("Show in Explorer", "reveal", atrium.app.Msg.Reveal("")), ("Close this corpus", "x", atrium.app.Msg.Leave)] { cy += line_button(mut u, r.0, r.1, x, cy, w, r.2.clone()) }
+    u.close("heart", cy + at - y + 20.0)
+}
+
+pub fn fact(mut u: atrium.ui.Ui, k0: str, v: str, x: f32, y: f32, w: f32) -> f32 {
+    let k = u.say(k0)
+    let (ink, soft) = (u.s.ink, u.s.soft)
+    let _ = u.word(vein.SOFT, 13.0, k, x + 16.0, y + 12.0, w * 0.5, soft)
+    let _ = u.word_end(vein.SOFT, 13.0, v, x + w - 18.0, y + 12.0, ink)
+    24.0
+}
+
+pub fn line_button(mut u: atrium.ui.Ui, label0: str, ic: str, x: f32, y: f32, w: f32, move m: atrium.app.Msg) -> f32 {
+    let label = u.say(label0)
+    let h: f32 = if u.touch { 44.0 } else { 30.0 }
+    let hot = u.tap(x + 6.0, y, w - 13.0, h, move m)
+    u.l.round(x + 6.0, y, w - 13.0, h, 6.0, u.lit(false, hot))
+    let (ink, soft) = (u.s.ink, u.s.soft)
+    u.icon(ic, x + 15.0, y + h / 2.0 - 8.0, 16.0, soft)
+    let _ = u.word(vein.SOFT, 13.5, label, x + 41.0, y + h / 2.0, w - 60.0, ink)
+    h
+}
+
+/// A month of daily draws: a filled drop is a day that has a cell.
+priv fn calendar(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32 {
+    let now = atrium.app.clock(a)
+    let m0 = now.year * 12 + now.month.to_i64() - 1 + a.month
+    let yr = m0 / 12
+    let m = (m0 % 12 + 1).to_u64()
+    let first = atrium.clock.days(yr, m, 1)
+    let today = atrium.clock.days(now.year, now.month, now.day)
+    let (ink, soft, faint) = (u.s.ink, u.s.soft, u.s.faint)
+    let b = u.unit()
+    let _ = u.word(vein.SOFT_BOLD, 13.0, "${atrium.clock.MONTHS[m - 1]} $yr", x + 6.0, y + b / 2.0, w - 2.0 * b, ink)
+    u.button("back", "Month before", x + w - 2.0 * b, y, b, false, .Month(-1))
+    u.button("fore", "Month after", x + w - b, y, b, false, .Month(1))
+    let cw = w / 7.0
+    let ch: f32 = if u.touch { 40.0 } else { 27.0 }
+    let top = y + b + 4.0
+    for d in 0..7u64 { u.word_mid(vein.SOFT, 11.0, atrium.clock.DAYS[(d + 1) % 7][0..2].clone(), x + (d.to_f32() + 0.5) * cw, top + 8.0, faint) }
+    top += 18.0
+    let lead = (atrium.clock.weekday(first) + 6) % 7
+    let last: u64 = 0
+    for d in 0..atrium.clock.month_len(yr, m) {
+        let day = first + d.to_i64()
+        let k = lead + d
+        let cx = x + (k % 7).to_f32() * cw
+        let cy = top + (k / 7).to_f32() * ch
+        last = k / 7
+        let p = atrium.app.daily_path(a, atrium.clock.on(now, yr, m, d + 1))
+        let has = atrium.index.find(a.ix, p) is .Some(_)
+        let hot = u.tap(cx, cy, cw, ch, .DrawOn(day))
+        u.tip_as(if has { "Open ${atrium.txt.stem(p)}" } else if u.plain { "New note for ${atrium.txt.stem(p)}" } else { "Draw ${atrium.txt.stem(p)}" })
+        let r = std.f32.min(cw, ch) / 2.0 - 1.0
+        if has { u.l.round(cx + cw / 2.0 - r, cy + ch / 2.0 - r, 2.0 * r, 2.0 * r, r, vein.fade(u.s.art, if hot { 255 } else { 200 })) } else if hot { u.l.round(cx + cw / 2.0 - r, cy + ch / 2.0 - r, 2.0 * r, 2.0 * r, r, u.lit(false, true)) }
+        if day == today { u.l.ring(cx + cw / 2.0 - r, cy + ch / 2.0 - r, 2.0 * r, 2.0 * r, r, 1.5, if has { u.s.ink } else { u.s.art }) }
+        u.word_mid(if day == today { vein.SOFT_BOLD } else { vein.SOFT }, 12.0, "${d + 1}", cx + cw / 2.0, cy + ch / 2.0, if has { u.s.on_art } else { soft })
+    }
+    b + 26.0 + (last + 1).to_f32() * ch
+}
+
+// ── Searching, markers, pulse points ────────────────────────────────────────────────────────
+
+const HELP: [(str, str); 9] = [
+    ("\"red cell\"", "words in that order"), ("-plasma", "without this word"), ("calm OR tired", "either one"), ("tag:#lab", "a marker"),
+    ("path:Daily", "a vessel"), ("file:index", "a file name"), ("todo:call", "open tasks"), ("[mood:calm]", "a property"), ("/ir(on)?/", "a pattern"),
+]
+
+priv fn assay(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y0: f32, w: f32, h0: f32) {
+    let y = y0 + head(mut u, "Assay", x, y0, w)
+    let s = atrium.ui.slot("assay", a.assay, "Search every cell")
+    s.input = .AssayType
+    s.escape = .AssayClear
+    let fh = u.search("search", move s, x + 10.0, y, w - 21.0)
+    if !a.assay.is_empty() { u.button("x", "Clear", x + w - 13.0 - fh, y, fh, false, .AssayClear) }
+    y += fh + 8.0
+    let h = y0 + h0 - y
+    let (ink, soft, faint, art) = (u.s.ink, u.s.soft, u.s.faint, u.s.art)
+    let at = u.open("assay", x, y, w - 1.0, h)
+    let cy = y - at
+    if a.assay.trim().is_empty() {
+        cy += u.para(vein.SOFT, 13.0, "Type words that must all appear. Narrow the test with:", x + 16.0, cy + 2.0, w - 32.0, soft) + 12.0
+        for r in HELP {
+            let _ = u.word(vein.MONO, 12.0, r.0, x + 16.0, cy + 11.0, w * 0.46, art)
+            let _ = u.word(vein.SOFT, 12.5, u.say(r.1), x + 16.0 + w * 0.47, cy + 11.0, w * 0.45, soft)
+            cy += 23.0
+        }
+        u.close("assay", cy + at - y + 10.0)
+        return
+    }
+    let hits: u64 = 0
+    for f in a.found { hits += f.count }
+    let sum = if !a.found_bad.is_empty() { a.found_bad.clone() } else if a.found.len() == 0 { "Nothing matches." } else { "${atrium.txt.plural(hits, "match", "matches")} in ${atrium.txt.plural(a.found.len(), "file", "files")}" }
+    let _ = u.word(vein.SOFT, 12.5, sum, x + 16.0, cy + 9.0, w - 30.0, soft)
+    cy += 24.0
+    let rh = row_h(u)
+    let shown: u64 = 0
+    for f in a.found {
+        if shown > 250 { break }
+        if !a.ix.files[f.file].alive { continue }
+        shown += 1
+        let p = a.ix.files[f.file].path.clone()
+        let shut = a.folded.contains(p)
+        if cy + rh > y && cy < y + h {
+            let hot = u.tap(x + 6.0, cy, w - 13.0, rh, .Open { path: p.clone(), how: atrium.app.HERE })
+            u.menu(.MenuFile(p.clone()))
+            u.tip_as(p)
+            u.l.round(x + 6.0, cy, w - 13.0, rh, 6.0, u.lit(false, hot))
+            if f.hits.len() > 0 { let _ = u.tap(x + 6.0, cy, 24.0, rh, .AssayFold(p.clone())); u.icon(if shut { "chev" } else { "down" }, x + 11.0, cy + rh / 2.0 - 7.0, 14.0, faint) }
+            let _ = u.word(vein.SOFT_BOLD, 13.0, atrium.index.title(a.ix, f.file), x + 31.0, cy + rh / 2.0, w - 74.0, ink)
+            if f.count > 0 { let _ = u.word_end(vein.SOFT, 11.5, "${f.count}", x + w - 15.0, cy + rh / 2.0, faint) }
+        }
+        cy += rh
+        if !shut {
+            for k in 0..std.num.min(f.hits.len(), 6) {
+                let q = f.hits[k]
+                // Lines below the window are counted, not drawn.
+                if cy > y + h { cy += 40.0; continue }
+                let n = u.zones.len()
+                let hot = u.tap(x + 24.0, cy, w - 31.0, 20.0, .OpenAt { path: p.clone(), line: q.line })
+                if hot { u.l.round(x + 24.0, cy, w - 31.0, 40.0, 5.0, u.lit(false, true)) }
+                let th = u.marked(12.5, q.text, q.marks, x + 31.0, cy + 2.0, w - 46.0, soft, art, 2) + 5.0
+                if u.zones.len() > n { u.zones[n].h = std.f32.max(th, u.zones[n].h) }
+                cy += th
+            }
+            if f.hits.len() > 6 { let _ = u.word(vein.SOFT, 12.0, "and ${f.hits.len() - 6} more lines", x + 31.0, cy + 9.0, w - 40.0, faint); cy += 22.0 }
+            cy += 4.0
+        }
+    }
+    u.close("assay", cy + at - y + 16.0)
+}
+
+priv fn markers(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y0: f32, w: f32, h0: f32) {
+    let y = y0 + head(mut u, "Markers", x, y0, w)
+    let all = atrium.index.tag_counts(a.ix)
+    if all.len() == 0 { let _ = none(mut u, "Type # and a word in any cell to mark it. Cells that share a marker gather here.", x, y, w); return }
+    let s = atrium.ui.slot("markers", a.marker_q, "Filter markers")
+    s.input = .MarkerType
+    y += u.search("marker", move s, x + 10.0, y, w - 21.0) + 8.0
+    let top: u64 = 1
+    for t in all { top = std.num.max(top, t.1) }
+    let q = std.text.lower(a.marker_q.trim())
+    let at = u.open("markers", x, y, w - 1.0, y0 + h0 - y)
+    let cx = x + 12.0
+    let cy = y - at
+    let rh: f32 = if u.touch { 40.0 } else { 30.0 }
+    let n: u64 = 0
+    for t in all {
+        if !q.is_empty() && !std.text.lower(t.0).contains(q) { continue }
+        n += 1
+        if n > 500 { break }
+        // Common markers are bigger cells.
+        let r = std.f64.sqrt(t.1.to_f64() / top.to_f64()).to_f32()
+        let size = 12.5 + r * 3.0
+        let tw = std.f32.min(u.measure(vein.SOFT, size, t.0), w - 70.0)
+        let nw = u.measure(vein.SOFT, 11.0, "${t.1}")
+        let bw = tw + nw + 26.0
+        if cx + bw > x + w - 12.0 && cx > x + 13.0 { cx = x + 12.0; cy += rh + 5.0 }
+        let hot = u.tap(cx, cy, bw, rh, .AssayFor("tag:#${t.0}"))
+        u.tip_as(atrium.app.cells(a, t.1))
+        u.l.round(cx, cy, bw, rh, rh / 2.0, if hot { u.s.art } else { vein.fade(u.s.art, (22.0 + r * 60.0).to_u32()) })
+        let c = if hot { u.s.on_art } else { u.s.ink }
+        let c2 = if hot { u.s.on_art } else { u.s.soft }
+        let _ = u.word(vein.SOFT, size, t.0, cx + 11.0, cy + rh / 2.0, tw + 2.0, c)
+        let _ = u.word(vein.SOFT, 11.0, "${t.1}", cx + 16.0 + tw, cy + rh / 2.0, nw + 2.0, c2)
+        cx += bw + 6.0
+    }
+    u.close("markers", cy + rh + at - y + 16.0)
+}
+
+priv fn pulses(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y0: f32, w: f32, h0: f32) {
+    let hh = head(mut u, "Pulse points", x, y0, w)
+    let p = atrium.app.here(a)
+    let b = u.unit()
+    if !p.is_empty() { let on = a.pulses.contains(p); u.button(if on { "pulse-off" } else { "plus" }, if on { "Remove this cell" } else { "Add this cell" }, x + w - b - 8.0, y0 + (hh - b) / 2.0, b, false, .Pulse(p.clone())) }
+    let y = y0 + hh
+    if a.pulses.len() == 0 { let _ = none(mut u, "Places you want to feel from anywhere. Add the open cell with the plus above, or a PDF page from the Lightbox.", x, y, w); return }
+    let at = u.open("pulses", x, y, w - 1.0, h0 - hh)
+    let cy = y - at
+    let rh = row_h(u)
+    for q in a.pulses {
+        let k = std.text.find(q, "#page=") ?? q.len()
+        let f = q[0..k].clone()
+        let page = if k < q.len() { q[k + 6..q.len()].clone() } else { "" }
+        let gone = atrium.index.find(a.ix, f) is .None
+        let hot = u.tap(x + 6.0, cy, w - 13.0, rh, if page.is_empty() { .Open { path: f.clone(), how: atrium.app.HERE } } else { .Do("go:$q") })
+        u.l.round(x + 6.0, cy, w - 13.0, rh, 6.0, u.lit(false, hot))
+        let c = if gone { u.s.faint } else { u.s.ink }
+        let soft = u.s.soft
+        u.icon(atrium.app.icon_of(f), x + 14.0, cy + rh / 2.0 - 8.0, 16.0, soft)
+        let e = atrium.app.ext_of(f)
+        let name = if e == "md" || e == "canvas" { atrium.txt.stem(f) } else { atrium.txt.base(f) }
+        if !page.is_empty() { name.push(", page $page") }
+        let _ = u.word(vein.SOFT, 13.5, name, x + 38.0, cy + rh / 2.0, w - 48.0 - b, c)
+        u.button("x", "Remove pulse point", x + w - 7.0 - b, cy + (rh - b) / 2.0, b, false, .Pulse(q.clone()))
+        cy += rh
+    }
+    u.close("pulses", cy + at - y + 10.0)
+}
+
+// ── Right panel ─────────────────────────────────────────────────────────────────────────────
+
+const RIGHT: [(str, str, str); 4] = [("links", "links", "Links in and out"), ("spine", "spine", "Spine: outline"), ("bloodwork", "vial", "Bloodwork: properties"), ("caps", "caps", "Capillaries: nearby cells")]
+
+/// Answers where the small map goes, when that is what is open.
+pub fn right_panel(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, h: f32, line: u64) -> Option<(f32, f32, f32, f32)> {
+    let _ = u.zone(x, y, w, h, .Block)
+    u.l.rect(x, y, w, h, u.s.side)
+    u.l.rect(x, y, 1.0, h, u.s.line)
+    u.l.clip_to(x + 1.0, y, w - 1.0, h)
+    let hh: f32 = if u.touch { 48.0 } else { 38.0 }
+    let b = u.unit() + 6.0
+    for i in 0..4u64 { u.button(RIGHT[i].1, RIGHT[i].2, x + 9.0 + i.to_f32() * b, y + (hh - b) / 2.0, b, a.right_tab == RIGHT[i].0, .Right(RIGHT[i].0.clone())) }
+    let out: Option<(f32, f32, f32, f32)> = .None
+    let n = atrium.app.here_note(a)
+    let note = n is .Some(i) && a.ix.files[i].media is .Note
+    if n is .None || (!note && a.right_tab != "links") {
+        let _ = none(mut u, "Open a cell and what surrounds it shows up here.", x, y + hh, w)
+    } else {
+        let i = n ?? 0
+        match a.right_tab {
+            "spine" => spine(a, mut u, i, x, y + hh, w, h - hh, line),
+            "bloodwork" => bloodwork(a, mut u, i, x, y + hh, w, h - hh),
+            "caps" => {
+                let soft = u.s.soft
+                let s = u.unit()
+                let _ = u.word(vein.SOFT, 13.0, "${atrium.txt.plural(a.caps_depth, "link", "links")} away", x + 16.0, y + hh + s / 2.0, w, soft)
+                u.button("minus", "Fewer links away", x + w - 2.0 * s - 8.0, y + hh, s, false, .CapsDepth(if a.caps_depth > 1 { a.caps_depth - 1 } else { 1 }))
+                u.button("plus", "More links away", x + w - s - 8.0, y + hh, s, false, .CapsDepth(a.caps_depth + 1))
+                out = .Some((x + 1.0, y + hh + s + 4.0, w - 1.0, h - hh - s - 4.0))
+            },
+            _ => links(a, mut u, i, x, y + hh, w, h - hh),
+        }
+    }
+    u.l.pop_clip()
+    if !a.narrow { let _ = u.zone(x - 4.0, y, 8.0, h, .Grip(1)) }
+    out
+}
+
+priv fn group_head(mut u: atrium.ui.Ui, ic: str, name: str, n: u64, x: f32, y: f32, w: f32, c: u32) -> f32 {
+    u.icon(ic, x + 15.0, y + 7.0, 16.0, c)
+    let _ = u.word(vein.SOFT_BOLD, 13.5, u.say(name), x + 38.0, y + 15.0, w - 80.0, c)
+    let soft = u.s.soft
+    let _ = u.word_end(vein.SOFT, 12.0, "$n", x + w - 16.0, y + 15.0, soft)
+    30.0
+}
+
+priv fn cell_row(a: atrium.app.App, mut u: atrium.ui.Ui, i: u64, x: f32, y: f32, w: f32) -> f32 {
+    let rh = row_h(u)
+    let p = a.ix.files[i].path.clone()
+    let hot = u.tap(x + 7.0, y, w - 14.0, rh, .Open { path: p.clone(), how: atrium.app.HERE })
+    u.menu(.MenuFile(p.clone()))
+    u.tip_as(p)
+    u.l.round(x + 7.0, y, w - 14.0, rh, 6.0, u.lit(false, hot))
+    let (ink, soft) = (u.s.ink, u.s.soft)
+    u.icon(atrium.app.icon_of(p), x + 16.0, y + rh / 2.0 - 7.5, 15.0, soft)
+    let _ = u.word(vein.SOFT, 13.5, atrium.index.title(a.ix, i), x + 38.0, y + rh / 2.0, w - 52.0, ink)
+    rh
+}
+
+priv fn links(a: atrium.app.App, mut u: atrium.ui.Ui, i: u64, x: f32, y: f32, w: f32, h: f32) {
+    let at = u.open("links", x + 1.0, y, w - 1.0, h)
+    let cy = y - at
+    let (ink, soft, faint, art, ven) = (u.s.ink, u.s.soft, u.s.faint, u.s.art, u.s.ven)
+    // Blood coming back is blue, blood going out is red, as an atlas draws it.
+    let back = atrium.index.backlinks(a.ix, i)
+    cy += group_head(mut u, "return", "Venous return", back.len(), x, cy, w, ven)
+    if back.len() == 0 { let _ = u.word(vein.SOFT, 13.0, u.say("No cell links here yet."), x + 16.0, cy + 10.0, w - 30.0, soft); cy += 26.0 }
+    let last = std.u64.MAX
+    let shown: u64 = 0
+    for b in back {
+        if shown > 200 { break }
+        shown += 1
+        if b.file != last { last = b.file; cy += cell_row(a, mut u, b.file, x, cy, w) }
+        let l = a.ix.files[b.file].meta.links[b.link]
+        if cy > y + h { cy += 40.0; continue }
+        let (t, m) = context(a.ix.files[b.file].text, l.a, l.b)
+        let n = u.zones.len()
+        let hot = u.tap(x + 30.0, cy, w - 37.0, 20.0, .OpenAt { path: a.ix.files[b.file].path.clone(), line: l.line })
+        let th = u.marked(12.5, t, [m], x + 38.0, cy + 1.0, w - 54.0, if hot { ink } else { soft }, ven, 2) + 6.0
+        if u.zones.len() > n { u.zones[n].h = th }
+        cy += th
+    }
+    cy += 6.0
+    let hot = u.tap(x + 7.0, cy, w - 14.0, 28.0, .MoreLinks)
+    u.l.round(x + 7.0, cy, w - 14.0, 28.0, 6.0, u.lit(false, hot))
+    u.icon(if a.more_links { "down" } else { "chev" }, x + 15.0, cy + 7.0, 14.0, soft)
+    let _ = u.word(vein.SOFT, 13.0, "Mentions without a link", x + 38.0, cy + 14.0, w - 50.0, soft)
+    cy += 30.0
+    if a.more_links {
+        let name = atrium.txt.stem(a.ix.files[i].path)
+        let m = atrium.index.mentions(a.ix, i, 60)
+        if m.len() == 0 { let _ = u.word(vein.SOFT, 13.0, "None found.", x + 38.0, cy + 10.0, w - 50.0, faint); cy += 26.0 }
+        for q in m {
+            let p = a.ix.files[q.0].path.clone()
+            let n = u.zones.len()
+            let _ = u.tap(x + 7.0, cy, w - 70.0, 20.0, .OpenAt { path: p.clone(), line: q.1 })
+            let _ = u.word(vein.SOFT_BOLD, 13.0, atrium.index.title(a.ix, q.0), x + 38.0, cy + 10.0, w - 110.0, ink)
+            let _ = u.small("Link", x + w - 14.0, cy, .LinkMention { file: p, line: q.1, name: name.clone() })
+            let th = u.marked(12.5, atrium.index.line_text(a.ix.files[q.0].text, q.1), [], x + 38.0, cy + 21.0, w - 54.0, soft, art, 2) + 28.0
+            if u.zones.len() > n { u.zones[n].h = std.f32.max(th - 6.0, 10.0) }
+            cy += th
+        }
+    }
+    cy += 10.0
+    let seen: Set<str> = Set.new()
+    let out: Vec<(str, i64)> = []
+    for l in a.ix.files[i].meta.links {
+        if l.target.is_empty() { continue }
+        let k = if l.to >= 0 { a.ix.files[l.to.to_u64()].path.clone() } else { l.target.clone() }
+        if seen.insert(k.clone()) { out.push((k, l.to)) }
+    }
+    cy += group_head(mut u, "flow", "Arterial flow", out.len(), x, cy, w, art)
+    if out.len() == 0 { cy += u.para(vein.SOFT, 13.0, u.say("This cell links nowhere yet. Type [[ to link it to another."), x + 16.0, cy + 2.0, w - 32.0, soft) + 8.0 }
+    for q in out {
+        if q.1 >= 0 { cy += cell_row(a, mut u, q.1.to_u64(), x, cy, w); continue }
+        let rh = row_h(u)
+        let hot2 = u.tap(x + 7.0, cy, w - 14.0, rh, .Do("make:${q.0}"))
+        u.tip("Make this cell")
+        u.l.round(x + 7.0, cy, w - 14.0, rh, 6.0, u.lit(false, hot2))
+        u.icon("cell-plus", x + 16.0, cy + rh / 2.0 - 7.5, 15.0, faint)
+        let _ = u.word(vein.SOFT_ITALIC, 13.5, q.0, x + 38.0, cy + rh / 2.0, w - 52.0, soft)
+        cy += rh
+    }
+    u.close("links", cy + at - y + 20.0)
+}
+
+/// The line a link sits on, and where in it the link is.
+priv fn context(t: str, a: u64, b: u64) -> (str, atrium.txt.Span) {
+    let s: [u8] = t
+    let x = a
+    while x > 0 && s[x - 1] != '\n' && a - x < 60 { x -= 1 }
+    x = std.text.floor_char_boundary(t, x)
+    let y = atrium.txt.find(s, b, std.num.min(s.len(), b + 110), '\n')
+    y = std.text.floor_char_boundary(t, y)
+    while x < a && (s[x] == ' ' || s[x] == '-' || s[x] == '>' || s[x] == '\t' || s[x] == '#') { x += 1 }
+    let pre = atrium.txt.lossy(s[x..a])
+    let mid = atrium.scan.head_text(s[a..b])
+    let m = atrium.txt.Span { a: pre.len(), b: pre.len() + mid.len() }
+    ("$pre$mid${if y > b { atrium.txt.lossy(s[b..y]) } else { "" }}", m)
+}
+
+/// Headings as vertebrae: the deeper, the smaller; the one being read is lit.
+priv fn spine(a: atrium.app.App, mut u: atrium.ui.Ui, i: u64, x: f32, y: f32, w: f32, h: f32, line: u64) {
+    let hs = a.ix.files[i].meta.heads.clone()
+    if hs.len() == 0 { let _ = none(mut u, "Headings form the spine of a cell. Start a line with # to add the first one.", x, y, w); return }
+    let at = u.open("spine", x + 1.0, y, w - 1.0, h)
+    let cy = y - at + 4.0
+    let rh = row_h(u) - 1.0
+    let cur: u64 = 0
+    for k in 0..hs.len() { if hs[k].line <= line { cur = k } }
+    let sx = x + 24.0
+    u.l.rect(sx - 1.0, cy + 8.0, 2.0, hs.len().to_f32() * rh - 16.0, u.s.line)
+    for k in 0..hs.len() {
+        let q = hs[k]
+        let on = k == cur
+        let hot = u.tap(x + 7.0, cy, w - 14.0, rh, .OpenAt { path: a.ix.files[i].path.clone(), line: q.line })
+        u.l.round(x + 7.0, cy, w - 14.0, rh, 6.0, u.lit(false, hot))
+        let vw: f32 = std.f32.max(19.0 - q.level.to_f32() * 2.4, 5.0)
+        u.l.round(sx - vw / 2.0, cy + rh / 2.0 - 3.5, vw, 7.0, 3.0, if on { u.s.art } else { u.s.faint })
+        let c = if on { u.s.ink } else { u.s.soft }
+        let ind = 42.0 + (q.level - 1).to_f32() * 10.0
+        let t = if q.text.is_empty() { "Untitled" } else { q.text.clone() }
+        let _ = u.word(if q.level == 1 || on { vein.SOFT_BOLD } else { vein.SOFT }, 13.0, t, x + ind, cy + rh / 2.0, w - ind - 14.0, c)
+        cy += rh
+    }
+    u.close("spine", cy + at - y + 16.0)
+}
+
+priv fn bloodwork(a: atrium.app.App, mut u: atrium.ui.Ui, i: u64, x: f32, y: f32, w: f32, h: f32) {
+    let p = a.ix.files[i].path.clone()
+    let at = u.open("bloodwork", x + 1.0, y, w - 1.0, h)
+    let cy = y - at + 2.0
+    let (ink, soft) = (u.s.ink, u.s.soft)
+    if a.ix.files[i].meta.props.len() == 0 { cy += u.para(vein.SOFT, 13.0, "Properties are kept at the top of the file as YAML, where any app can read them.", x + 16.0, cy, w - 32.0, soft) + 10.0 }
+    let rh: f32 = if u.touch { 42.0 } else { 30.0 }
+    let kw = std.f32.min(w * 0.38, 130.0)
+    for q in a.ix.files[i].meta.props {
+        let hot = u.tap(x + 7.0, cy, kw, rh, .PropKind { path: p.clone(), key: q.key.clone() })
+        u.tip_as("Change the kind of ${q.key} or remove it")
+        u.l.round(x + 7.0, cy, kw, rh, 6.0, u.lit(false, hot))
+        let kc = atrium.app.kind_code(q.kind)
+        u.icon(atrium.app.KINDS[kc.to_u64()].2, x + 13.0, cy + rh / 2.0 - 7.0, 14.0, soft)
+        let _ = u.word(vein.SOFT, 13.0, q.key, x + 33.0, cy + rh / 2.0, kw - 28.0, soft)
+        let vx = x + kw + 12.0
+        let vw = w - kw - 24.0
+        let first = if q.vals.len() > 0 { q.vals[0].clone() } else { "" }
+        if q.kind is .List {
+            let cx = vx
+            for k in 0..q.vals.len() {
+                let tw = std.f32.min(u.measure(vein.SOFT, 12.5, q.vals[k]), vw - 34.0)
+                if cx + tw + 32.0 > vx + vw && cx > vx { cx = vx; cy += rh }
+                u.l.round(cx, cy + 3.0, tw + 32.0, rh - 6.0, (rh - 6.0) / 2.0, vein.fade(u.s.art, 38))
+                let _ = u.word(vein.SOFT, 12.5, q.vals[k], cx + 9.0, cy + rh / 2.0, tw + 2.0, ink)
+                let xh = u.tap(cx + tw + 11.0, cy + 3.0, 20.0, rh - 6.0, .PropPart { path: p.clone(), key: q.key.clone(), i: k })
+                u.tip_as("Remove ${q.vals[k]}")
+                u.icon("x", cx + tw + 14.0, cy + rh / 2.0 - 6.0, 12.0, if xh { ink } else { soft })
+                cx += tw + 38.0
+            }
+            if cx + 60.0 > vx + vw { cx = vx; cy += rh }
+            let s = atrium.ui.slot("more:${q.key}", "", "Add")
+            s.size = 12.5
+            s.enter = .PropMore { path: p.clone(), key: q.key.clone() }
+            s.blur = .PropMore { path: p.clone(), key: q.key.clone() }
+            u.field(move s, cx + 4.0, cy + 2.0, vx + vw - cx - 6.0, rh - 4.0)
+        } else if q.kind is .Check {
+            let on = first == "true"
+            let hot2 = u.tap(vx, cy, 40.0, rh, .Prop { path: p.clone(), key: q.key.clone(), kind: kc, i: 0 })
+            u.carry(if on { "=false" } else { "=true" })
+            check(mut u, vx + 2.0, cy + rh / 2.0 - 9.0, 18.0, on, hot2)
+        } else {
+            let s = atrium.ui.slot("prop:${q.key}", first, match q.kind { .Date => "YYYY-MM-DD", .DateTime => "YYYY-MM-DDTHH:mm", .Number => "0", _ => "Empty" })
+            s.size = 13.0
+            s.enter = .Prop { path: p.clone(), key: q.key.clone(), kind: kc, i: 0 }
+            s.blur = .Prop { path: p.clone(), key: q.key.clone(), kind: kc, i: 0 }
+            let live = u.input is .Some(n) && n.key == s.key
+            if live { u.l.round(vx - 5.0, cy + 2.0, vw + 6.0, rh - 4.0, 5.0, u.s.lift) }
+            u.field(move s, vx, cy + 2.0, vw - 2.0, rh - 4.0)
+        }
+        cy += rh
+    }
+    u.icon("plus", x + 13.0, cy + rh / 2.0 - 7.0, 14.0, soft)
+    let s = atrium.ui.slot("prop-new", "", "Add a property")
+    s.size = 13.0
+    s.enter = .PropAdd(p.clone())
+    u.field(move s, x + 33.0, cy + 2.0, w - 50.0, rh - 4.0)
+    cy += rh + 10.0
+    u.l.rect(x + 16.0, cy, w - 32.0, 1.0, u.s.line)
+    cy += 10.0
+    let f = a.ix.files[i]
+    cy += fact(mut u, "Words", atrium.txt.group(f.meta.words), x, cy, w)
+    if f.meta.tasks > 0 { cy += fact(mut u, "Tasks", "${f.meta.done} of ${f.meta.tasks} done", x, cy, w) }
+    cy += fact(mut u, "Edited", atrium.clock.ago(a.now, f.mtime), x, cy, w)
+    cy += fact(mut u, "Made", atrium.clock.format(atrium.clock.at(f.ctime, a.zone), "D MMMM YYYY"), x, cy, w)
+    cy += fact(mut u, "Size", atrium.txt.bytes(f.size), x, cy, w)
+    u.close("bloodwork", cy + at - y + 20.0)
+}
+
+/// A checkbox is a cell: pale until it takes up oxygen.
+pub fn check(mut u: atrium.ui.Ui, x: f32, y: f32, d: f32, on: bool, hot: bool) {
+    let r = d / 2.0
+    if on {
+        u.l.round(x, y, d, d, r, u.s.art)
+        let from = u.l.mark()
+        u.l.path.point(x + d * 0.28, y + d * 0.52)
+        u.l.path.point(x + d * 0.44, y + d * 0.68)
+        u.l.path.point(x + d * 0.74, y + d * 0.35)
+        u.l.path.end(false)
+        u.l.stroke(from, d * 0.105, 0.0, u.s.on_art)
+    } else {
+        if hot { u.l.round(x, y, d, d, r, vein.fade(u.s.art, 60)) }
+        u.l.ring(x, y, d, d, r, std.f32.max(d * 0.085, 1.3), if hot { u.s.art } else { u.s.soft })
+    }
+}
+
+// ── Status and touch ────────────────────────────────────────────────────────────────────────
+
+pub fn status(a: atrium.app.App, mut u: atrium.ui.Ui, y: f32) {
+    let h = status_h(u)
+    u.l.rect(0.0, y, u.w, h, u.s.side)
+    u.l.rect(0.0, y, u.w, 1.0, u.s.line)
+    let (soft, warn) = (u.s.soft, u.s.warn)
+    let mid = y + h / 2.0 + 0.5
+    let x: f32 = 118.0
+    x += u.word(vein.SOFT, 12.0, "${(a.bpm + 0.5).to_u64()} bpm", x, mid, 80.0, soft) + 16.0
+    let s = if a.dirty.len() > 0 { "Unsaved" } else if a.saving > 0 { "Saving" } else { "Saved" }
+    let _ = u.word(vein.SOFT, 12.0, s, x, mid, 80.0, if a.dirty.len() > 0 { warn } else { soft })
+    let b = h - 2.0
+    u.button("panel-right", "Right panel", u.w - b - 8.0, y + 1.0, b, a.right, .Do("sidebar-right"))
+    u.button("panel-left", "Left panel", u.w - 2.0 * b - 8.0, y + 1.0, b, a.left, .Do("sidebar"))
+    let r = u.w - 2.0 * b - 22.0
+    if atrium.app.here_note(a) is .Some(i) {
+        let f = a.ix.files[i]
+        if f.media is .Note {
+            if u.w > 760.0 { r -= u.word_end(vein.SOFT, 12.0, "${std.num.max((f.meta.words + 119) / 238, 1)} min read", r, mid, soft) + 18.0 }
+            r -= u.word_end(vein.SOFT, 12.0, atrium.txt.plural(f.meta.words, "word", "words"), r, mid, soft) + 18.0
+            if u.w > 520.0 { let _ = u.word_end(vein.SOFT, 12.0, atrium.txt.plural(atrium.index.backlinks(a.ix, i).len(), "link in", "links in"), r, mid, soft) }
+        }
+    }
+}
+
+const TOUCH: [(str, str, str); 17] = [
+    ("undo", "undo", "Undo"), ("redo", "redo", "Redo"), ("bold", "bold", "Bold"), ("italic", "italic", "Italic"), ("wiki", "wiki", "Link to a cell"), ("heading:2", "h2", "Heading"),
+    ("bullet", "bullet", "Bulleted list"), ("task", "task", "Task"), ("outdent", "outdent", "Move left"), ("indent", "indent", "Move right"), ("mark", "mark", "Highlight"),
+    ("quote", "quote", "Quote"), ("code", "code", "Code"), ("link", "link", "Web link"), ("table", "table", "Table"), ("number", "number", "Numbered list"), ("strike", "strike", "Strikethrough"),
+]
+
+/// Formatting under the thumb, for writing without a keyboard.
+pub fn touch_bar(a: atrium.app.App, mut u: atrium.ui.Ui, y: f32, h: f32) {
+    u.l.rect(0.0, y, u.w, h, u.s.side)
+    u.l.rect(0.0, y, u.w, 1.0, u.s.line)
+    let write = atrium.app.tab_of(a) is .Some(t) && !(t.mode is .Read) && atrium.app.ext_of(atrium.app.here(a)) == "md"
+    let b = h - 4.0
+    let x: f32 = 6.0
+    for r in [("tree", "Files", atrium.app.Msg.Left("tree")), ("finder", "Find a cell", atrium.app.Msg.Finder), ("cell-plus", "New cell", atrium.app.Msg.Do("new")), ("reflex", "Commands", atrium.app.Msg.Reflex)] { u.button(r.0, r.1, x, y + 2.0, b, false, r.2.clone()); x += b }
+    if atrium.app.pref(a, "ai") == "on" { let talk = atrium.app.tab_of(a) is .Some(t) && t.at is .Chat(_); u.button("cyborg", "Chat with cyborgs", x, y + 2.0, b, talk, .Do("chat")); x += b }
+    let right = u.w - b - 6.0
+    u.button("links", "Links in and out", right, y + 2.0, b, false, .Right("links"))
+    if write {
+        u.button("keys", "On-screen keyboard", right - b, y + 2.0, b, false, .Do("keyboard"))
+        let w = right - b - x - 8.0
+        if w < 60.0 { return }
+        u.l.rect(x + 3.0, y + 12.0, 1.0, h - 24.0, u.s.line)
+        // The strip slides sideways: it is a scroll area lying down.
+        let at = strip_at(mut u, x + 6.0, y + 2.0, w, b, TOUCH.len().to_f32() * b)
+        for i in 0..TOUCH.len() {
+            let t = TOUCH[i]
+            let k = std.text.find(t.0, ":") ?? t.0.len()
+            u.button(t.1, t.2, x + 6.0 + i.to_f32() * b - at, y + 2.0, b, false, .Edit { cmd: t.0[0..k].clone(), arg: if k < t.0.len() { t.0[k + 1..t.0.len()].clone() } else { "" } })
+        }
+        u.l.pop_clip()
+    }
+}
+
+priv fn strip_at(mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, h: f32, all: f32) -> f32 {
+    let i = u.scroll_of("|strip")
+    u.scrolls[i].x = x
+    u.scrolls[i].y = y
+    u.scrolls[i].w = w
+    u.scrolls[i].h = h
+    u.scrolls[i].page = w
+    u.scrolls[i].all = all
+    u.scrolls[i].seen = u.frame
+    if u.scrolls[i].at > std.f32.max(all - w, 0.0) { u.scrolls[i].at = std.f32.max(all - w, 0.0) }
+    u.l.clip_to(x, y, w, h)
+    u.scrolls[i].at
+}

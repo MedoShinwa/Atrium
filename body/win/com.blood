@@ -1,0 +1,69 @@
+/// The parts of Windows that are reached through COM: the folder picker and the touch keyboard.
+namespace atrium.win
+
+/// Calls through the tables of COM objects.
+pub extern service Com {
+    @indirect fn call1(f: u64, me: u64) -> i32;
+    @indirect fn call2(f: u64, me: u64, a: u64) -> i32;
+    @indirect fn call_u32(f: u64, me: u64, a: u32) -> i32;
+    @indirect fn call_out(f: u64, me: u64, mut a: u64) -> i32;
+    @indirect fn call_u32_out(f: u64, me: u64, a: u32, mut out: u64) -> i32;
+    @indirect fn call_str(f: u64, me: u64, @ptr a: [u16]) -> i32;
+    @indirect fn call_rect(f: u64, me: u64, mut a: glass.Rect) -> i32;
+}
+
+// ── The folder picker ────────────────────────────────────────────────────────────
+
+const DIALOG: [u8; 16] = [0x9C, 0x5A, 0x1C, 0xDC, 0x8A, 0xE8, 0xDE, 0x4D, 0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7]
+const IDIALOG: [u8; 16] = [0x88, 0x72, 0x7C, 0xD5, 0xAD, 0xD4, 0x68, 0x47, 0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60]
+const IITEM: [u8; 16] = [0x1E, 0x6D, 0x82, 0x43, 0x18, 0xE7, 0xEE, 0x42, 0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE]
+
+fn slot(p: u64, i: u64) -> u64 needs { glass.Win, Com } { glass.peek64(glass.peek64(p) + 8 * i) }
+
+/// The folder a person picks, or "".
+pub fn pick_folder(h: u64, title: str, start: str) -> str needs { glass.Win, Com } {
+    let d: u64 = 0
+    if glass.Win.make(DIALOG, 0, 1, IDIALOG, mut d) < 0 || d == 0 { return "" }
+    // Folders only, and only real ones.
+    let _ = Com.call_u32(slot(d, 9), d, 0x20 | 0x40 | 0x800)
+    let _ = Com.call_str(slot(d, 17), d, glass.wide(title))
+    if !start.is_empty() {
+        let it: u64 = 0
+        if glass.Win.shell_item(glass.wide(glass.slash(start)), 0, IITEM, mut it) >= 0 && it != 0 { let _ = Com.call2(slot(d, 11), d, it); let _ = Com.call1(slot(it, 2), it) }
+    }
+    let out: str = ""
+    if Com.call2(slot(d, 3), d, h) >= 0 {
+        let it: u64 = 0
+        if Com.call_out(slot(d, 20), d, mut it) >= 0 && it != 0 {
+            let p: u64 = 0
+            if Com.call_u32_out(slot(it, 5), it, 0x80058000, mut p) >= 0 && p != 0 { out = glass.wide_at(p, 32000); glass.Win.com_free(p) }
+            let _ = Com.call1(slot(it, 2), it)
+        }
+    }
+    let _ = Com.call1(slot(d, 2), d)
+    out
+}
+
+// ── The on-screen keyboard ──────────────────────────────────────────────────────────────────
+
+const TIP: [u8; 16] = [0xFA, 0x76, 0xE5, 0x4C, 0xDC, 0x83, 0x88, 0x4F, 0x95, 0x1C, 0x9D, 0x07, 0x82, 0xB4, 0xE3, 0x76]
+const ITIP: [u8; 16] = [0xE7, 0x94, 0xC9, 0x37, 0x2B, 0x43, 0x34, 0x48, 0xA2, 0xF7, 0xDC, 0xE1, 0xF1, 0x3B, 0x83, 0x4B]
+const PANE: [u8; 16] = [0xA3, 0x0A, 0x12, 0xD5, 0xBA, 0x46, 0xC5, 0x44, 0x82, 0x2D, 0xCA, 0x80, 0x92, 0xC1, 0xFC, 0x72]
+const IPANE: [u8; 16] = [0x8B, 0x23, 0x52, 0x57, 0xF0, 0x24, 0x5A, 0x49, 0x82, 0xF1, 0x2F, 0xD5, 0x93, 0x05, 0x67, 0x96]
+
+pub fn keyboard_up() -> bool needs { glass.Win, Com } {
+    let p: u64 = 0
+    if glass.Win.make(PANE, 0, 1, IPANE, mut p) < 0 || p == 0 { return false }
+    let r = glass.Rect { l: 0, t: 0, r: 0, b: 0 }
+    let _ = Com.call_rect(slot(p, 6), p, mut r)
+    let _ = Com.call1(slot(p, 2), p)
+    r.b > r.t
+}
+
+pub fn keyboard(h: u64) needs { glass.Win, Com } {
+    let p: u64 = 0
+    if glass.Win.make(TIP, 0, 1 | 4, ITIP, mut p) >= 0 && p != 0 { let _ = Com.call2(slot(p, 3), p, glass.Win.desk()); let _ = Com.call1(slot(p, 2), p); return }
+    // Not running yet: starting it brings the keyboard up.
+    let _ = glass.Win.run(h, glass.wide("open"), glass.wide("C:\\Program Files\\Common Files\\microsoft shared\\ink\\TabTip.exe"), glass.wide(""), 0, 0)
+}
+

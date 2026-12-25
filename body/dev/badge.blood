@@ -1,0 +1,84 @@
+/// Draws the app's mark as pictures for the program icon, with its light and its shadow:
+/// badge <out folder>
+namespace atrium.badge
+
+/// One shape of the mark in white on black, how much of each spot it covers.
+fn cover(size: u64, path: str, wide: f32) -> Vec<f32> {
+    let u = atrium.ui.Ui.new()
+    u.k = 1.0
+    u.begin(size, size)
+    u.l.rect(0.0, 0.0, size.to_f32(), size.to_f32(), 0xFF000000)
+    let from = u.l.mark()
+    let k = size.to_f32() / 64.0
+    u.l.path.svg(path, k, 0.0, 0.0)
+    if wide > 0.0 { u.l.stroke(from, wide * k, 0.0, 0xFFFFFFFF) } else { u.l.shape(from, 0xFFFFFFFF) }
+    let s = vein.Surface.new(size, size)
+    let all = s.bounds()
+    let pics: Vec<vein.Picture> = []
+    u.l.paint(mut s, mut u.f, pics, all)
+    [((c >> 8) & 255).to_f32() / 255.0 for c in s.px]
+}
+
+/// Three passes of a mean are as good as a soft brush.
+fn soften(v: Vec<f32>, n: u64, r: u64) -> Vec<f32> {
+    let a = v.clone()
+    for _ in 0..3u8 { for way in 0..2u8 {
+        let b: Vec<f32> = Vec.filled(n * n, 0.0f32)
+        for i in 0..n {
+            let sum: f32 = 0.0
+            // Along a row, or down a column.
+            let (o, d) = if way == 0 { (i * n, 1u64) } else { (i, n) }
+            for k in 0..std.num.min(r, n) { sum += a[o + (k) * d] }
+            for k in 0..n {
+                if k + r < n { sum += a[o + (k + r) * d] }
+                b[o + (k) * d] = sum / (2 * r + 1).to_f32()
+                if k >= r { sum -= a[o + (k - r) * d] }
+            }
+        }
+        a = b
+    } }
+    a
+}
+
+fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, image.Error } {
+    let to = std.os.args()[0].clone()
+    for size in [16u64, 20, 24, 32, 40, 48, 64, 128, 256, 512, 1024] {
+        let n = size
+        let tile = cover(n, atrium.view.TILE, 0.0)
+        // The smallest icons have a book without words, a little larger than it would be.
+        let plain = n < 30
+        let left = cover(n, if plain { "M31.4 21C28 14.4 22.4 11 16.8 11.4C10 11.9 6.2 17.2 6.4 23.8C6.8 35.4 19.8 41.8 31.4 54.6Z" } else { atrium.view.PAGE_A }, 0.0)
+        let right = cover(n, if plain { "M34 21C37.4 14.4 42.4 11 48 11.4C54.4 11.9 58 17.2 57.8 23.8C57.4 35.4 45.4 41.8 34 54.6Z" } else { atrium.view.PAGE_B }, 0.0)
+        let lines = if plain { Vec.filled(n * n, 0.0f32) } else { cover(n, atrium.view.LINES, 2.5) }
+        let spark = if plain { Vec.filled(n * n, 0.0f32) } else { cover(n, atrium.view.SPARK, 0.0) }
+        let book: Vec<f32> = [std.f32.min(left[i] + right[i], 1.0) for i in 0..n * n]
+        let dark = soften(book, n, std.num.max(n / 42, 1))
+        let v: Vec<u8> = Vec.with_capacity(n * n * 4)
+        for y in 0..n { for x in 0..n {
+            let i = y * n + x
+            let (fx, fy) = ((x.to_f32() + 0.5) / n.to_f32(), (y.to_f32() + 0.5) / n.to_f32())
+            // Light from above on the left, and a glow at the top.
+            let base = atrium.view.glow(vein.within64((fy * 0.86 + fx * 0.26 - 0.04).to_f64(), 0.0, 1.0))
+            let shine = std.f32.max(0.0, 1.0 - std.f32.sqrt((fx - 0.46) * (fx - 0.46) * 1.3 + (fy - 0.06) * (fy - 0.06) * 2.6) / 0.62)
+            let up = std.num.max(y, n / 40) - n / 40
+            let shade = dark[up * n + x] * 0.5 * (1.0 - book[i])
+            let ink = std.f32.min(lines[i] + spark[i], 1.0)
+            for c in [16u32, 8, 0] {
+                let q = ((base >> c) & 255).to_f32() / 255.0
+                q = mix(q, match c { 16 => 1.0, 8 => 0.72, _ => 0.62 }, shine * shine * 0.55)
+                q = mix(q, match c { 16 => 0.30, 8 => 0.0, _ => 0.04 }, shade)
+                // Paper, a little warmer towards its foot and at the fold.
+                let fold = std.f32.max(0.0, 1.0 - std.f32.abs(fx - 0.5) / 0.11) * 0.55
+                let paper = match c { 16 => 1.0, 8 => 1.0 - 0.12 * fy - 0.10 * fold, _ => 1.0 - 0.15 * fy - 0.12 * fold }
+                q = mix(q, paper, book[i])
+                q = mix(q, ((atrium.view.glow(0.25 + fy.to_f64() * 0.5) >> c) & 255).to_f32() / 255.0, ink * book[i])
+                v.push((vein.within32(q, 0.0, 1.0) * 255.0 + 0.5).to_u8())
+            }
+            v.push((tile[i] * 255.0 + 0.5).to_u8())
+        } }
+        std.sys.Fs.write("$to/$size.png", image.png_encode(image.Image { w: size.to_u32(), h: size.to_u32(), pixels: v })?)?
+    }
+    0
+}

@@ -1,0 +1,1059 @@
+/// The living app: state, interface, open editors and pages. `frame` draws it all.
+namespace atrium.body
+
+pub struct Leaf { key: str, sig: u64, doc: atrium.doc.Doc, seen: u64 }
+
+/// A held pointer and what it is doing.
+pub enum Doing { Wait, Pan(u64), Field, Slide, Grip(u8), Bar { i: u64, grab: f32 }, Wall(u64), Write, Words, Handle(u8), Map(u8), Dish, Drag, Film, Read, Held, Dead }
+
+pub struct Press { z: atrium.ui.Zone, x0: f32, y0: f32, x: f32, y: f32, t: f64, btn: u8, touch: bool, moved: bool, doing: Doing, vx: f32, vy: f32, last: f64, mods: u8, clicks: u64 }
+
+/// What completes the word being typed: a cell after `[[`, a marker after `#`.
+pub struct Comp { from: u64, to: u64, at: u64, list: Vec<(str, str, str)>, tag: bool }
+
+/// Things that move on their own, drawn last so that nothing else has to be drawn again.
+pub enum Mover { Heart { x: f32, y: f32, h: f32 }, Trace { x: f32, y: f32, w: f32, h: f32, wide: bool }, Drift { x: f32, y: f32, w: f32, h: f32, i: u64 }, Caret { x: f32, y: f32, h: f32 } }
+
+/// Words picked out of a page that is being read.
+pub struct Pick { key: str, t0: u64, a: u64, t1: u64, b: u64 }
+
+pub struct Body {
+    app: atrium.app.App
+    u: atrium.ui.Ui
+    g: atrium.leaf.Gallery
+    eds: Vec<atrium.ed.Ed>
+    /// Text cards being edited on a dish use an editor of their own.
+    card: Option<atrium.ed.Ed>
+    leaves: Vec<Leaf>
+    folds: Map<str, Map<u64, bool>>
+    timers: Vec<(f64, str, f64)>
+    /// Work for the disk, and for the window system.
+    fs: Vec<atrium.app.Fx>
+    asks: Vec<atrium.app.Fx>
+    scene: atrium.graph.Scene
+    small: atrium.flow.Stream
+    wide: atrium.flow.Stream
+    /// Two for each pane: left and right of the page.
+    drifts: Vec<atrium.flow.Stream>
+    movers: Vec<Mover>
+    press: Option<Press>
+    comp: Option<Comp>
+    pick: Option<Pick>
+    active: bool
+    dirty: bool
+    tip_at: f64
+    tip: Option<(str, (f32, f32, f32, f32))>
+    tick: f64
+    marks: Vec<atrium.app.Fx>
+    films: Vec<atrium.film.Film>
+    show: Option<Show>
+    /// How often presentations had asked for fonts, and when that last changed.
+    guests_at: (u64, f64)
+    /// Files the app made that should be kept as attachments: name and bytes.
+    kept: Vec<(str, Vec<u8>)>
+    base: str
+    seen: Map<str, f64>
+    banked: Map<str, f64>
+    menu_at: i64
+    last_key: f64
+    quit: bool
+    /// Where a line should land once its page is laid out.
+    goto: Option<(str, u64)>
+    top_line: u64
+    looked: str
+    /// The window in device pixels, as it was last drawn.
+    win: (u64, u64)
+    /// Where the panes, the lines between them and their tabs were last drawn.
+    panes: Vec<atrium.app.Pane>
+    walls: Vec<atrium.app.Wall>
+    knobs: Vec<Knob>
+    /// The frame the big map was last drawn in: there is one, so it is shown in one place.
+    mapped: u64
+    wire: atrium.wire.Wire
+    /// Documents that models are reading.
+    shelf: Vec<atrium.tools.Shelf>
+    ai: atrium.ai.Ai
+    /// Where a tab's page for questions was drawn, and the pieces of its talk with their heights.
+    pens: Vec<(u64, f32, f32)>
+    lays: Vec<Lay>
+    tall: Map<str, (u64, f32)>
+}
+
+/// A tab on screen: its pane, its place among the others there, and its box.
+@derive(Copy)
+pub struct Knob { pane: u64, i: u64, x: f32, y: f32, w: f32, h: f32 }
+
+/// Where something that is carried would land.
+@derive(Copy, Eq)
+pub enum Aim { Nowhere, Among { pane: u64, at: u64 }, Beside { pane: u64, side: u8 }, On(u64) }
+
+pub fn Body.new() -> Body {
+    Body {
+        app: atrium.app.App.new(), u: atrium.ui.Ui.new(), g: atrium.leaf.Gallery.new(), eds: [], card: .None, leaves: [], folds: Map.new(), timers: [], fs: [], asks: [], scene: atrium.graph.Scene.new(),
+        small: atrium.flow.Stream.new(), wide: atrium.flow.Stream.new(), drifts: [], movers: [], press: .None, comp: .None, pick: .None, active: true, dirty: true, tip_at: 0.0, tip: .None, tick: 0.0, marks: [], films: [], show: .None, guests_at: (0, 0.0), kept: [],
+        base: "", seen: Map.new(), banked: Map.new(), menu_at: -1, last_key: 0.0, quit: false, goto: .None, top_line: 0, looked: "", win: (0, 0), panes: [], walls: [], knobs: [], mapped: 0, wire: atrium.wire.Wire.new(), shelf: [], ai: atrium.ai.Ai.new(), pens: [], lays: [], tall: Map.new(),
+    }
+}
+
+pub fn pref_f(a: atrium.app.App, k: str) -> f64 { std.num.parse_f64(atrium.app.pref(a, k)) ?? 0.0 }
+
+/// Faces of the chosen family: body, bold, italic, bold italic, and headings.
+pub fn faces(a: atrium.app.App) -> ([u8; 4], u8) {
+    match atrium.app.pref(a, "font") {
+        "book" => ([vein.BOOK, vein.BOOK_BOLD, vein.BOOK_ITALIC, vein.BOOK_BOLD_ITALIC], vein.BOOK_BOLD),
+        "mono" => ([vein.MONO, vein.MONO_BOLD, vein.MONO, vein.MONO_BOLD], vein.MONO_BOLD),
+        _ => ([vein.SOFT, vein.SOFT_BOLD, vein.SOFT_ITALIC, vein.SOFT_BOLD_ITALIC], vein.SOFT_HEAVY),
+    }
+}
+
+/// Takes theme and size from the preferences.
+pub fn restyle(mut b: Body) {
+    b.u.s = atrium.skin.named(atrium.app.pref(b.app, "theme"), pref_f(b.app, "hue"))
+    b.u.lw = pref_f(b.app, "lw").to_f32()
+    b.u.rw = pref_f(b.app, "rw").to_f32()
+    b.leaves.clear()
+    b.dirty = true
+}
+
+pub fn moving(b: Body) -> bool { b.active && atrium.app.pref(b.app, "motion") != "still" }
+
+/// Events can come faster than frames. Before a key or a press that depends on where the text
+/// lies, a page that has changed since it was drawn is laid out again.
+pub fn catch_up(mut b: Body) {
+    if b.win.0 == 0 || !(b.app.stage is .Ready) { return }
+    let late = false
+    for e in b.eds { if e.rows.len() > 0 && !e.fresh() { late = true } }
+    if late { let (w, h) = b.win; frame(mut b, w, h); b.dirty = true }
+}
+
+/// Draws everything for a window of `w` by `h` device pixels.
+pub fn frame(mut b: Body, w: u64, h: u64) {
+    b.dirty = false
+    b.win = (w, h)
+    b.u.due = 0.0
+    let now = b.app.now
+    b.u.now = now
+    let narrow = w.to_f32() / b.u.k < 900.0
+    if narrow != b.app.narrow {
+        b.app.narrow = narrow
+        if narrow { b.app.left = false; b.app.right = false } else if b.app.stage is .Ready { b.app.left = true }
+    }
+    b.u.touch = b.app.touch
+    b.u.plain = atrium.app.is_plain(b.app)
+    atrium.app.prepare(mut b.app)
+    if b.app.modal is .Some(.Vitals(t)) && t.starts_with("ai") || b.app.pal is .Some(_) { atrium.ai.face(mut b) }
+    b.lays.clear()
+    chat_scrolled(mut b)
+    b.u.begin(w, h)
+    b.movers.clear()
+    if b.show is .Some(_) {
+        show_frame(mut b, w, h)
+        atrium.view.overlays(b.app, mut b.u)
+        if b.tip is .Some(t) { atrium.view.tooltip(mut b.u, t.0, t.1) }
+        film_prune(mut b)
+        b.g.sweep(b.u.frame, 80_000_000)
+        return
+    }
+    let (ww, hh) = (b.u.w, b.u.h)
+    let bg = b.u.s.bg
+    b.u.l.rect(0.0, 0.0, ww, hh, bg)
+    let bar = atrium.view.bar_h(b.u)
+    match b.app.stage {
+        .Welcome => {
+            b.movers.push(.Drift { x: 0.0, y: bar, w: ww, h: hh - bar, i: 0 })
+            atrium.view.welcome(b.app, mut b.u)
+            let (x, y, s) = atrium.view.big_heart(b.app, b.u)
+            if s > 0.0 { b.movers.push(.Heart { x, y, h: s }) }
+            atrium.view.title_bar(b.app, mut b.u, b.active)
+        },
+        .Loading => {
+            atrium.view.loading(b.app, mut b.u)
+            let (x, y, s) = atrium.view.big_heart(b.app, b.u)
+            b.movers.push(.Heart { x, y, h: s })
+            atrium.view.title_bar(b.app, mut b.u, b.active)
+        },
+        .Ready => ready(mut b, bar),
+    }
+    // What moves is recorded between what lies still below it and what lies still above it, so
+    // that it can go on under a menu without either being laid out again.
+    let live = moving(b)
+    if live { b.u.l.hold() }
+    for i in 0..b.movers.len() { move_one(mut b, i, now) }
+    if live { b.u.l.cap() }
+    if b.app.modal is .None { room_panel(mut b) }
+    atrium.view.overlays(b.app, mut b.u)
+    if b.app.pal is .None && b.app.menu is .None && b.app.modal is .None { completions(mut b) }
+    if b.tip is .Some(t) { atrium.view.tooltip(mut b.u, t.0, t.1) }
+    if b.u.dragging { aim_mark(mut b); ghost(mut b) }
+    if live { b.u.l.crown() } else { b.movers.clear() }
+    film_prune(mut b)
+    b.g.sweep(b.u.frame, 8_000_000)
+    b.leaves.retain { l => l.seen + 60 > b.u.frame }
+}
+
+/// Moves only what moves. False when a whole frame is needed instead.
+pub fn animate(mut b: Body, now: f64) -> bool {
+    if !b.u.l.rewind() { return false }
+    b.app.now = now
+    b.u.now = now
+    for i in 0..b.movers.len() { move_one(mut b, i, now) }
+    b.u.l.recrown()
+    true
+}
+
+priv fn move_one(mut b: Body, i: u64, now: f64) {
+    let still = atrium.app.pref(b.app, "motion") == "still"
+    let speed = pref_f(b.app, "flow_speed") * (if atrium.app.pref(b.app, "motion") == "calm" { 0.55 } else { 1.0 })
+    match b.movers[i] {
+        .Heart { x, y, h } => atrium.view.heart(mut b.u, x, y, h, if still { 0.0 } else { atrium.view.squeeze(now, b.app.bpm) }),
+        .Trace { x, y, w, h, wide } => {
+            if wide { atrium.flow.trace(mut b.wide, mut b.scene, now, w.to_f64(), h.to_f64(), b.app.bpm, still) } else { atrium.flow.trace(mut b.small, mut b.scene, now, w.to_f64(), h.to_f64(), b.app.bpm, still) }
+            atrium.view.scene(mut b.u, b.scene, x, y)
+        },
+        .Drift { x, y, w, h, i: k } => {
+            while b.drifts.len() <= k { let s = atrium.flow.Stream.new(); s.salt = b.drifts.len().to_f64() * 40.0; b.drifts.push(s) }
+            let q: Vec<(f64, f64, f64, f64)> = [((v.0 - x).to_f64(), (v.1 - y).to_f64(), v.2.to_f64(), v.3.to_f64()) for v in b.u.quiet]
+            atrium.flow.drift(mut b.drifts[k], mut b.scene, now, w.to_f64(), h.to_f64(), speed, if atrium.app.pref(b.app, "flow") == "rich" { 2.2 } else { 1.2 }, q)
+            b.u.l.clip_to(x, y, w, h)
+            atrium.view.scene(mut b.u, b.scene, x, y)
+            b.u.l.pop_clip()
+        },
+        .Caret { x, y, h } => if !moving(b) || std.f64.rem_euclid(now - b.last_key, 1060.0) < 560.0 { atrium.ui.caret(mut b.u, x, y, h) },
+    }
+}
+
+/// The tab that is being carried, when it is a tab.
+pub fn carried_tab(b: Body) -> Option<u64> { if b.u.drag.starts_with("tab:") { .Some(std.num.parse_u64(b.u.drag[4..b.u.drag.len()].clone()) ?? 0) } else { .None } }
+
+/// Where a tab or file held at a point would go. Tabs may go anywhere; a file only takes the row of
+/// tabs and the outer rim of a pane, because the page itself has a use of its own for it.
+pub fn aim(b: Body, x: f32, y: f32) -> Aim {
+    if !(b.app.stage is .Ready) || b.app.modal is .Some(_) || b.app.pal is .Some(_) { return .Nowhere }
+    let tab = carried_tab(b)
+    // The row of tabs: before or after the one under the pointer.
+    for k in b.knobs {
+        if y < k.y || y >= k.y + k.h || x < k.x || x >= k.x + k.w { continue }
+        return .Among { pane: k.pane, at: if x < k.x + k.w / 2.0 { k.i } else { k.i + 1 } }
+    }
+    let .Some(i) = b.panes.find_index({ p => x >= p.x && y >= p.y && x < p.x + p.w && y < p.y + p.h }) else { return .Nowhere }
+    let p = b.panes[i]
+    let .Some(g) = b.app.groups.find_index({ q => q.id == p.id }) else { return .Nowhere }
+    let n = b.app.groups[g].tabs.len()
+    let bar = tabs_h(b)
+    if y < p.y + bar && !b.app.focus {
+        // Left of the first tab, or in the empty part after the last.
+        let first = true
+        for k in b.knobs { if k.pane == p.id && x >= k.x { first = false } }
+        return .Among { pane: p.id, at: if first { 0 } else { n } }
+    }
+    if b.app.narrow || b.app.focus { return if tab is .Some(_) { .On(p.id) } else { .Nowhere } }
+    let top = p.y + bar
+    let (w, h) = (p.w, p.h - bar)
+    let (fx, fy) = ((x - p.x) / std.f32.max(w, 1.0), (y - top) / std.f32.max(h, 1.0))
+    let (l, r, u, d) = (fx * w, (1.0 - fx) * w, fy * h, (1.0 - fy) * h)
+    // How far in from each side still counts as that side.
+    let (rx, ry): (f32, f32) = if tab is .Some(_) { (w * 0.28, h * 0.28) } else { (std.f32.min(w * 0.12, 60.0), std.f32.min(h * 0.12, 48.0)) }
+    let best: Option<u8> = .None
+    let near: f32 = 1.0
+    if w >= 340.0 { if l / rx < near { near = l / rx; best = .Some(atrium.app.LEFT) }; if r / rx < near { near = r / rx; best = .Some(atrium.app.RIGHT) } }
+    if h >= 300.0 { if u / ry < near { near = u / ry; best = .Some(atrium.app.UP) }; if d / ry < near { near = d / ry; best = .Some(atrium.app.DOWN) } }
+    // Its own pane can't be divided by the only tab in it.
+    let lone = tab is .Some(id) && n == 1 && b.app.groups[g].tabs[0].id == id
+    if best is .Some(s) { if !lone { return .Beside { pane: p.id, side: s } } }
+    if tab is .Some(_) { .On(p.id) } else { .Nowhere }
+}
+
+/// Shows where what is carried would land.
+priv fn aim_mark(mut b: Body) {
+    let c = b.u.s.art
+    let h = tabs_h(b)
+    match aim(b, b.u.px, b.u.py) {
+        .Nowhere => (),
+        .Among { pane, at } => {
+            let x: f32 = -1.0
+            let y: f32 = 0.0
+            for k in b.knobs { if k.pane == pane { if k.i == at { x = k.x; y = k.y; break }; if k.i + 1 == at { x = k.x + k.w; y = k.y } } }
+            if x < 0.0 { if b.panes.find_index({ p => p.id == pane }) is .Some(i) { x = b.panes[i].x + 6.0; y = b.panes[i].y } else { return } }
+            b.u.l.round(x - 2.0, y + 5.0, 3.0, h - 9.0, 1.5, c)
+            b.u.l.cell(x - 0.5, y + 5.0, 4.0, 0.0, c)
+        },
+        .Beside { pane, side } => {
+            let .Some(i) = b.panes.find_index({ p => p.id == pane }) else { return }
+            let p = b.panes[i]
+            let (x, y, w, hh) = (p.x, p.y + h, p.w, p.h - h)
+            match side { atrium.app.LEFT => w = w / 2.0, atrium.app.RIGHT => { x += w / 2.0; w = w / 2.0 }, atrium.app.UP => hh = hh / 2.0, _ => { y += hh / 2.0; hh = hh / 2.0 } }
+            land(mut b, x, y, w, hh)
+        },
+        .On(pane) => {
+            let .Some(i) = b.panes.find_index({ p => p.id == pane }) else { return }
+            let p = b.panes[i]
+            land(mut b, p.x, p.y + h, p.w, p.h - h)
+        },
+    }
+}
+
+priv fn land(mut b: Body, x: f32, y: f32, w: f32, h: f32) {
+    let c = b.u.s.art
+    b.u.l.round(x + 6.0, y + 6.0, w - 12.0, h - 12.0, 8.0, vein.fade(c, 48))
+    b.u.l.ring(x + 6.0, y + 6.0, w - 12.0, h - 12.0, 8.0, 2.0, c)
+}
+
+priv fn ghost(mut b: Body) {
+    let t = atrium.txt.base(b.u.drag)
+    let ic = atrium.app.icon_of(b.u.drag)
+    if carried_tab(b) is .Some(id) {
+        let .Some((g, i)) = atrium.app.where_tab(b.app, id) else { return }
+        t = tab_name(b.app, b.app.groups[g].tabs[i])
+        ic = place_icon(b.app.groups[g].tabs[i].at)
+    }
+    let w = std.f32.min(b.u.measure(vein.SOFT, 13.0, t) + 44.0, 260.0)
+    let (x, y) = (b.u.px + 12.0, b.u.py + 8.0)
+    b.u.l.round(x, y, w, 28.0, 14.0, b.u.s.art)
+    let c = b.u.s.on_art
+    b.u.icon(ic, x + 11.0, y + 7.0, 14.0, c)
+    let _ = b.u.word(vein.SOFT, 13.0, t, x + 31.0, y + 14.0, w - 40.0, c)
+}
+
+priv fn ready(mut b: Body, bar: f32) {
+    let (w, h) = (b.u.w, b.u.h)
+    let focus = b.app.focus
+    let sh: f32 = if focus { 0.0 } else { atrium.view.status_h(b.u) }
+    let th: f32 = if b.app.touch && atrium.app.pref(b.app, "touchbar") != "off" { 52.0 } else { 0.0 }
+    let low = h - sh - th
+    let rib = if focus || (b.app.narrow && b.app.touch && !b.app.left) { 0.0 } else { atrium.view.rib_w(b.u) }
+    let lw: f32 = vein.within32(b.u.lw, 180.0, w * 0.5)
+    let rw: f32 = vein.within32(b.u.rw, 200.0, w * 0.5)
+    let x0 = rib
+    let x1 = w
+    if !focus && !b.app.narrow { if b.app.left { x0 += lw }; if b.app.right { x1 -= rw } }
+    // Panes. A narrow window has room for one, the one that has the attention.
+    b.panes = []
+    b.walls = []
+    b.knobs.clear()
+    if b.app.narrow || focus { b.panes.push(atrium.app.Pane { id: b.app.groups[b.app.active].id, x: x0, y: bar, w: x1 - x0, h: low - bar }) } else {
+        let v: Vec<atrium.app.Pane> = []
+        let q: Vec<atrium.app.Wall> = []
+        b.app.plan.lay(x0, bar, x1 - x0, low - bar, [], mut v, mut q)
+        b.panes = v
+        b.walls = q
+    }
+    for k in 0..b.panes.len() {
+        let p = b.panes[k]
+        let .Some(g) = b.app.groups.find_index({ q => q.id == p.id }) else { continue }
+        pane(mut b, g, k, p.x, p.y, p.w, p.h)
+    }
+    for k in 0..b.walls.len() {
+        let (x, y, w2, h2, down) = (b.walls[k].x, b.walls[k].y, b.walls[k].w, b.walls[k].h, b.walls[k].down)
+        let hot = if down { b.u.zone(x, y - 4.0, w2, 9.0, .Wall(k)) } else { b.u.zone(x - 4.0, y, 9.0, h2, .Wall(k)) }
+        let on = hot || (b.press is .Some(p) && p.doing is .Wall(i) && i == k)
+        let c = if on { b.u.s.art } else { b.u.s.line }
+        if down { b.u.l.rect(x, if on { y - 1.0 } else { y }, w2, if on { 3.0 } else { 1.0 }, c) } else { b.u.l.rect(if on { x - 1.0 } else { x }, y, if on { 3.0 } else { 1.0 }, h2, c) }
+    }
+    if !focus {
+        let small: Option<(f32, f32, f32, f32)> = .None
+        if b.app.narrow && (b.app.left || b.app.right) {
+            b.u.l.rect(rib, bar, w - rib, low - bar, 0x70000000)
+            let _ = b.u.tap(rib, bar, w - rib, low - bar, .Dismiss)
+        }
+        if rib > 0.0 { atrium.view.ribbon(b.app, mut b.u, 0.0, bar, low - bar) }
+        if b.app.left {
+            let pw = if b.app.narrow { std.f32.min(w - rib - 40.0, 330.0) } else { lw }
+            atrium.view.left_panel(b.app, mut b.u, rib, bar, pw, low - bar, true)
+            if b.app.left_tab == "heart" { b.movers.push(.Heart { x: rib + 18.0, y: bar + (if b.app.touch { 54.0 } else { 44.0 }), h: 74.0 }) }
+        }
+        if b.app.right {
+            let pw = if b.app.narrow { std.f32.min(w - 40.0, 330.0) } else { rw }
+            small = atrium.view.right_panel(b.app, mut b.u, w - pw, bar, pw, low - bar, b.top_line)
+        }
+        if small is .Some(s) { map(mut b, 1, s.0, s.1, s.2, s.3) }
+    }
+    if th > 0.0 { atrium.view.touch_bar(b.app, mut b.u, low, th) }
+    if sh > 0.0 {
+        atrium.view.status(b.app, mut b.u, h - sh)
+        b.movers.push(.Trace { x: 10.0, y: h - sh + 2.0, w: 98.0, h: sh - 4.0, wide: false })
+    }
+    atrium.view.title_bar(b.app, mut b.u, b.active)
+    b.movers.push(.Heart { x: 14.0, y: bar / 2.0 - 11.5, h: 23.0 })
+    let c = b.u.s.line
+    b.u.l.rect(0.0, bar - 1.0, w, 1.0, c)
+}
+
+/// Height of the row of tabs over every pane.
+pub fn tabs_h(b: Body) -> f32 { if b.app.focus { 0.0 } else if b.app.touch { 46.0 } else { 36.0 } }
+
+/// One pane: its tabs and what the open one shows. `k` counts the panes on screen.
+priv fn pane(mut b: Body, g: u64, k: u64, x: f32, y0: f32, w: f32, h0: f32) {
+    let y = y0
+    if !b.app.focus {
+        let th = tabs_h(b)
+        tabs(mut b, g, x, y, w, th)
+        y += th
+    }
+    let h = h0 - (y - y0)
+    let at = b.app.groups[g].at
+    b.u.l.clip_to(x, y, w, h)
+    if at >= b.app.groups[g].tabs.len() {
+        backdrop(mut b, x, y, w, h, k)
+        atrium.view.blank(b.app, mut b.u, x, y, w, h)
+    } else {
+        let t = b.app.groups[g].tabs[at].clone()
+        match t.at {
+            .Blank => { backdrop(mut b, x, y, w, h, k); atrium.view.blank(b.app, mut b.u, x, y, w, h) },
+            .Map => map_pane(mut b, x, y, w, h),
+            .Chat(c) => chat(mut b, g, t, c, x, y, w, h),
+            .File(p) => {
+                let top = y
+                if !b.app.focus { top += crumbs(mut b, g, t, p, x, y, w) }
+                let hh = h - (top - y)
+                match atrium.md.media_of(atrium.app.ext_of(p)) {
+                    .Note => note(mut b, g, k, t, p, x, top, w, hh),
+                    .Canvas => dish(mut b, p, x, top, w, hh),
+                    .Pdf | .Slides => film(mut b, t, p, x, top, w, hh),
+                    .Image => photo(mut b, p, x, top, w, hh),
+                    .Video | .Audio => outside(mut b, p, x, top, w, hh, "Sounds and films play in their own app."),
+                    .Other => outside(mut b, p, x, top, w, hh, "Atrium can't show ${atrium.txt.base(p)}. Windows may have an app that can."),
+                }
+            },
+        }
+    }
+    b.u.l.pop_clip()
+}
+
+priv fn backdrop(mut b: Body, x: f32, y: f32, w: f32, h: f32, k: u64) {
+    if k < 4 && atrium.app.pref(b.app, "flow") != "off" { b.movers.push(.Drift { x, y, w, h, i: k * 2 }) }
+}
+
+priv fn outside(mut b: Body, p: str, x: f32, y: f32, w: f32, h: f32, say0: str) {
+    let c = b.u.s.soft
+    let say = b.u.say(say0)
+    let tw = std.f32.min(w - 40.0, 380.0)
+    let used = b.u.para_in(vein.SOFT, 15.0, say, x + (w - tw) / 2.0, y + h * 0.34, tw, c, vein.CENTRE)
+    let bw = b.u.measure(vein.SOFT_BOLD, 13.5, "Open in default app") + 30.0
+    let _ = b.u.words("Open in default app", x + (w - bw) / 2.0, y + h * 0.34 + used + 16.0, true, .Do("outside:$p"))
+}
+
+priv fn photo(mut b: Body, p: str, x: f32, y: f32, w: f32, h: f32) {
+    let src = atrium.md.asset(p)
+    let (iw, ih): (f32, f32) = b.g.sizes.get_cloned(src) ?? (w * 0.6, h * 0.6)
+    let z = std.f32.min(std.f32.min((w - 40.0) / iw, (h - 40.0) / ih), 1.0)
+    atrium.leaf.picture(mut b.u, mut b.g, src, x + (w - iw * z) / 2.0, y + (h - ih * z) / 2.0, iw * z, ih * z)
+}
+
+// ── Tabs and the line under them ────────────────────────────────────────────────────────────
+
+pub fn tab_name(a: atrium.app.App, t: atrium.app.Tab) -> str {
+    match t.at {
+        .Blank => "New tab",
+        .Map => atrium.app.say(a, "Circulation"),
+        .Chat(_) => atrium.app.say(a, "Cyborgs"),
+        .File(p) => if atrium.index.find(a.ix, p) is .Some(i) { atrium.index.title(a.ix, i) } else { atrium.txt.base(p) },
+    }
+}
+
+priv fn place_icon(at: atrium.app.Place) -> str { match at { .File(p) => atrium.app.icon_of(p), .Map => "map", .Chat(_) => "cyborg", .Blank => "plus" } }
+
+priv fn tabs(mut b: Body, g0: u64, x: f32, y: f32, w: f32, h: f32) {
+    let s = b.u.s
+    b.u.l.rect(x, y, w, h, s.side)
+    b.u.l.rect(x, y + h - 1.0, w, 1.0, s.line)
+    // A narrow window shows one pane but the tabs of all, or those of the others would be out of reach.
+    let list: Vec<(u64, u64)> = []
+    if b.app.narrow { let v: Vec<u64> = []; b.app.plan.ids(mut v); for id in v { if b.app.groups.find_index({ q => q.id == id }) is .Some(k) { for i in 0..b.app.groups[k].tabs.len() { list.push((k, i)) } } } } else { for i in 0..b.app.groups[g0].tabs.len() { list.push((g0, i)) } }
+    let n = list.len()
+    let b0 = h - 6.0
+    let room = w - b0 - 14.0
+    let each = if n > 0 { vein.within32(room / n.to_f32(), 64.0, 210.0) } else { 0.0 }
+    let cx = x + 6.0
+    // More tabs than fit: start where the open one is still in sight.
+    let first: u64 = 0
+    let fit = std.f32.max(room / std.f32.max(each, 1.0), 1.0).to_u64()
+    let open = list.find_index({ q => q.0 == g0 && q.1 == b.app.groups[g0].at }) ?? 0
+    if open >= fit { first = open + 1 - fit }
+    let held = carried_tab(b)
+    for q in first..n {
+        let (g, i) = list[q]
+        let t = b.app.groups[g].tabs[i].clone()
+        let on = g == g0 && i == b.app.groups[g].at
+        let tw = if t.pinned { 40.0 } else { each }
+        if cx + tw > x + room + 8.0 { break }
+        let name = tab_name(b.app, t)
+        let hot = b.u.tap(cx, y + 3.0, tw - 2.0, h - 3.0, .ShowTab { g, i })
+        b.u.menu(.MenuTab { g, i })
+        b.u.tip_as(name)
+        b.u.carry("tab:${t.id}")
+        b.knobs.push(Knob { pane: b.app.groups[g].id, i, x: cx, y, w: tw, h })
+        // The one in the hand leaves a pale place behind.
+        let gone = b.u.dragging && held is .Some(id) && id == t.id
+        if on {
+            b.u.l.round(cx, y + 4.0, tw - 2.0, h + 6.0, 8.0, s.bg)
+            if g == b.app.active { b.u.l.round(cx + 8.0, y + 4.0, tw - 18.0, 2.0, 1.0, s.art) }
+        } else if hot { b.u.l.round(cx, y + 5.0, tw - 2.0, h - 10.0, 7.0, b.u.lit(false, true)) }
+        let c = if gone { s.line } else if on { s.ink } else { s.soft }
+        let mid = y + h / 2.0 + 1.0
+        b.u.icon(if t.pinned { "pin" } else { place_icon(t.at) }, cx + 11.0, mid - 7.0, 14.0, if gone { s.line } else if on { s.art } else { s.faint })
+        if !t.pinned {
+            let _ = b.u.word(if on { vein.SOFT_BOLD } else { vein.SOFT }, 13.0, name, cx + 31.0, mid, tw - 60.0, c)
+            let wet = t.at is .File(p) && b.app.dirty.contains(p)
+            let close = b.u.tap(cx + tw - 27.0, mid - 11.0, 22.0, 22.0, .CloseTab { g, i })
+            b.u.tip_as("Close $name")
+            if close { b.u.l.round(cx + tw - 27.0, mid - 11.0, 22.0, 22.0, 6.0, s.lift) }
+            if wet && !close { b.u.l.cell(cx + tw - 16.0, mid, 4.0, 0.0, s.warn) } else if !gone && (on || hot || close || b.app.touch) { b.u.icon("x", cx + tw - 22.0, mid - 6.0, 12.0, if close { s.ink } else { s.faint }) }
+        }
+        cx += tw
+    }
+    b.u.button("plus", "New tab", cx + 2.0, y + 3.0, b0, false, .NewTab(g0))
+}
+
+priv fn crumbs(mut b: Body, g: u64, t: atrium.app.Tab, p: str, x: f32, y: f32, w: f32) -> f32 {
+    let h: f32 = if b.app.touch { 46.0 } else { 36.0 }
+    let s = b.u.unit()
+    let by = y + (h - s) / 2.0
+    // A thin pane keeps what has no other place; going back also has its keys.
+    let na: f32 = if w < (if b.app.touch { 310.0 } else { 250.0 }) { 0.0 } else { 2.0 * s }
+    if na > 0.0 { if t.back.len() > 0 { b.u.button("back", "Back", x + 6.0, by, s, false, .Back) } else { b.u.idle_button("back", x + 6.0, by, s) } }
+    if na > 0.0 { if t.fore.len() > 0 { b.u.button("fore", "Forward", x + 6.0 + s, by, s, false, .Fore) } else { b.u.idle_button("fore", x + 6.0 + s, by, s) } }
+    let right = x + w - 8.0
+    b.u.button("more", "More for this file", right - s, by, s, false, .MenuFile(p.clone()))
+    right -= s
+    if w > 560.0 && !b.app.narrow { b.u.button("split", "Open in a second column", right - s, by, s, false, .Split); right -= s }
+    let e = atrium.app.ext_of(p)
+    if e == "md" {
+        let v: Vec<(str, bool, atrium.app.Msg)> = [("Write", t.mode is .Live, atrium.app.Msg.SetMode(.Live)), ("Source", t.mode is .Source, atrium.app.Msg.SetMode(.Source)), ("Read", t.mode is .Read, atrium.app.Msg.SetMode(.Read))]
+        if w < 440.0 { v = [("Write", !(t.mode is .Read), atrium.app.Msg.SetMode(.Live)), ("Read", t.mode is .Read, atrium.app.Msg.SetMode(.Read))] }
+        let ch: f32 = if b.app.touch { 36.0 } else { 28.0 }
+        right -= b.u.choose(v, right - 8.0, y + (h - ch) / 2.0) + 14.0
+    }
+    if atrium.md.media_of(e) is .Slides {
+        b.u.button("present", "Present on the whole screen (F5)", right - s, by, s, false, .Present(p.clone()))
+        right -= s
+        if w > 330.0 && atrium.app.hand_on(b.app) { b.u.button("out", "Open in the default app", right - s, by, s, false, .OpenOut(p.clone())); right -= s }
+        right -= film_tools(mut b, p, right, by, s, right - x - na - 16.0)
+    }
+    if e == "pdf" {
+        if w > 620.0 { b.u.button("present", "Present on the whole screen (F5)", right - s, by, s, false, .Present(p.clone())); right -= s }
+        if atrium.app.hand_on(b.app) {
+            b.u.button("pen", "Annotate: open in the default app", right - s, by, s, false, .OpenOut(p.clone()))
+            right -= s
+            if w > 330.0 { b.u.button("leaf-plus", "Add a page", right - s, by, s, false, .HandPage(p.clone())); right -= s }
+        }
+        right -= film_tools(mut b, p, right, by, s, right - x - na - 16.0)
+    }
+    let d = atrium.txt.dir(p)
+    let c = b.u.s.faint
+    if !d.is_empty() { let _ = b.u.word(vein.SOFT, 12.5, d.replace("/", " / "), x + 16.0 + na, y + h / 2.0, right - x - na - 26.0, c) }
+    let _ = g
+    h
+}
+
+// ── A cell ──────────────────────────────────────────────────────────────────────────────────
+
+pub fn page_key(t: atrium.app.Tab, p: str) -> str { "page:${t.id}:$p" }
+
+pub fn ed_of(mut b: Body, id: u64, p: str) -> Option<u64> {
+    let have = b.eds.find_index { e => e.id == id }
+    if have is .Some(i) { if b.eds[i].path == p { return have } }
+    let .Some(f) = atrium.index.find(b.app.ix, p) else { return .None }
+    let e = atrium.ed.Ed.new(id, p, b.app.ix.files[f].text)
+    if have is .Some(i) { b.eds[i] = e; return have }
+    b.eds.push(e)
+    .Some(b.eds.len() - 1)
+}
+
+/// The editor with the caret, when the open tab has one.
+pub fn ed_here(mut b: Body) -> Option<u64> {
+    let g = b.app.groups[b.app.active].at
+    if g >= b.app.groups[b.app.active].tabs.len() { return .None }
+    let t = b.app.groups[b.app.active].tabs[g].clone()
+    if t.mode is .Read { return .None }
+    if t.at is .Chat(c) { return .Some(pen_of(mut b, t.id, c)) }
+    let .File(p) = t.at else { return .None }
+    if atrium.app.ext_of(p) != "md" { return .None }
+    ed_of(mut b, t.id, p)
+}
+
+priv fn style(b: Body) -> atrium.ed.Style {
+    let (f, head) = faces(b.app)
+    atrium.ed.Style { skin: b.u.s, size: pref_f(b.app, "size").to_f32(), faces: f, head, sizes: b.g.sizes.clone(), props: atrium.app.pref(b.app, "props") == "show", pen: atrium.app.hand_on(b.app), tucked: atrium.app.hand_on(b.app) && atrium.app.conf(b.app, "hand_fold") == "on" }
+}
+
+priv fn note(mut b: Body, g: u64, k: u64, t: atrium.app.Tab, p: str, x: f32, y: f32, w: f32, h: f32) {
+    let .Some(fi) = atrium.index.find(b.app.ix, p) else { return }
+    let st = style(b)
+    let size = st.size
+    let pad: f32 = if w > 620.0 { 48.0 } else { 18.0 }
+    let sheet = std.f32.min(pref_f(b.app, "width").to_f32() * size * 0.52, w - 2.0 * pad)
+    let sx = x + (w - sheet) / 2.0
+    let key = page_key(t, p)
+    let find = b.app.active == g && finding(b)
+    let fh: f32 = if find { find_bar(mut b, x, y, w) } else { 0.0 }
+    let (py, ph) = (y + fh, h - fh)
+    // Cells drift only where there is no text.
+    let margin = (w - sheet) / 2.0 - 34.0
+    if atrium.app.pref(b.app, "flow") != "off" && margin > 40.0 && k < 4 {
+        b.movers.push(.Drift { x, y: py, w: margin, h: ph, i: k * 2 })
+        b.movers.push(.Drift { x: x + w - margin - 12.0, y: py, w: margin, h: ph, i: k * 2 + 1 })
+    }
+    let at = b.u.open(key, x, py, w, ph)
+    let head = size * 1.15 + size * 1.9 * 1.45
+    let reading = t.mode is .Read
+    if reading {
+        let d = leaf(mut b, key, fi, sheet, st)
+        if b.goto is .Some(q) { if q.0 == p { let to = line_y(b.leaves[d].doc, q.1) + head; b.u.scroll_to(key, std.f32.max(to - 60.0, 0.0)); at = b.u.scrolls[b.u.scroll_of(key)].at; b.goto = .None } }
+        let top = py - at
+        title(mut b, p, sx, top + size * 1.15, sheet, size)
+        let _ = b.u.zone(x, py, w - 14.0, ph, .Read(key.clone()))
+        selection(mut b, key, d, sx, top + head)
+        let doc = std.mem.replace(mut b.leaves[d].doc, atrium.doc.blank(1.0))
+        atrium.leaf.page(mut b.u, mut b.g, doc, sx, top + head, p, t.id)
+        let line: u64 = 0
+        for l in doc.lines { if l.1 <= at - head + 30.0 { line = l.0 } }
+        if g == b.app.active { b.top_line = line }
+        let hh = doc.h
+        b.leaves[d].doc = doc
+        let c = b.u.s.faint
+        if hh < 1.0 { let _ = b.u.word(vein.SOFT_ITALIC, size, b.u.say("This cell is empty."), sx, top + head + size, sheet, c) }
+        b.u.close(key, head + hh + ph * 0.4)
+        return
+    }
+    let .Some(i) = ed_of(mut b, t.id, p) else { return }
+    if b.eds[i].links_rev != b.app.ix.rev {
+        let o = atrium.app.opts_for(b.app, fi, 0)
+        b.eds[i].targets = o.targets.clone()
+        b.eds[i].embeds = o.embeds.clone()
+        b.eds[i].links_rev = b.app.ix.rev
+    }
+    b.eds[i].source = t.mode is .Source
+    b.eds[i].lines = atrium.app.pref(b.app, "lines") == "on" && margin > 0.0
+    if b.goto is .Some(q) { if q.0 == p { let l = std.num.min(q.1, b.eds[i].ls.len() - 1); let to = b.eds[i].ls[l].a; b.eds[i].go(to, false); b.goto = .None; let near = b.eds[i].about(to) + head - 80.0; b.u.scroll_to(key, near); at = std.f32.max(near, 0.0) } }
+    let si = b.u.scroll_of(key)
+    for round in 0..5u64 {
+        let shift = b.eds[i].layout(mut b.u.f, st, sheet, at - head, at - head + ph)
+        if std.f32.abs(shift) > 0.5 && at > 0.0 { at = std.f32.max(at + shift, 0.0) }
+        if !b.eds[i].show { break }
+        if b.eds[i].caret() is .Some(c) {
+            let cy = c.1 + head
+            let room: f32 = 44.0
+            let to = if cy < at + room { std.f32.max(cy - room, 0.0) } else if cy + c.2 > at + ph - room { cy + c.2 - ph + room } else { at }
+            b.eds[i].show = false
+            if to == at { break }
+            at = to
+        } else { at = std.f32.max(b.eds[i].about(b.eds[i].b) + head - ph / 2.0, 0.0) }
+        if round == 4 { b.eds[i].show = false }
+    }
+    let all = head + b.eds[i].all + ph * 0.5
+    b.u.scrolls[si].at = vein.within32(at, 0.0, std.f32.max(all - ph, 0.0))
+    at = b.u.scrolls[si].at
+    b.u.scrolls[si].all = all
+    let top = py - at
+    let e = std.mem.replace(mut b.eds[i], atrium.ed.Ed.new(0, "", ""))
+    let c = atrium.leaf.editor(mut b.u, mut b.g, e, sx, top + head)
+    title(mut b, p, sx, top + size * 1.15, sheet, size)
+    let faint = b.u.s.faint
+    if e.text.is_empty() && !e.focused { let _ = b.u.word(vein.SOFT_ITALIC, size, b.u.say("Start writing, or type [[ to link a cell."), sx, top + head + size * 0.8, sheet, faint) }
+    if g == b.app.active {
+        let ln: u64 = 0
+        let ry = e.above
+        for r in e.rows { if ry <= at - head + 40.0 { ln = r.l0 }; ry += r.h }
+        b.top_line = if e.focused { e.line_at(e.b) } else { ln }
+    }
+    let live = e.focused && b.u.input is .None && g == b.app.active
+    if live { if c is .Some(q) { if q.1 + q.2 > py && q.1 < py + ph { b.movers.push(.Caret { x: q.0, y: q.1 + (q.2 - e.size * 1.36) / 2.0, h: e.size * 1.36 }) } } }
+    if b.app.touch && live && e.a != e.b { handles(mut b, e, sx, top + head) }
+    b.eds[i] = e
+    b.u.close(key, all)
+}
+
+/// Two drops that pull the ends of a selection.
+priv fn handles(mut b: Body, e: atrium.ed.Ed, x: f32, y: f32) {
+    let (a, z) = e.span()
+    let q = e.place(a)
+    let r = e.place(z)
+    let c = b.u.s.art
+    if q is .Some(k) { b.u.l.cell(x + k.0, y + k.1 + k.2 + 8.0, 9.0, 0.0, c); let _ = b.u.zone(x + k.0 - 20.0, y + k.1 + k.2 - 6.0, 32.0, 36.0, .Handle(0)) }
+    if r is .Some(k) { b.u.l.cell(x + k.0, y + k.1 + k.2 + 8.0, 9.0, 0.0, c); let _ = b.u.zone(x + k.0 - 12.0, y + k.1 + k.2 - 6.0, 32.0, 36.0, .Handle(1)) }
+}
+
+/// The title is the file name; editing it renames the file.
+priv fn title(mut b: Body, p: str, x: f32, y: f32, w: f32, size: f32) {
+    let s = atrium.ui.slot("title", atrium.txt.stem(p), "Untitled")
+    let (_, head) = faces(b.app)
+    s.face = head
+    // A long name in a narrow column is written smaller rather than cut off.
+    let long = b.u.measure(head, size * 1.9, if b.u.input is .Some(n) { if n.key == "title" { n.text.clone() } else { s.val.clone() } } else { s.val.clone() })
+    s.size = size * 1.9 * vein.within32((w - 6.0) / std.f32.max(long, 1.0), 0.55, 1.0)
+    s.enter = .Do("title-done")
+    s.blur = .Do("title:$p")
+    s.escape = .CancelRename
+    b.u.field(move s, x, y, w, size * 1.9 * 1.45)
+}
+
+priv fn drop_leaf(mut b: Body, i: u64) { let k = b.leaves[i].key.clone(); b.leaves.retain { l => l.key != k } }
+
+/// The rendered page for reading, from the cache when nothing changed.
+priv fn leaf(mut b: Body, key: str, fi: u64, w: f32, st: atrium.ed.Style) -> u64 {
+    let t = std.hash.wyhash(std.bytes.of_str(b.app.ix.files[fi].text), b.app.ix.rev)
+    let folds: Map<u64, bool> = b.folds.get_cloned(key) ?? Map.new()
+    let sig = std.hash.wymix(t, (w * 8.0).to_u64() * 4096 + (st.size * 8.0).to_u64() + b.g.sizes.len() * 0x100000000 + folds.len() * 0x1000000000000)
+    folds.for_each { k, v => sig = std.hash.wymix(sig, k * 2 + (if v { 1 } else { 0 }) + 99) }
+    if b.leaves.find_index({ l => l.key == key }) is .Some(i) { b.leaves[i].seen = b.u.frame; if b.leaves[i].sig == sig { return i }; drop_leaf(mut b, i) }
+    let html = atrium.app.page_html(b.app, fi)
+    let doc = atrium.doc.build(mut b.u.f, html, atrium.doc.Look { skin: st.skin, size: st.size, faces: st.faces, head: st.head, width: w, turned: folds, sizes: st.sizes.clone(), lead: 1.6, pen: st.pen, tucked: st.tucked })
+    b.leaves.push(Leaf { key: key.clone(), sig, doc, seen: b.u.frame })
+    b.leaves.len() - 1
+}
+
+/// The same for the few lines on a dish card.
+priv fn small_leaf(mut b: Body, key: str, text: str, from: str, note: Option<u64>, w: f32) -> u64 {
+    let t = std.hash.wyhash(std.bytes.of_str(text), b.app.ix.rev)
+    let sig = std.hash.wymix(t, (w * 8.0).to_u64() + b.g.sizes.len() * 0x100000000)
+    if b.leaves.find_index({ l => l.key == key }) is .Some(i) { b.leaves[i].seen = b.u.frame; if b.leaves[i].sig == sig { return i }; drop_leaf(mut b, i) }
+    let html = if note is .Some(i) { atrium.app.page_html(b.app, i) } else { atrium.app.card_html(b.app, text, from) }
+    let (f, head) = faces(b.app)
+    let doc = atrium.doc.build(mut b.u.f, html, atrium.doc.Look { skin: b.u.s, size: 14.0, faces: f, head, width: w, turned: Map.new(), sizes: b.g.sizes.clone(), lead: 1.5 })
+    b.leaves.push(Leaf { key: key.clone(), sig, doc, seen: b.u.frame })
+    b.leaves.len() - 1
+}
+
+pub fn line_y(d: atrium.doc.Doc, line: u64) -> f32 { let y: f32 = 0.0; for l in d.lines { if l.0 <= line { y = l.1 } }; y }
+
+priv fn selection(mut b: Body, key: str, d: u64, x: f32, y: f32) {
+    let .Some(p) = b.pick else { return }
+    if p.key != key { return }
+    let (t0, a, t1, z) = ordered(p)
+    let c = b.u.s.sel
+    let v: Vec<(f32, f32, f32, f32)> = []
+    for i in t0..std.num.min(t1 + 1, b.leaves[d].doc.texts.len()) {
+        let t = b.leaves[d].doc.texts[i]
+        v.clear()
+        t.laid.ranges(if i == t0 { a } else { 0 }, if i == t1 { z } else { t.s.len() }, mut v)
+        for q in v { b.u.l.rect(x + t.x + q.0, y + t.y + q.1, q.2, q.3, c) }
+    }
+}
+
+pub fn ordered(p: Pick) -> (u64, u64, u64, u64) { if p.t0 < p.t1 || (p.t0 == p.t1 && p.a <= p.b) { (p.t0, p.a, p.t1, p.b) } else { (p.t1, p.b, p.t0, p.a) } }
+
+priv fn finding(b: Body) -> bool { for e in b.eds { if e.find is .Some(_) && is_here(b, e.id) { return true } }; false }
+pub fn is_here(b: Body, id: u64) -> bool { if atrium.app.tab_of(b.app) is .Some(t) { t.id == id } else { false } }
+
+priv fn find_bar(mut b: Body, x: f32, y: f32, w: f32) -> f32 {
+    let .Some(i) = b.eds.find_index({ e => e.find is .Some(_) && is_here(b, e.id) }) else { return 0.0 }
+    let .Some(f0) = b.eds[i].find else { return 0.0 }
+    let f = f0.clone()
+    let s = b.u.unit()
+    let h: f32 = (s + 8.0) * (if f.open_rep { 2.0 } else { 1.0 }) + 2.0
+    let sk = b.u.s
+    b.u.l.rect(x, y, w, h, sk.side)
+    b.u.l.rect(x, y + h - 1.0, w, 1.0, sk.line)
+    let fw = std.f32.min(w - 5.0 * s - 100.0, 340.0)
+    b.u.button(if f.open_rep { "down" } else { "chev" }, "Replace", x + 6.0, y + 4.0, s, false, .Do("find-rep"))
+    let q = atrium.ui.slot("find", f.q, "Find in this cell")
+    q.input = .Do("find-type")
+    q.enter = .Do("find-next")
+    q.escape = .Do("find-close")
+    b.u.l.round(x + 8.0 + s, y + 4.0, fw, s, 6.0, sk.bg)
+    b.u.field(move q, x + 18.0 + s, y + 4.0, fw - 20.0, s)
+    let cx = x + s + fw + 14.0
+    let say = if f.q.is_empty() { "" } else if f.hits.len() == 0 { "None" } else { "${f.at + 1} of ${f.hits.len()}" }
+    let _ = b.u.word(vein.SOFT, 12.0, say, cx, y + 4.0 + s / 2.0, 70.0, sk.soft)
+    cx += 72.0
+    b.u.button("up", "Previous match", cx, y + 4.0, s, false, .Do("find-prev"))
+    b.u.button("down", "Next match", cx + s, y + 4.0, s, false, .Do("find-next"))
+    b.u.button("text", "Match capitals", cx + 2.0 * s, y + 4.0, s, f.cased, .Do("find-case"))
+    b.u.button("x", "Close", cx + 3.0 * s, y + 4.0, s, false, .Do("find-close"))
+    if f.open_rep {
+        let y2 = y + s + 12.0
+        let r = atrium.ui.slot("replace", f.rep, "Replace with")
+        r.input = .Do("rep-type")
+        r.enter = .Do("rep-one")
+        r.escape = .Do("find-close")
+        b.u.l.round(x + 8.0 + s, y2, fw, s, 6.0, sk.bg)
+        b.u.field(move r, x + 18.0 + s, y2, fw - 20.0, s)
+        let bx = x + s + fw + 14.0
+        let bw = b.u.measure(vein.SOFT_BOLD, 12.0, "Replace") + 20.0
+        let _ = b.u.small("Replace", bx + bw, y2 + 2.0, .Do("rep-one"))
+        let aw = b.u.measure(vein.SOFT_BOLD, 12.0, "All") + 20.0
+        let _ = b.u.small("All", bx + bw + 6.0 + aw, y2 + 2.0, .Do("rep-all"))
+    }
+    h
+}
+
+/// The list that hangs from the caret while a link or marker is typed.
+priv fn completions(mut b: Body) {
+    let .Some(c0) = b.comp else { return }
+    let c = c0.clone()
+    let at: Option<(f32, f32, f32)> = .None
+    for m in b.movers { if m is .Caret { x, y, h } { at = .Some((x, y, h)) } }
+    let .Some(p) = at else { return }
+    let rh: f32 = if b.app.touch { 42.0 } else { 30.0 }
+    let n = std.num.min(c.list.len(), 8)
+    if n == 0 { return }
+    let w = std.f32.min(360.0, b.u.w - 20.0)
+    let h = n.to_f32() * rh + 10.0
+    let x = vein.within32(p.0 - 20.0, 8.0, std.f32.max(b.u.w - w - 8.0, 8.0))
+    let y = if p.1 + p.2 + h + 10.0 < b.u.h { p.1 + p.2 + 5.0 } else { p.1 - h - 5.0 }
+    atrium.view.sheet(mut b.u, x, y, w, h, 9.0)
+    let first = if c.at >= n { c.at + 1 - n } else { 0 }
+    let s = b.u.s
+    for i in first..std.num.min(first + n, c.list.len()) {
+        let ry = y + 5.0 + (i - first).to_f32() * rh
+        let hot = b.u.tap(x + 5.0, ry, w - 10.0, rh, .Do("comp:$i"))
+        if i == c.at || hot { b.u.l.round(x + 5.0, ry, w - 10.0, rh, 6.0, b.u.lit(i == c.at, hot)) }
+        b.u.icon(if c.tag { "marker" } else { "cell" }, x + 14.0, ry + rh / 2.0 - 7.5, 15.0, if i == c.at { s.art } else { s.faint })
+        let tw = b.u.word(vein.SOFT, 13.5, c.list[i].0, x + 38.0, ry + rh / 2.0, w - 60.0, s.ink)
+        if w - 60.0 - tw > 60.0 { let _ = b.u.word(vein.SOFT, 12.0, c.list[i].1, x + 48.0 + tw, ry + rh / 2.0, w - 66.0 - tw, s.faint) }
+    }
+}
+
+// ── The map ─────────────────────────────────────────────────────────────────────────────────
+
+priv fn map(mut b: Body, which: u8, x: f32, y: f32, w: f32, h: f32) {
+    let motion = atrium.app.pref(b.app, "motion")
+    let flow = moving(b) && (which == 1 || b.app.circ_opts.flow)
+    let gr = if which == 1 { std.mem.replace(mut b.app.caps, atrium.graph.Graph.new()) } else { std.mem.replace(mut b.app.circ, atrium.graph.Graph.new()) }
+    if gr.w != w.to_f64() || gr.h != h.to_f64() { gr.w = std.f64.max(w.to_f64(), 10.0); gr.h = std.f64.max(h.to_f64(), 10.0); if gr.alpha < 0.06 { gr.fitted = false } }
+    // Without movement the map settles at once; while a cell is being dragged it never quite does.
+    let turns = if motion == "still" && gr.held < 0 { std.num.min(300, 300000 / std.num.max(gr.nodes.len(), 1) + 4) } else { 1 }
+    for _ in 0..turns { atrium.graph.tick(mut gr) }
+    // A huge map is sketched while it is being moved and drawn in full just after.
+    gr.rough = gr.edges.len() > 6000 && b.app.now - gr.stir < 180.0
+    if gr.rough { b.u.wake(200.0) }
+    let speed = std.f64.max(pref_f(b.app, "flow_speed") * (if motion == "calm" { 0.55 } else { 1.0 }), 0.2)
+    atrium.graph.draw(mut gr, mut b.scene, b.app.now * speed, flow)
+    b.u.l.clip_to(x, y, w, h)
+    let _ = b.u.zone(x, y, w, h, .Graph(which))
+    atrium.view.scene(mut b.u, b.scene, x, y)
+    b.u.l.pop_clip()
+    if gr.alpha >= 0.004 { b.u.wake(15.0) } else if flow && gr.edges.len() > 0 { b.u.wake(33.0) }
+    if which == 1 { b.app.caps = gr } else { b.app.circ = gr }
+}
+
+priv fn map_pane(mut b: Body, x: f32, y: f32, w: f32, h: f32) {
+    if b.mapped == b.u.frame { let c = b.u.s.soft; b.u.word_mid(vein.SOFT, 14.0, "The map is already open in another pane.", x + w / 2.0, y + h * 0.4, c); return }
+    b.mapped = b.u.frame
+    map(mut b, 0, x, y, w, h)
+    let s = b.u.unit()
+    b.u.button("fit", "Fit the whole map", x + w - s - 12.0, y + 12.0, s, false, .CircFit)
+    b.u.button("filter", "What to show", x + w - 2.0 * s - 14.0, y + 12.0, s, b.app.circ_panel, .CircPanel)
+    let soft = b.u.s.soft
+    let say = "${atrium.app.cells(b.app, b.app.circ.nodes.len())}, ${atrium.txt.plural(b.app.circ.edges.len(), "link", "links")}"
+    let _ = b.u.word(vein.SOFT, 12.5, say, x + 16.0, y + h - 18.0, w, soft)
+    if !b.app.circ_panel { return }
+    let pw = std.f32.min(280.0, w - 24.0)
+    let px = x + w - pw - 12.0
+    let py = y + 16.0 + s
+    let rh: f32 = if b.app.touch { 44.0 } else { 30.0 }
+    atrium.view.sheet(mut b.u, px, py, pw, rh * 5.0 + 66.0, 10.0)
+    let q = atrium.ui.slot("circ", b.app.circ_q, "Only cells that match")
+    q.input = .CircType
+    let fh = b.u.search("search", move q, px + 10.0, py + 10.0, pw - 20.0)
+    let cy = py + fh + 18.0
+    let o = b.app.circ_opts
+    for r in [("markers", "Markers", o.markers), ("files", "Pictures and files", o.files), ("lost", "Links to cells not made yet", o.lost), ("lone", "Cells with no links", o.lone), ("flow", "Blood flow", o.flow)] { cy += b.u.valve(r.1, px + 8.0, cy, pw - 16.0, r.2, .CircOpt(r.0.clone())) }
+}
+
+// ── The Petri dish ──────────────────────────────────────────────────────────────────────────
+
+priv const INKS: [(str, str); 7] = [("", "No colour"), ("1", "Red"), ("2", "Orange"), ("3", "Yellow"), ("4", "Green"), ("5", "Blue"), ("6", "Purple")]
+
+/// JSON Canvas presets 1 to 6; the first is red in every app, so it is arterial here.
+priv fn ink(s: str, k: atrium.skin.Skin) -> u32 {
+    match s { "1" => k.art, "2" => 0xFFE08A2E, "3" => 0xFFD9B32B, "4" => 0xFF3F9D6B, "5" => k.ven, "6" => 0xFF9A6AD0, _ => if s.starts_with("#") { atrium.doc.colour(s) ?? 0 } else { 0 } }
+}
+
+priv fn dish(mut b: Body, p: str, x: f32, y: f32, w: f32, h: f32) {
+    let k = atrium.app.dish_of(mut b.app, p)
+    let .Some(bi) = k else { outside(mut b, p, x, y, w, h, "${atrium.txt.base(p)} isn't a canvas Atrium can read. The file has been left exactly as it was."); return }
+    b.app.boards[bi].w = std.f64.max(w.to_f64(), 10.0)
+    b.app.boards[bi].h = std.f64.max(h.to_f64(), 10.0)
+    if !b.app.boards[bi].fitted { b.app.boards[bi].fitted = true; atrium.board.fit(mut b.app.boards[bi]) }
+    let q = b.app.boards[bi].clone()
+    let s = b.u.s
+    let _ = b.u.zone(x, y, w, h, .Board)
+    // Agar: a grid of dots that thins as the lens pulls back.
+    let step = (40.0 * q.k * (if q.k < 0.4 { 4.0 } else { 1.0 })).to_f32()
+    let ox = (q.w / 2.0 - q.cx * q.k).to_f32()
+    let oy = (q.h / 2.0 - q.cy * q.k).to_f32()
+    let gx = std.f32.rem_euclid(ox, step)
+    while gx < w { let gy = std.f32.rem_euclid(oy, step); while gy < h { b.u.l.rect(x + gx, y + gy, 1.5, 1.5, s.line); gy += step }; gx += step }
+    let keep = (b.u.l.k, b.u.l.ox, b.u.l.oy)
+    b.u.l.ox += (x + ox) * b.u.l.k
+    b.u.l.oy += (y + oy) * b.u.l.k
+    b.u.l.k *= q.k.to_f32()
+    for c in q.cards { if c.kind is .Group { card(mut b, q, c) } }
+    for e in q.wires { wire(mut b, q, e) }
+    if q.grab is .Wire && q.moved && q.picked.len() > 0 {
+        if atrium.board.index_of(q, q.picked[0]) is .Some(i) {
+            let (x0, y0) = atrium.board.port(q.cards[i], q.side)
+            let m = b.u.l.mark()
+            b.u.l.path.svg(atrium.board.curve(x0, y0, q.side, q.px, q.py, atrium.board.opposite(q.side)), 1.0, 0.0, 0.0)
+            b.u.l.stroke(m, 3.0, 8.0, s.art)
+        }
+    }
+    for c in q.cards { if !(c.kind is .Group) { card(mut b, q, c) } }
+    if q.picked.len() == 1 && q.editing.is_empty() {
+        if atrium.board.index_of(q, q.picked[0]) is .Some(i) {
+            let z = (1.0 / q.k).to_f32()
+            for side in atrium.board.SIDES { let (kx, ky) = atrium.board.knob(q.cards[i], side, q.k); b.u.l.cell(kx.to_f32(), ky.to_f32(), 7.0 * z, 0.0, s.art) }
+            let c = q.cards[i]
+            for n in 0..4u64 {
+                let cx = (if n % 2 == 0 { c.x } else { c.x + c.w }).to_f32()
+                let cy = (if n < 2 { c.y } else { c.y + c.h }).to_f32()
+                b.u.l.round(cx - 5.0 * z, cy - 5.0 * z, 10.0 * z, 10.0 * z, 5.0 * z, s.bg)
+                b.u.l.ring(cx - 5.0 * z, cy - 5.0 * z, 10.0 * z, 10.0 * z, 5.0 * z, 1.5 * z, s.art)
+            }
+        }
+    }
+    b.u.l.k = keep.0
+    b.u.l.ox = keep.1
+    b.u.l.oy = keep.2
+    if q.grab is .Lasso && q.moved {
+        let x0 = (std.f64.min(q.ox, q.px) * q.k).to_f32() + ox + x
+        let y0 = (std.f64.min(q.oy, q.py) * q.k).to_f32() + oy + y
+        let (lw, lh) = ((std.f64.abs(q.ox - q.px) * q.k).to_f32(), (std.f64.abs(q.oy - q.py) * q.k).to_f32())
+        b.u.l.round(x0, y0, lw, lh, 3.0, vein.fade(s.art, 30))
+        b.u.l.ring(x0, y0, lw, lh, 3.0, 1.0, s.art)
+    }
+    if q.cards.len() == 0 { let tw = std.f32.min(w - 40.0, 380.0); let _ = b.u.para_in(vein.SOFT, 15.0, b.u.say("An empty dish. Double-tap anywhere to grow a card, or drag a cell in from the tree."), x + (w - tw) / 2.0, y + h * 0.42, tw, s.soft, vein.CENTRE) }
+    // Tools.
+    let t = b.u.unit() + 4.0
+    let tools: Vec<(str, str, str)> = [("card", "Add a text card", "text"), ("cell", "Add a cell or picture", "file"), ("group", "Add a group", "group"), ("undo", "Undo", "undo"), ("redo", "Redo", "redo"), ("minus", "Zoom out", "out"), ("plus", "Zoom in", "in"), ("fit", "Fit everything", "fit")]
+    let tw = tools.len().to_f32() * t + 12.0
+    let some = q.picked.len() > 0 && q.editing.is_empty()
+    let tx = x + std.f32.max((w - tw) / 2.0, 4.0)
+    let ty = y + h - t - 22.0
+    atrium.view.sheet(mut b.u, tx, ty, tw, t + 10.0, 12.0)
+    for i in 0..tools.len() { b.u.button(tools[i].0, tools[i].1, tx + 6.0 + i.to_f32() * t, ty + 5.0, t, false, .Dish(tools[i].2.clone())) }
+    if some {
+        let c = b.u.unit()
+        let sw = 7.0 * (c - 2.0) + 12.0 + c * (if q.picked.len() == 1 { 3.0 } else { 1.0 })
+        let sx = x + std.f32.max((w - sw) / 2.0, 4.0)
+        let sy = ty - c - 16.0
+        atrium.view.sheet(mut b.u, sx, sy, sw, c + 10.0, 12.0)
+        for i in 0..INKS.len() {
+            let ix = sx + 6.0 + i.to_f32() * (c - 2.0)
+            let hot = b.u.tap(ix, sy + 5.0, c - 2.0, c, .DishInk(INKS[i].0.clone()))
+            b.u.tip(INKS[i].1)
+            let col = if INKS[i].0.is_empty() { s.faint } else { ink(INKS[i].0, s) }
+            if INKS[i].0.is_empty() { b.u.l.ring(ix + (c - 18.0) / 2.0, sy + 5.0 + (c - 16.0) / 2.0, 16.0, 16.0, 8.0, 1.5, if hot { s.ink } else { col }) } else { b.u.l.cell(ix + (c - 2.0) / 2.0, sy + 5.0 + c / 2.0, if hot { 9.5 } else { 8.0 }, 0.0, col) }
+        }
+        let bx = sx + 6.0 + 7.0 * (c - 2.0)
+        if q.picked.len() == 1 { b.u.button("rename", "Edit", bx, sy + 5.0, c, false, .Dish("edit")); b.u.button("open", "Open", bx + c, sy + 5.0, c, false, .Dish("open")); bx += 2.0 * c }
+        b.u.button("trash", "Delete", bx, sy + 5.0, c, false, .Dish("delete"))
+    }
+}
+
+priv fn wire(mut b: Body, q: atrium.board.Board, e: atrium.board.Vessel) {
+    let .Some(i) = atrium.board.index_of(q, e.from) else { return }
+    let .Some(j) = atrium.board.index_of(q, e.to) else { return }
+    let p = q.cards[i]
+    let r = q.cards[j]
+    let s0 = if e.from_side.is_empty() { atrium.board.facing(p, r.x + r.w / 2.0, r.y + r.h / 2.0) } else { e.from_side.clone() }
+    let s1 = if e.to_side.is_empty() { atrium.board.facing(r, p.x + p.w / 2.0, p.y + p.h / 2.0) } else { e.to_side.clone() }
+    let (x0, y0) = atrium.board.port(p, s0)
+    let (x1, y1) = atrium.board.port(r, s1)
+    let on = q.picked.contains(e.id)
+    let s = b.u.s
+    let col = ink(e.color, s)
+    let c = if col != 0 { col } else if on { s.art } else { vein.blend(s.art, s.soft, 0.45) }
+    let m = b.u.l.mark()
+    b.u.l.path.svg(atrium.board.curve(x0, y0, s0, x1, y1, s1), 1.0, 0.0, 0.0)
+    b.u.l.stroke(m, if on { 4.5 } else { 3.0 }, 0.0, c)
+    let t = b.u.l.mark()
+    b.u.l.path.svg(atrium.board.barb(x1, y1, s1), 1.0, 0.0, 0.0)
+    b.u.l.shape(t, c)
+    if !e.label.is_empty() {
+        let half = atrium.board.middle(x0, y0, s0, x1, y1, s1)
+        let (mx, my) = (half.0.to_f32(), half.1.to_f32())
+        let lw = b.u.measure(vein.SOFT, 13.0, e.label) + 16.0
+        b.u.l.round(mx - lw / 2.0, my - 12.0, lw, 24.0, 12.0, s.bg)
+        b.u.word_mid(vein.SOFT, 13.0, e.label, mx, my, s.ink)
+    }
+}
+
+priv fn card(mut b: Body, q: atrium.board.Board, c: atrium.board.Card) {
+    let (x, y, w, h) = (c.x.to_f32(), c.y.to_f32(), c.w.to_f32(), c.h.to_f32())
+    let d = b.u.l.device(x - 10.0, y - 30.0, w + 20.0, h + 40.0)
+    if d.cut(b.u.l.clip).empty() { return }
+    let s = b.u.s
+    let on = q.picked.contains(c.id)
+    let col = ink(c.color, s)
+    let z = (1.0 / q.k).to_f32()
+    let edge = if on { s.art } else if col != 0 { col } else { s.line }
+    let thick = (if on { 2.0 } else { 1.25 }) * std.f32.max(z, 1.0)
+    if c.kind is .Group {
+        b.u.l.round(x, y, w, h, 14.0, vein.fade(if col != 0 { col } else { s.soft }, 26))
+        b.u.l.ring(x, y, w, h, 14.0, thick, edge)
+        let size = vein.within32(15.0 * z, 15.0, 60.0)
+        if q.editing == c.id { edit_card(mut b, c, x + 8.0, y - 34.0, std.f32.min(w, 300.0), 28.0); return }
+        let _ = b.u.word(vein.SOFT_BOLD, size, c.text, x + 6.0, y - size * 0.8, w, if col != 0 { col } else { s.soft })
+        return
+    }
+    b.u.l.round(x, y, w, h, 10.0, if col != 0 { vein.blend(s.lift, col, 0.12) } else { s.lift })
+    b.u.l.ring(x, y, w, h, 10.0, thick, edge)
+    // Far away, letters are only a smear; do not shape them.
+    let far = q.k < 0.22
+    if q.editing == c.id && !(c.kind is .File) { edit_card(mut b, c, x + 14.0, y + 12.0, w - 28.0, h - 24.0); return }
+    b.u.l.clip_to(x + 2.0, y + 2.0, w - 4.0, h - 4.0)
+    match c.kind {
+        .Text => {
+            if c.text.is_empty() { let _ = b.u.word(vein.SOFT_ITALIC, 14.0, "Empty card", x + 14.0, y + 22.0, w - 28.0, s.faint) } else if !far {
+                let i = small_leaf(mut b, "card:${c.id}", c.text, q.path, .None, w - 28.0)
+                show(mut b, i, x + 14.0, y + 12.0, q.path)
+            }
+        },
+        .Link => {
+            let _ = b.u.word(vein.SOFT_BOLD, 14.0, "Web page", x + 14.0, y + 22.0, w - 28.0, s.ink)
+            let _ = b.u.word(vein.SOFT, 13.0, c.text, x + 14.0, y + 44.0, w - 28.0, s.ven)
+        },
+        _ => {
+            let m = atrium.md.media_of(atrium.app.ext_of(c.text))
+            let name = if m is .Note | .Canvas { atrium.txt.stem(c.text) } else { atrium.txt.base(c.text) }
+            if m is .Image {
+                let src = atrium.md.asset(c.text)
+                let (iw, ih): (f32, f32) = b.g.sizes.get_cloned(src) ?? (w, h)
+                let t = std.f32.min((w - 8.0) / iw, (h - 8.0) / ih)
+                atrium.leaf.picture(mut b.u, mut b.g, src, x + (w - iw * t) / 2.0, y + (h - ih * t) / 2.0, iw * t, ih * t)
+            } else {
+                b.u.icon(atrium.app.icon_of(c.text), x + 13.0, y + 12.0, 16.0, s.art)
+                let _ = b.u.word(vein.SOFT_BOLD, 14.0, name, x + 36.0, y + 20.0, w - 50.0, s.ink)
+                if atrium.index.find(b.app.ix, c.text) is .Some(f) {
+                    if m is .Note && !far {
+                        let text = b.app.ix.files[f].text.clone()
+                        let i = small_leaf(mut b, "file:${c.id}", text, c.text, .Some(f), w - 28.0)
+                        b.u.l.clip_to(x + 2.0, y + 40.0, w - 4.0, h - 44.0)
+                        show(mut b, i, x + 14.0, y + 42.0, c.text)
+                        b.u.l.pop_clip()
+                    }
+                } else { let _ = b.u.word(vein.SOFT, 13.0, b.u.say("This file isn't in the corpus."), x + 14.0, y + 48.0, w - 28.0, s.faint) }
+            }
+        },
+    }
+    b.u.l.pop_clip()
+}
+
+/// A page on a card is only to look at: its links would get in the way of moving it.
+priv fn show(mut b: Body, i: u64, x: f32, y: f32, path: str) {
+    let d = std.mem.replace(mut b.leaves[i].doc, atrium.doc.blank(1.0))
+    let n = b.u.zones.len()
+    atrium.leaf.page(mut b.u, mut b.g, d, x, y, path, 0)
+    b.u.zones.truncate(n)
+    b.leaves[i].doc = d
+}
+
+priv fn edit_card(mut b: Body, c: atrium.board.Card, x: f32, y: f32, w: f32, h: f32) {
+    let fresh = if b.card is .Some(e) { e.path != c.id } else { true }
+    if fresh { let e = atrium.ed.Ed.new(0xCA4D, c.id, c.text); e.focused = true; e.go(c.text.len(), false); b.card = .Some(e) }
+    let .Some(e0) = std.mem.replace(mut b.card, .None) else { return }
+    let e = e0
+    e.source = true
+    let st = style(b)
+    st.size = 14.0
+    let _ = e.layout(mut b.u.f, st, w, 0.0, h)
+    let off: f32 = 0.0
+    if e.caret() is .Some(q) { if q.1 + q.2 > h { off = q.1 + q.2 - h } }
+    b.u.l.clip_to(x - 6.0, y - 4.0, w + 12.0, h + 8.0)
+    let q = atrium.leaf.editor(mut b.u, mut b.g, e, x, y - off)
+    if q is .Some(z) { atrium.ui.caret(mut b.u, z.0, z.1, z.2) }
+    b.u.l.pop_clip()
+    b.card = .Some(e)
+}

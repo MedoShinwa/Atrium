@@ -1,0 +1,218 @@
+/// Outlines of shapes: the ones with names, and the ones a file describes itself. Both are lists of
+/// small sums over the shape's width and height, and then a path.
+namespace lens
+
+/// `fill`: 0 not at all, 1 as it is, 2 lighter, 3 a little lighter, 4 darker, 5 a little darker.
+struct Way { s: Shape, fill: u8, line: bool }
+
+struct Form { ways: Vec<Way>, rect: [f64; 4] }
+
+const TURN: f64 = 21600000.0
+
+fn rad(a: f64) -> f64 { a / 10800000.0 * std.f64.PI }
+
+/// One of the seventeen sums shapes are made of.
+fn sum_of(op: u8, x: f64, y: f64, z: f64) -> f64 {
+    match op {
+        'v' => x,
+        '*' => if z == 0.0 { 0.0 } else { x * y / z },
+        '+' => x + y - z,
+        '/' => if z == 0.0 { 0.0 } else { (x + y) / z },
+        '?' => if x > 0.0 { y } else { z },
+        'a' => std.f64.abs(x),
+        't' => std.f64.atan2(y, x) / std.f64.PI * 10800000.0,
+        'k' => { let l = std.f64.hypot(y, z); if l == 0.0 { 0.0 } else { x * y / l } },
+        's' => { let l = std.f64.hypot(y, z); if l == 0.0 { 0.0 } else { x * z / l } },
+        'c' => x * std.f64.cos(rad(y)),
+        'i' => x * std.f64.sin(rad(y)),
+        'n' => x * std.f64.tan(rad(y)),
+        'M' => std.f64.max(x, y),
+        'm' => std.f64.min(x, y),
+        'd' => std.f64.sqrt(x * x + y * y + z * z),
+        'p' => if y < x { x } else if y > z { z } else { y },
+        'q' => std.f64.sqrt(std.f64.max(x, 0.0)),
+        _ => 0.0,
+    }
+}
+
+fn op_of(w: str) -> u8 { match w { "val" => 'v', "*/" => '*', "+-" => '+', "+/" => '/', "?:" => '?', "abs" => 'a', "at2" => 't', "cat2" => 'k', "sat2" => 's', "cos" => 'c', "sin" => 'i', "tan" => 'n', "max" => 'M', "min" => 'm', "mod" => 'd', "pin" => 'p', "sqrt" => 'q', _ => '0' } }
+
+/// The names every shape may use.
+fn given_of(n: str, w: f64, h: f64) -> Option<f64> {
+    let s = std.f64.min(w, h)
+    .Some(match n {
+        "l" | "t" => 0.0,
+        "r" | "w" => w,
+        "b" | "h" => h,
+        "hc" => w / 2.0,
+        "vc" => h / 2.0,
+        "ss" => s,
+        "ls" => std.f64.max(w, h),
+        "cd2" => 10800000.0,
+        "cd4" => 5400000.0,
+        "cd8" => 2700000.0,
+        "3cd4" => 16200000.0,
+        "3cd8" => 8100000.0,
+        "5cd8" => 13500000.0,
+        "7cd8" => 18900000.0,
+        _ => {
+            let b: [u8] = n
+            if b.len() < 3 { return .None }
+            let (d, k): (f64, u64) = if starts(b, 0, b"wd") { (w, 2) } else if starts(b, 0, b"hd") { (h, 2) } else if starts(b, 0, b"ssd") { (s, 3) } else { return .None }
+            let v: f64 = 0.0
+            for i in k..b.len() { if !digit(b[i]) { return .None }; v = v * 10.0 + (b[i] - '0').to_f64() }
+            if v == 0.0 { return .None }
+            d / v
+        },
+    })
+}
+
+struct Names { w: f64, h: f64, own: Vec<(str, f64)>, steps: Vec<f64> }
+
+fn Names.of(n: Names, t: str) -> f64 {
+    let b: [u8] = t
+    if b.len() == 0 { return 0.0 }
+    if b[0] == '@' { let v: u64 = 0; for i in 1..b.len() { v = v * 36 + (if digit(b[i]) { b[i] - '0' } else { b[i] - 'a' + 10 }).to_u64() }; return if v < n.steps.len() { n.steps[v] } else { 0.0 } }
+    if digit(b[0]) || b[0] == '-' || b[0] == '+' { let v = std.num.parse_f64(t) ?? 1.0e300; if v < 1.0e299 { return v } }
+    let i = n.own.len()
+    while i > 0 { i -= 1; if n.own[i].0 == t { return n.own[i].1 } }
+    given_of(t, n.w, n.h) ?? 0.0
+}
+
+/// An arc from where the pen is, as DrawingML describes it.
+fn Shape.arc(mut s: Shape, mut x: f64, mut y: f64, rx: f64, ry: f64, from: f64, by: f64) {
+    if by == 0.0 || (rx == 0.0 && ry == 0.0) { return }
+    let by1 = vein.within64(by, -TURN, TURN)
+    let (a, e) = (on_oval(rad(from), rx, ry), on_oval(rad(from + by1), rx, ry))
+    let (cx, cy) = (x - rx * std.f64.cos(a), y - ry * std.f64.sin(a))
+    let n = std.num.max(std.f64.ceil(std.f64.abs(e - a) / (std.f64.PI / 2.0) - 0.001).to_u64(), 1)
+    let d = (e - a) / n.to_f64()
+    let k = 4.0 / 3.0 * std.f64.tan(d / 4.0)
+    for i in 0..n {
+        let (p, q) = (a + d * i.to_f64(), a + d * (i + 1).to_f64())
+        let (cp, sp, cq, sq) = (std.f64.cos(p), std.f64.sin(p), std.f64.cos(q), std.f64.sin(q))
+        s.curve(cx + rx * (cp - k * sp), cy + ry * (sp + k * cp), cx + rx * (cq + k * sq), cy + ry * (sq - k * cq), cx + rx * cq, cy + ry * sq)
+        x = cx + rx * cq
+        y = cy + ry * sq
+    }
+}
+
+/// The angle on a stretched circle that is seen at `a`.
+fn on_oval(a: f64, rx: f64, ry: f64) -> f64 {
+    let t = std.f64.atan2(rx * std.f64.sin(a), ry * std.f64.cos(a))
+    let full = 2.0 * std.f64.PI
+    while t < a - std.f64.PI { t += full }
+    while t > a + std.f64.PI { t -= full }
+    t
+}
+
+fn preset(name: str, own: Vec<(str, f64)>, w: f64, h: f64) -> Option<Form> {
+    let all: [u8] = PRESETS
+    let i = seek(all, 0, all.len(), std.bytes.of_str("\n$name|")) ?? return .None
+    let e = seek(all, i + 1, all.len(), b"\n") ?? all.len()
+    let row: Vec<str> = [x.clone() for x in text(all[i + 1..e]).split("|")]
+    if row.len() < 5 { return .None }
+    let n = Names { w, h, own: [], steps: [] }
+    for a in row[1].split(",") { let q: Vec<str> = [x.clone() for x in a.split(" ")]; if q.len() == 2 { n.own.push((q[0].clone(), std.num.parse_f64(q[1]) ?? 0.0)) } }
+    for x in own { n.own.push((x.0.clone(), x.1)) }
+    for a in row[2].split(",") {
+        let q: Vec<f64> = []
+        let op: u8 = '0'
+        for x in a.split(" ") { if op == '0' { let c: [u8] = x; op = if c.len() > 0 { c[0] } else { '1' } } else { q.push(n.of(x)) } }
+        if op == '1' || op == '0' { continue }
+        n.steps.push(sum_of(op, if q.len() > 0 { q[0] } else { 0.0 }, if q.len() > 1 { q[1] } else { 0.0 }, if q.len() > 2 { q[2] } else { 0.0 }))
+    }
+    let rect: [f64; 4] = [0.0, 0.0, w, h]
+    let k: u64 = 0
+    for x in row[3].split(" ") { if k < 4 { rect[k] = n.of(x) }; k += 1 }
+    let ways: Vec<Way> = []
+    for one in row[4].split(";") {
+        let t: Vec<str> = [x.clone() for x in one.split(" ")]
+        if t.len() < 5 { continue }
+        let (pw, ph) = (n.of(t[0]), n.of(t[1]))
+        let (kx, ky): (f64, f64) = (if pw > 0.0 { w / pw } else { 1.0 }, if ph > 0.0 { h / ph } else { 1.0 })
+        let s = Shape.new()
+        let (x, y): (f64, f64) = (0.0, 0.0)
+        let at: u64 = 4
+        while at < t.len() {
+            let c = t[at]
+            let need: u64 = match c { "m" | "l" => 2, "c" => 6, "q" => 4, "a" => 4, _ => 0 }
+            if at + need >= t.len() { break }
+            let v: Vec<f64> = [n.of(t[at + 1 + j]) for j in 0..need]
+            s.move_on(c, v, kx, ky, mut x, mut y)
+            at += 1 + need
+        }
+        ways.push(Way { s, fill: match t[2] { "-" => 0, "l" => 2, "L" => 3, "d" => 4, "D" => 5, _ => 1 }, line: t[3] == "1" })
+    }
+    .Some(Form { ways, rect })
+}
+
+fn Shape.move_on(mut s: Shape, c: str, v: Vec<f64>, kx: f64, ky: f64, mut x: f64, mut y: f64) {
+    match c {
+        "m" => { x = v[0] * kx; y = v[1] * ky; s.go(x, y) },
+        "l" => { x = v[0] * kx; y = v[1] * ky; s.line(x, y) },
+        "c" => { s.curve(v[0] * kx, v[1] * ky, v[2] * kx, v[3] * ky, v[4] * kx, v[5] * ky); x = v[4] * kx; y = v[5] * ky },
+        "q" => {
+            let (ax, ay, bx, by) = (v[0] * kx, v[1] * ky, v[2] * kx, v[3] * ky)
+            s.curve(x + (ax - x) * 2.0 / 3.0, y + (ay - y) * 2.0 / 3.0, bx + (ax - bx) * 2.0 / 3.0, by + (ay - by) * 2.0 / 3.0, bx, by)
+            x = bx
+            y = by
+        },
+        "a" => s.arc(mut x, mut y, v[0] * kx, v[1] * ky, v[2], v[3]),
+        "z" => s.close(),
+        _ => (),
+    }
+}
+
+/// An outline written out in the file: `custGeom`.
+fn Doc.form(d: Doc, g: u64, w: f64, h: f64) -> Form {
+    // Files count in their own units; the names must agree with the paths' sizes.
+    let k = 12700.0
+    let n = Names { w: w * k, h: h * k, own: [], steps: [] }
+    for list in ["avLst", "gdLst"] {
+        for x in d.kids(d.kid(g, list)) {
+            let f = d.attr(x, "fmla")
+            let op: u8 = '0'
+            let q: Vec<f64> = []
+            for t in f.split(" ") { if t.is_empty() { continue }; if op == '0' { op = op_of(t) } else { q.push(n.of(t)) } }
+            let v = sum_of(op, if q.len() > 0 { q[0] } else { 0.0 }, if q.len() > 1 { q[1] } else { 0.0 }, if q.len() > 2 { q[2] } else { 0.0 })
+            n.own.push((d.attr(x, "name"), v))
+        }
+    }
+    let r = d.kid(g, "rect")
+    let rect: [f64; 4] = if r == 0 { [0.0, 0.0, w, h] } else { [n.of(d.attr(r, "l")) / k, n.of(d.attr(r, "t")) / k, n.of(d.attr(r, "r")) / k, n.of(d.attr(r, "b")) / k] }
+    if rect[2] <= rect[0] || rect[3] <= rect[1] { rect = [0.0, 0.0, w, h] }
+    let ways: Vec<Way> = []
+    for p in d.kids(d.kid(g, "pathLst")) {
+        let (pw, ph) = (d.num(p, "w", 0.0), d.num(p, "h", 0.0))
+        let (kx, ky): (f64, f64) = (if pw > 0.0 { w / pw } else { 1.0 / k }, if ph > 0.0 { h / ph } else { 1.0 / k })
+        let s = Shape.new()
+        let (x, y): (f64, f64) = (0.0, 0.0)
+        for c in d.kids(p) {
+            let v: Vec<f64> = []
+            for q in d.kids(c) { v.push(n.of(d.attr(q, "x"))); v.push(n.of(d.attr(q, "y"))) }
+            let (what, need): (str, u64) = match d.tag(c) { "moveTo" => ("m", 2), "lnTo" => ("l", 2), "cubicBezTo" => ("c", 6), "quadBezTo" => ("q", 4), "arcTo" => ("a", 0), "close" => ("z", 0), _ => ("", 0) }
+            if what == "a" { v = [n.of(d.attr(c, "wR")), n.of(d.attr(c, "hR")), n.of(d.attr(c, "stAng")), n.of(d.attr(c, "swAng"))] }
+            if v.len() < need { continue }
+            s.move_on(what, v, kx, ky, mut x, mut y)
+        }
+        ways.push(Way { s, fill: match d.attr(p, "fill") { "none" => 0, "lighten" => 2, "lightenLess" => 3, "darken" => 4, "darkenLess" => 5, _ => 1 }, line: d.yes(p, "stroke", true) })
+    }
+    Form { ways, rect }
+}
+
+test "named shapes" {
+    let f = preset("roundRect", [("adj", 50000.0)], 100.0, 40.0) ?? Form { ways: [], rect: [0.0, 0.0, 0.0, 0.0] }
+    assert f.ways.len() == 1 && f.ways[0].s.ops.len() == 9
+    let p = vein.Path.new()
+    f.ways[0].s.trace([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], true, mut p)
+    let b = p.bounds(0.0)
+    assert b.x >= -1 && b.y >= -1 && b.w >= 100 && b.w <= 102 && b.h >= 40 && b.h <= 42
+    let miss: str = ""
+    for l in PRESETS.split("\n") {
+        if l.is_empty() { continue }
+        let n = l.split("|")[0].clone()
+        if preset(n, [], 200.0, 100.0) is .Some(q) { if q.ways.len() == 0 || q.rect[2] < q.rect[0] - 0.01 { miss.push("$n ${q.ways.len()} ${q.rect[0]} ${q.rect[2]};") } } else { miss.push(n) }
+    }
+    assert miss == ""
+}

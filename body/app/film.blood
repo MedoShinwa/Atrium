@@ -1,0 +1,218 @@
+/// The Lightbox: a PDF laid out as one long film. Pages are developed in bands as they come into
+/// sight and forgotten when they leave it, so a book costs no more memory than a letter.
+namespace atrium.film
+
+/// Rows of pixels in one band.
+pub const BAND: i64 = 768
+const GAP: f32 = 14.0
+const THUMB: u64 = 1_000_000
+
+/// A piece of a page that hangs in the gallery: page, band, and pixels to the point.
+pub struct Plate { page: u64, band: u64, k: f32, src: str }
+
+pub struct Ask { page: u64, band: u64, k: f32, at: f64, src: str }
+
+/// A search: each hit is a page and the characters on it.
+pub struct Hunt { q: str, hits: Vec<(u64, u64, u64)>, at: u64, next: u64 }
+
+pub struct Film {
+    id: u64
+    path: str
+    /// The opened file: one, or none yet.
+    book: Vec<lens.Book>
+    asked: bool
+    why: str
+    /// Units to the point; 0 until the page is laid out. `fit`: 1 to the width, 2 the whole page.
+    z: f32
+    fit: u8
+    sx: f32
+    box: (f32, f32, f32, f32)
+    seen: u64
+    plates: Vec<Plate>
+    want: Vec<Ask>
+    /// What drawing found missing and only the file can tell: 0 links, 1 words of a page, 2 the outline.
+    wish: Vec<(u8, u64)>
+    words: Map<u64, lens.Words>
+    links: Map<u64, Vec<lens.Link>>
+    spots: Option<Vec<lens.Spot>>
+    a: Option<(u64, u64)>
+    b: Option<(u64, u64)>
+    whole: bool
+    page: u64
+    /// Page and points from its top where the view should go, or where it is.
+    go: Option<(u64, f32)>
+    here: (u64, f32)
+    strip: u8
+    hunt: Option<Hunt>
+    zoomed: f64
+    stains: Vec<atrium.app.Stain>
+    stains_of: u64
+    tone: (u32, u32)
+    resting: bool
+    /// When it was last put out of sight, and when its file was asked for.
+    left: f64
+    back: f64
+}
+
+pub fn Film.new(id: u64, path: str, page: u64) -> Film {
+    Film { id, path: path.clone(), book: [], asked: false, why: "", z: 0.0, fit: 1, sx: 0.0, box: (0.0, 0.0, 0.0, 0.0), seen: 0, plates: [], want: [], wish: [], words: Map.new(), links: Map.new(), spots: .None, a: .None, b: .None, whole: false, page: 0, go: .Some((std.num.max(page, 1) - 1, 0.0)), here: (0, 0.0), strip: 0, hunt: .None, zoomed: 0.0, stains: [], stains_of: 0, tone: (0, 0), resting: false, left: 0.0, back: 0.0 }
+}
+
+pub fn Film.count(f: Film) -> u64 { if f.book.len() > 0 { f.book[0].count() } else { 0 } }
+
+/// Page size in units at zoom `z`.
+pub fn Film.size(f: Film, p: u64) -> (f32, f32) { if f.book.len() > 0 { let (w, h) = f.book[0].size(p); (w.to_f32() * f.z, h.to_f32() * f.z) } else { (0.0, 0.0) } }
+
+/// Top of a page within the film, and the whole length when `p` is past the end.
+pub fn Film.top(f: Film, p: u64) -> f32 {
+    let y = GAP
+    if f.book.len() > 0 { for i in 0..std.num.min(p, f.count()) { y += f.book[0].size(i).1.to_f32() * f.z + GAP } }
+    y
+}
+
+/// The widest page, in points.
+pub fn Film.widest(f: Film) -> f32 { let w: f32 = 1.0; if f.book.len() > 0 { for i in 0..f.count() { w = std.f32.max(w, f.book[0].size(i).0.to_f32()) } }; w }
+
+/// The page under `y` within the film.
+pub fn Film.page_at(f: Film, y: f32) -> u64 {
+    let t = GAP
+    let n = f.count()
+    if f.book.len() > 0 { for i in 0..n { t += f.book[0].size(i).1.to_f32() * f.z + GAP; if y < t { return i } } }
+    if n > 0 { n - 1 } else { 0 }
+}
+
+pub fn Film.ask(mut f: Film, what: u8, p: u64) { if f.wish.find_index({ q => q.0 == what && q.1 == p }) is .None { f.wish.push((what, p)) } }
+
+/// Fetches one thing that was missed. False when nothing was.
+pub fn Film.fetch(mut f: Film, mut t: vein.Fonts) -> bool needs { std.sys.Fs } {
+    if f.wish.len() == 0 || f.book.len() == 0 { return false }
+    let (what, p) = f.wish[0]
+    f.wish.retain { q => !(q.0 == what && q.1 == p) }
+    if what == 1 { f.learn(mut t, p) } else if what == 2 { if f.spots is .None { let o = f.book[0].outline(); f.spots = .Some(o) } } else if !f.links.contains(p) {
+        if f.links.len() > 80 { f.links.clear() }
+        let v = f.book[0].links_with(mut t, p)
+        f.links.insert(p, v)
+    }
+    true
+}
+
+pub fn Film.learn(mut f: Film, mut t: vein.Fonts, p: u64) needs { std.sys.Fs } {
+    if !f.words.contains(p) { if f.words.len() > 60 { f.words.clear() }; if f.book.len() > 0 { let w = f.book[0].read(mut t, p); f.words.insert(p, w) } }
+}
+
+/// The picked characters in order: first page and character, last page and character.
+pub fn Film.span(f: Film) -> Option<((u64, u64), (u64, u64))> {
+    let .Some(a) = f.a else { return .None }
+    let .Some(b) = f.b else { return .None }
+    if a.0 == b.0 && a.1 == b.1 { return .None }
+    if a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) { .Some((a, b)) } else { .Some((b, a)) }
+}
+
+/// What is picked on page `p`, if anything.
+pub fn Film.part(f: Film, p: u64) -> Option<(u64, u64)> {
+    let .Some((a, b)) = f.span() else { return .None }
+    if p < a.0 || p > b.0 { return .None }
+    let n = if f.words.get_view(p) is .Some(w) { w.chars.len() } else { 0 }
+    let from: u64 = if p == a.0 { a.1 } else { 0 }
+    let to = if p == b.0 { std.num.min(b.1, n) } else { n }
+    if to > from { .Some((from, to)) } else { .None }
+}
+
+pub fn Film.text(mut f: Film, mut t: vein.Fonts, flow: bool) -> str needs { std.sys.Fs } {
+    let .Some((a, b)) = f.span() else { return "" }
+    let o: str = ""
+    for p in a.0..b.0 + 1 { f.learn(mut t, p); if f.part(p) is .Some(q) { if f.words.get_view(p) is .Some(w) { if !o.is_empty() { o.push(if flow { " " } else { "\n" }) }; o.push(w.said(q.0, q.1, flow)) } } }
+    o
+}
+
+/// Boxes as they are written into a link: `x,y,w,h;…` in points.
+pub fn boxes_text(v: Vec<[f32; 4]>) -> str {
+    let o: str = ""
+    for r in v { if !o.is_empty() { o.push(";") }; o.push("${near(r[0])},${near(r[1])},${near(r[2] - r[0])},${near(r[3] - r[1])}") }
+    o
+}
+
+priv fn near(v: f32) -> str { let s = std.text.fmt_f64_fixed(v.to_f64(), 1); if s.ends_with(".0") { s[0..s.len() - 2].clone() } else { s } }
+
+pub fn boxes_from(s: str) -> Vec<[f32; 4]> {
+    let o: Vec<[f32; 4]> = []
+    for r in s.split(";") {
+        let v: Vec<f32> = []
+        for n in r.split(",") { v.push((std.num.parse_f64(n) ?? -1.0e6).to_f32()) }
+        if v.len() == 4 && v[2] > 0.0 && v[3] > 0.0 && v[0] > -1000.0 && v[1] > -1000.0 && v[0] < 1.0e5 && v[1] < 1.0e5 { o.push([v[0], v[1], v[0] + std.f32.min(v[2], 1.0e5), v[1] + std.f32.min(v[3], 1.0e5)]) }
+    }
+    o
+}
+
+/// Looks for the search on the next few pages. True while there are pages left.
+pub fn Film.hunt_on(mut f: Film, mut t: vein.Fonts) -> bool needs { std.sys.Fs } {
+    let .Some(h0) = f.hunt else { return false }
+    let n = f.count()
+    if h0.next >= n || h0.q.is_empty() { return false }
+    let h = Hunt { q: h0.q.clone(), hits: h0.hits.clone(), at: h0.at, next: h0.next }
+    let q = bytes(std.text.lower(h.q))
+    let first = h.hits.len() == 0
+    for _ in 0..6u64 {
+        if h.next >= n { break }
+        let p = h.next
+        h.next += 1
+        let w = if f.words.get_view(p) is .Some(x) { lens.Words { chars: x.chars.clone(), text: x.text.clone() } } else { f.book[0].read(mut t, p) }
+        for r in search(w, q) { if h.hits.len() < 5000 { h.hits.push((p, r.0, r.1)) } }
+    }
+    if first && h.hits.len() > 0 {
+        // The first hit from the page being read onwards.
+        let i = h.hits.find_index({ x => x.0 >= f.page }) ?? h.hits.len()
+        if i < h.hits.len() { h.at = i } else if h.next < n { h.at = 0 }
+    }
+    f.hunt = .Some(h)
+    true
+}
+
+priv fn bytes(s: str) -> Vec<u8> { [c for c in std.bytes.of_str(s)] }
+
+/// Characters whose text matches, letter case and line breaks aside.
+priv fn search(w: lens.Words, q: Vec<u8>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if q.len() == 0 || w.chars.len() == 0 { return out }
+    let s: str = std.text.lower(w.said(0, w.chars.len(), true))
+    let hay: [u8] = s
+    // Reading order and painting order differ only in right-to-left lines; those are found by line.
+    let raw: Vec<u8> = []
+    let at: Vec<u64> = []
+    for i in 0..w.chars.len() {
+        let c = w.chars[i]
+        if c.gap > 0 { raw.push(' '); at.push(i) }
+        let t = std.text.lower(w.text[c.at.to_u64()..(c.at + c.len).to_u64()].clone())
+        for b in std.bytes.of_str(t) { raw.push(b); at.push(i) }
+    }
+    let i: u64 = 0
+    while i + q.len() <= raw.len() {
+        let same = raw[i] == q[0]
+        let k: u64 = 1
+        while same && k < q.len() { if raw[i + k] != q[k] { same = false }; k += 1 }
+        if same { let a = at[i]; let b = at[i + q.len() - 1] + 1; out.push((a, b)); i += q.len() } else { i += 1 }
+    }
+    if out.len() > 0 { return out }
+    // Lines painted backwards.
+    let has = false
+    let j: u64 = 0
+    while j + q.len() <= hay.len() && !has { let k: u64 = 0; while k < q.len() && hay[j + k] == q[k] { k += 1 }; if k == q.len() { has = true }; j += 1 }
+    if has {
+        let a: u64 = 0
+        while a < w.chars.len() {
+            let (_, e) = w.row(a)
+            let l = bytes(std.text.lower(w.said(a, e, true)))
+            let j2: u64 = 0
+            while j2 + q.len() <= l.len() { let k: u64 = 0; while k < q.len() && l[j2 + k] == q[k] { k += 1 }; if k == q.len() { out.push((a, e)); break }; j2 += 1 }
+            a = std.num.max(e, a + 1)
+        }
+    }
+    out
+}
+
+test "stain boxes survive the trip through a link" {
+    let v: Vec<[f32; 4]> = [[72.04, 90.0, 272.04, 102.25], [10.0, 20.0, 30.0, 40.0]]
+    let s = boxes_text(v)
+    assert s == "72,90,200,12.3;10,20,20,20" || s == "72,90,200,12.2;10,20,20,20"
+    assert boxes_from(s).len() == 2 && boxes_from("junk;1,2,3").len() == 0
+}

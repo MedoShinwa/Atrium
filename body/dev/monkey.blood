@@ -1,0 +1,113 @@
+/// A tireless user who presses anything: finds what stops the app.
+namespace atrium.drive
+
+struct Dice { r: u64 }
+
+@overflow(wrap)
+fn Dice.roll(mut d: Dice, n: u64) -> u64 { d.r = d.r ^ (d.r << 13); d.r = d.r ^ (d.r >> 7); d.r = d.r ^ (d.r << 17); if n == 0 { 0 } else { (d.r >> 11) % n } }
+
+const KEYS: str = "ArrowUp ArrowDown ArrowLeft ArrowRight Home End PageUp PageDown Enter Backspace Delete Tab Escape F2 F3 F5 F11 A B C D E F G H I J K L N O P Q R S T U V W X Y Z 1 2 3 0 , . / \\ [ ]"
+const DOS: str = "reflex finder new vessel dish daily daily-prev daily-next stem map assay tree markers pulses pulse links spine bloodwork caps sidebar sidebar-right tourniquet read source find save rename duplicate move bank spleen split split split-down next-pane in-tree default-app copy-file hand-pen hand-page hand-new hand-embed hand-quick hand-quick-embed hand-quick-both hand-quick-to hand-quick-to-embed papers tab tab tab close next-tab prev-tab back fore print vitals theme copy-link e:bold e:italic e:strike e:mark e:code e:math e:link e:wiki e:heading:1 e:heading:2 e:heading:0 e:bullet e:number e:task e:quote e:callout:note e:table e:fence e:formula e:rule e:footnote attach cut copy paste all prefs-out delete chat present present"
+const TALKS: str = "new new check words pages pin-file add-from send send send send stop again again end flip add unpin pinned copy note edit edit unchange cut uncut side drawer find unseek open talk-menu rename-talk unnamed named panel panel panel panel shut asking auto-fold fold load unload fav model think decide decide decide retry split hop hop unqueue mic mic unmic hold whole forget kin-new kin-made kin-open kin-drop kin-try tool-switch tool-free copy-text"
+const WITH: str = "models memory asks 0 1 2 3 0|once 0|all 0|no 1|once 1|0 1|1 Qwen3.5-9B Loyal-27B low off auto ask free search_notes echo"
+const SHOWS: str = "arrow black clear end eraser first grid grid ink laser last marker next next next next page pen prev white"
+const BITS: [str; 34] = ["a", "word ", "\n", "\n\n", "# ", "- ", "- [ ] ", "[[", "]]", "#tag ", "**", "`", "```\n", "$$x^2$$", "> ", "| a | b |\n|---|---|\n| 1 | 2 |\n", "القلب ", "عبر الأوردة", "é", "👩‍⚕️", "한글", "漢字", "\t", "![[", "[a](b)", "<b>", "---\n", "1. ", "==x==", "^1", "\\", "$$\\frac{a}{b}$$", "%%c%%", "👍🏽 "]
+const SETS: str = "theme=oxblood theme=chalk theme=arterial theme=venous theme=plasma theme=clot theme=hemoglobin motion=full motion=calm motion=still flow=off flow=calm flow=rich font=soft font=book font=mono size=13 size=24 width=40 width=110 lines=on lines=off props=show props=hide touchbar=off touchbar=auto pdf=paper pdf=film sort=name zoom=1 zoom=1.5 zoom=0.8 mode=live mode=source names=plain names=blood follow=on follow=off hand=on hand=off ai=on ai=on ai=on ai=off mcp=on mcp=off ai_kind=open ai_kind=claude ai_write=on ai_write=off ai_read=image ai_read=text ai_tools=on ai_tools=off"
+
+pub fn monkey(mut q: Seat, mut net: Wired, seed: u64, count: u64, loud: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, atrium.disk.Walk } {
+    let d = Dice { r: seed * 7919 + 12345 }
+    let touch = false
+    let (keys, dos, sets) = (KEYS.split(" "), DOS.split(" "), SETS.split(" "))
+    let (talks, shows, with_) = (TALKS.split(" "), SHOWS.split(" "), WITH.split(" "))
+    let held = false
+    for step in 0..count {
+        let what = d.roll(100)
+        let (w, h) = ((q.o.w.to_f32() / q.o.b.u.k).to_u64(), (q.o.h.to_f32() / q.o.b.u.k).to_u64())
+        let (x, y) = (d.roll(w + 20).to_f32() - 5.0, d.roll(h + 20).to_f32() - 5.0)
+        // Mostly aim at something that answers.
+        if d.roll(3) > 0 && q.o.b.u.zones.len() > 0 { let z = q.o.b.u.zones[d.roll(q.o.b.u.zones.len())]; x = z.x + d.roll(100).to_f32() / 100.0 * z.w; y = z.y + d.roll(100).to_f32() / 100.0 * z.h }
+        let m = if d.roll(5) == 0 { d.roll(8).to_u8() } else { 0u8 }
+        let say_: str = ""
+        if what < 34 {
+            let c = 1 + (if d.roll(6) == 0 { d.roll(3) } else { 0 })
+            say_ = "click $x $y x$c m$m touch=$touch"
+            if loud { say("$step $say_\n") }
+            if !touch { atrium.body.hand(mut q.o.b, .Move { x, y }) }
+            atrium.body.hand(mut q.o.b, .Down { x, y, btn: if d.roll(9) == 0 { 2 } else if d.roll(20) == 0 { 1 } else { 0 }, clicks: c, touch, mods: m })
+            if d.roll(5) == 0 { pump(mut q, 30.0) }
+            if d.roll(4) == 0 { for _ in 0..1 + d.roll(5) { let (dx, dy) = (x + d.roll(300).to_f32() - 150.0, y + d.roll(300).to_f32() - 150.0); atrium.body.hand(mut q.o.b, .Move { x: dx, y: dy }); if d.roll(3) == 0 { pump(mut q, 20.0) } } }
+            if d.roll(12) == 0 { pump(mut q, 520.0) }
+            if d.roll(15) != 0 { atrium.body.hand(mut q.o.b, .Up { x, y, mods: m }) } else { held = true }
+        } else if what < 52 {
+            let t = BITS[d.roll(34)]
+            if loud { say("$step type ${std.json.encode(t)}\n") }
+            atrium.body.hand(mut q.o.b, .Text(t.clone()))
+        } else if what < 70 {
+            let k = keys[d.roll(keys.len())].clone()
+            if loud { say("$step key $k m$m\n") }
+            atrium.body.hand(mut q.o.b, .Key { name: k, mods: m })
+        } else if what < 80 {
+            let k = dos[d.roll(dos.len())].clone()
+            if loud { say("$step do $k\n") }
+            atrium.body.send(mut q.o.b, .Do(k), "")
+        } else if what < 85 {
+            let n = q.o.b.app.ix.files.len()
+            if n > 0 { let p = q.o.b.app.ix.files[d.roll(n)].path.clone(); if loud { say("$step open $p\n") }; if q.o.b.app.stage is .Ready { atrium.body.send(mut q.o.b, .Open { path: p, how: d.roll(3).to_u8() }, "") } }
+            if n > 0 && d.roll(3) == 0 && q.o.b.app.stage is .Ready {
+                let v: Vec<str> = [f.path.clone() for f in q.o.b.app.ix.files if f.alive && atrium.md.paged(atrium.app.ext_of(f.path))]
+                if v.len() > 0 { let p = v[d.roll(v.len())].clone(); if loud { say("$step present $p\n") }; atrium.body.send(mut q.o.b, .Present(p), "") }
+            }
+            if q.o.b.ai.chats.len() > 0 && d.roll(2) == 0 {
+                let id = q.o.b.ai.chats[d.roll(q.o.b.ai.chats.len())].id.clone()
+                let c = talks[d.roll(talks.len())].clone()
+                let r = if c == "pin-file" { "Pharma/Files/slides.pdf#${1 + d.roll(5)}" } else if c == "kin-made" { "" } else if c == "kin-open" || c == "kin-drop" || c == "kin-try" { "s1" } else if c == "tool-switch" { "s1|echo" } else if c == "tool-free" { "s1/echo" } else { "$id|${with_[d.roll(with_.len())]}" }
+                if loud { say("$step talk $c $r\n") }
+                atrium.body.send(mut q.o.b, .Ai { cmd: c.clone(), arg: r }, if c == "kin-made" { "http://127.0.0.1:3066/mcp" } else { "600,300" })
+                if q.o.b.ai.mic.on { let z: Vec<u8> = Vec.filled(9000, 7u8); atrium.ai.sound(mut q.o.b, z, "") }
+            }
+            if d.roll(6) == 0 { let p = ["ai", "ai-kin", "ai-mcp", "look"][d.roll(4)].clone(); if loud { say("$step vitals $p\n") }; atrium.body.send(mut q.o.b, .Vitals(p), "") }
+            if d.roll(3) == 0 { let c = shows[d.roll(shows.len())].clone(); if loud { say("$step show $c\n") }; atrium.body.send(mut q.o.b, .Show(c), "") }
+        } else if what < 90 {
+            let dy = d.roll(1200).to_f32() - 600.0
+            if loud { say("$step wheel $x $y $dy m$m\n") }
+            if d.roll(3) == 0 { atrium.body.hand(mut q.o.b, .Pinch { x, y, by: 0.7 + d.roll(60).to_f32() / 100.0, dx: d.roll(20).to_f32() - 10.0, dy: d.roll(20).to_f32() - 10.0 }) } else { atrium.body.hand(mut q.o.b, .Wheel { x, y, dx: if d.roll(4) == 0 { 40.0 } else { 0.0 }, dy, mods: m }) }
+        } else if what < 93 {
+            let (nw, nh, k) = (120 + d.roll(1900), 80 + d.roll(1200), [1.0f32, 1.25, 1.5, 2.0, 3.0][d.roll(5)])
+            if loud { say("$step size $nw $nh $k\n") }
+            q.o.resize(nw, nh, k)
+        } else if what < 95 { touch = !touch; if loud { say("$step touch $touch\n") } } else if what < 97 {
+            let s = sets[d.roll(sets.len())].clone()
+            if loud { say("$step set $s\n") }
+            let i = std.text.find(s, "=") ?? 0
+            atrium.body.send(mut q.o.b, .Set { key: s[0..i].clone(), val: s[i + 1..s.len()].clone() }, "")
+        } else if what < 98 { if loud { say("$step paste\n") }; atrium.body.hand(mut q.o.b, .Paste("one\r\ntwo\tthree\n\nالدم 12")) } else if what < 99 { if loud { say("$step cancel\n") }; atrium.body.hand(mut q.o.b, if d.roll(2) == 0 { atrium.body.Ev.Cancel } else { atrium.body.Ev.Leave }) } else { if loud { say("$step active\n") }; let on = d.roll(2) == 0; atrium.body.hand(mut q.o.b, .Active(on)); atrium.body.hand(mut q.o.b, .Active(true)) }
+        if d.roll(14) == 0 {
+            // Tabs, files and walls are carried from where they are to anywhere.
+            let v: Vec<atrium.ui.Zone> = [z.clone() for z in q.o.b.u.zones if z.hit is .Wall(_) || (!z.drag.is_empty() && !z.drag.starts_with("="))]
+            let tabs: Vec<atrium.ui.Zone> = [z.clone() for z in v if z.drag.starts_with("tab:") || z.hit is .Wall(_)]
+            if d.roll(4) > 0 && tabs.len() > 0 { v = tabs }
+            if v.len() > 0 {
+                let z = v[d.roll(v.len())].clone()
+                let (x0, y0) = (z.x + z.w * 0.4, z.y + z.h * 0.5)
+                if loud { say("$step haul $x0 $y0 $x $y '${z.drag}' touch=$touch plan ${q.o.b.app.plan.text([g.id for g in q.o.b.app.groups])}\n") }
+                atrium.body.hand(mut q.o.b, .Move { x: x0, y: y0 })
+                atrium.body.hand(mut q.o.b, .Down { x: x0, y: y0, btn: 0, clicks: 1, touch, mods: 0 })
+                if d.roll(3) == 0 { pump(mut q, 520.0) }
+                for i in 1..5u64 { let k = i.to_f32() / 4.0; atrium.body.hand(mut q.o.b, .Move { x: x0 + (x - x0) * k, y: y0 + (y - y0) * k }); pump(mut q, 17.0) }
+                if d.roll(12) == 0 { atrium.body.hand(mut q.o.b, .Cancel) } else { atrium.body.hand(mut q.o.b, .Up { x, y, mods: 0 }) }
+            }
+        }
+        // What holds the panes together, looked at after everything.
+        let ids: Vec<u64> = []
+        q.o.b.app.plan.ids(mut ids)
+        let own: Vec<u64> = [g.id for g in q.o.b.app.groups]
+        if ids.len() != own.len() || own.find_index({ i => !ids.contains(i) }) is .Some(_) || q.o.b.app.active >= own.len() { say("TORN $step plan and panes differ: ${ids.len()} ${own.len()}\n"); assert ids.len() == own.len() }
+        for g in q.o.b.app.groups { assert g.tabs.len() == 0 || g.at < g.tabs.len() }
+        if held && d.roll(3) == 0 { atrium.body.hand(mut q.o.b, .Up { x, y, mods: 0 }); held = false }
+        pump(mut q, if d.roll(10) == 0 { 700.0 } else { 17.0 })
+        // Whoever is spoken with gets a moment to answer.
+        net.turn(mut q.o.b)
+        if q.o.b.ai.chats.find_index({ c => !(c.busy is .No) }) is .Some(_) { std.sys.Clock.sleep(std.time.millis(4)); net.turn(mut q.o.b) }
+        if step % 25 == 24 { stale(mut q, "after step $step") }
+    }
+}

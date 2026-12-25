@@ -1,0 +1,412 @@
+/// The room around a talk, laid out like the page of llama.cpp: earlier talks at the left, and what
+/// opens from the line below the writing: which model answers, how full its memory is, and whether
+/// it asks before it uses a tool.
+namespace atrium.body
+
+/// Side by side with the talk when there is width for it, else over it.
+priv const WIDE: f32 = 600.0
+
+priv fn side_width(b: Body, w: f32) -> f32 { if atrium.app.pref(b.app, "ai_side") == "on" { vein.within32(w * 0.24, 200.0, 270.0) } else if b.app.touch { 52.0 } else { 42.0 } }
+
+/// A row with a sign and words, as at the top of the list.
+priv fn side_row(mut b: Body, ic: str, label: str, tip: str, x: f32, y: f32, w: f32, h: f32, open: bool, move m: atrium.app.Msg) {
+    let sk = b.u.s
+    let hot = b.u.tap(x + 6.0, y, w - 12.0, h, move m)
+    b.u.tip(if open { "" } else { tip })
+    if hot { b.u.l.round(x + 6.0, y, w - 12.0, h, 7.0, b.u.lit(false, true)) }
+    let g: f32 = if b.app.touch { 19.0 } else { 16.0 }
+    b.u.icon(ic, if open { x + 16.0 } else { x + (w - g) / 2.0 }, y + (h - g) / 2.0, g, if hot { sk.ink } else { sk.soft })
+    if open { let _ = b.u.word(vein.SOFT, 13.5, b.u.say(label), x + 24.0 + g, y + h / 2.0, w - g - 40.0, sk.ink) }
+}
+
+/// Everything that stands at the left of a talk.
+priv fn room_side(mut b: Body, id: str, x: f32, y: f32, w: f32, h: f32, open: bool, over: bool) {
+    let sk = b.u.s
+    let _ = b.u.zone(x, y, w, h, .Block)
+    b.u.l.rect(x, y, w, h, sk.side)
+    b.u.l.rect(x + w - 1.0, y, 1.0, h, sk.line)
+    let rh: f32 = if b.app.touch { 44.0 } else { 32.0 }
+    let cy = y + 6.0
+    side_row(mut b, "panel-left", "", if open { "Fold the list away" } else { "Show earlier talks" }, x, cy, if open { rh + 12.0 } else { w }, rh, false, ai_msg(if over { "drawer" } else { "side" }, id))
+    cy += rh
+    side_row(mut b, "plus", "New talk", "New talk", x, cy, w, rh, open, ai_msg("new", id))
+    cy += rh
+    let finding = open && (b.u.want == "talkseek" || !b.ai.seek.is_empty() || (b.u.input is .Some(n) && n.key == "talkseek"))
+    if finding {
+        let s = atrium.ui.slot("talkseek", b.ai.seek, "Search talks")
+        s.input = ai_msg("seek", id)
+        s.escape = ai_msg("unseek", id)
+        b.u.l.round(x + 8.0, cy + 1.0, w - 16.0, rh - 3.0, 7.0, sk.bg)
+        b.u.l.ring(x + 8.0, cy + 1.0, w - 16.0, rh - 3.0, 7.0, 1.0, if b.u.input is .Some(n) && n.key == "talkseek" { sk.art } else { sk.line })
+        b.u.icon("search", x + 16.0, cy + rh / 2.0 - 7.5, 14.0, sk.soft)
+        b.u.field(move s, x + 38.0, cy + 2.0, w - 76.0, rh - 5.0)
+        b.u.button("x", "Stop searching", x + w - rh - 4.0, cy + 2.0, rh - 5.0, false, ai_msg("unseek", id))
+    } else { side_row(mut b, "search", "Search", "Search talks", x, cy, w, rh, open, ai_msg("find", id)) }
+    cy += rh
+    side_row(mut b, "tool", "Tools and MCP", "Tools and MCP servers", x, cy, w, rh, open, .Vitals("ai-kin"))
+    cy += rh
+    side_row(mut b, "vitals", "Settings", "Settings of the cyborgs", x, cy, w, rh, open, .Vitals("ai"))
+    cy += rh + 8.0
+    if !open { return }
+    let _ = b.u.word(vein.SOFT_BOLD, 12.5, if finding && !b.ai.seek.trim().is_empty() { "Found" } else { "Recent talks" }, x + 16.0, cy + 10.0, w - 24.0, sk.soft)
+    cy += 26.0
+    let room = y + h - cy
+    if room < 30.0 { return }
+    // What is shown: all of them, or those with the words in their name or in what was said.
+    let q = std.text.lower(b.ai.seek.trim())
+    let v: Vec<(u64, str)> = []
+    for pass in [true, false] { for k in 0..b.ai.list.len() {
+        let l = b.ai.list[k]
+        if l.pin != pass { continue }
+        if q.is_empty() { v.push((k, "")); continue }
+        let said_ = ""
+        for s in b.ai.sought { if s.0 == l.id { said_ = s.1.clone() } }
+        if !said_.is_empty() || std.text.lower(l.name).contains(q) { v.push((k, said_)) }
+    } }
+    let key = "talks:$over"
+    let at = b.u.open(key, x, cy, w - 1.0, room)
+    let top = cy
+    let ry = cy - at
+    if v.len() == 0 { let say = if !q.is_empty() { if b.ai.seeking > 0 { "Searching…" } else { "Nothing found." } } else { "No talks yet." }; let _ = b.u.word(vein.SOFT, 12.5, say, x + 16.0, ry + 14.0, w - 30.0, sk.faint); ry += 30.0 }
+    for z in v {
+        let l = kept_of(b, z.0)
+        let tall = rh + (if z.1.is_empty() { 0.0 } else { 34.0 })
+        if ry + tall < top - 40.0 || ry > top + room + 40.0 { ry += tall; continue }
+        let here = l.id == id
+        if b.ai.renaming == l.id {
+            let s = atrium.ui.slot("talkname", l.name, "Name")
+            s.blur = ai_msg("named", l.id)
+            s.enter = ai_msg("named", l.id)
+            s.escape = ai_msg("unnamed", l.id)
+            b.u.l.round(x + 8.0, ry + 1.0, w - 17.0, rh - 3.0, 6.0, sk.bg)
+            b.u.l.ring(x + 8.0, ry + 1.0, w - 17.0, rh - 3.0, 6.0, 1.0, sk.art)
+            b.u.field(move s, x + 16.0, ry + 2.0, w - 34.0, rh - 5.0)
+            ry += tall
+            continue
+        }
+        let hot = b.u.tap(x + 6.0, ry, w - 13.0, tall - 1.0, ai_msg("open", l.id))
+        b.u.menu(ai_msg("talk-menu", l.id))
+        b.u.tip_as(if b.u.measure(vein.SOFT, 13.0, l.name) > w - 40.0 { l.name.clone() } else { "" })
+        if here || hot { b.u.l.round(x + 6.0, ry, w - 13.0, tall - 1.0, 7.0, b.u.lit(here, hot)) }
+        let live = atrium.ai.index(b, l.id) is .Some(i) && !(b.ai.chats[i].busy is .No)
+        let dots = hot || (here && b.app.touch)
+        let right = x + w - 14.0
+        if dots { let s: f32 = rh - 6.0; b.u.button("more", "More", right - s + 2.0, ry + 2.0, s, false, ai_msg("talk-menu", l.id)); right -= s } else if live { b.movers.push(.Heart { x: right - 13.0, y: ry + rh / 2.0 - 7.0, h: 14.0 }); right -= 18.0 } else if l.pin { b.u.icon("pin", right - 12.0, ry + rh / 2.0 - 6.0, 11.0, sk.faint); right -= 18.0 }
+        let _ = b.u.word(if here { vein.SOFT_BOLD } else { vein.SOFT }, 13.0, if l.name.is_empty() { "Talk" } else { l.name }, x + 16.0, ry + rh / 2.0 - 0.5, right - x - 22.0, if here { sk.ink } else { sk.soft })
+        if !z.1.is_empty() { b.u.l.clip_to(x + 14.0, ry + rh - 5.0, w - 32.0, 35.0); let _ = b.u.para(vein.SOFT, 11.5, z.1, x + 16.0, ry + rh - 4.0, w - 34.0, sk.faint); b.u.l.pop_clip() }
+        ry += tall
+    }
+    b.u.close(key, ry + at - top + 12.0)
+}
+
+priv fn kept_of(b: Body, k: u64) -> atrium.ai.Kept { b.ai.list[k].clone() }
+
+// ── The line below the writing ──────────────────────────────────────────────────────────────
+
+priv const LIVE: u32 = 0xFF3FB950
+
+/// "16.4K" for 16384.
+priv fn few(n: u64) -> str { if n < 1000 { "$n" } else if n < 1000000 { let s = std.text.fmt_f64_fixed(n.to_f64() / 1000.0, if n < 100000 { 1 } else { 0 }); if s.ends_with(".0") { "${s[0..s.len() - 2]}K" } else { "${s}K" } } else { "${std.text.fmt_f64_fixed(n.to_f64() / 1000000.0, 1)}M" } }
+
+/// Name of a model with its size as a badge. Answers the width.
+priv fn model_badge(mut b: Body, m: str, x: f32, y: f32, most: f32, size: f32, c: u32) -> f32 {
+    let sk = b.u.s
+    let (n, s) = title_of(b, m)
+    let sw = if s.is_empty() { 0.0 } else { b.u.measure(vein.SOFT_BOLD, size - 3.5, s) + 11.0 }
+    let nw = b.u.word(vein.SOFT_BOLD, size, n, x, y, most - sw - (if s.is_empty() { 0.0 } else { 6.0 }), c)
+    if s.is_empty() { return nw }
+    b.u.l.round(x + nw + 6.0, y - size * 0.62, sw, size * 1.24, size * 0.62, sk.lift)
+    b.u.word_mid(vein.SOFT_BOLD, size - 3.5, s, x + nw + 6.0 + sw / 2.0, y, sk.soft)
+    nw + 6.0 + sw
+}
+
+/// What people call a model, and the size it has.
+priv fn title_of(b: Body, m: str) -> (str, str) {
+    for q in b.ai.models { if q.id == m && !q.name.is_empty() { return (q.name.clone(), "") } }
+    if m.is_empty() { return (if atrium.ai.is_claude(b.app) { "Claude" } else if atrium.ai.is_gemini(b.app) { "Gemini" } else { "Your server" }, "") }
+    if m.starts_with("claude-") { return (model_name(m), "") }
+    atrium.llama.name(m)
+}
+
+priv fn badge_width(mut b: Body, m: str, size: f32) -> f32 { let (n, s) = title_of(b, m); b.u.measure(vein.SOFT_BOLD, size, n) + (if s.is_empty() { 0.0 } else { b.u.measure(vein.SOFT_BOLD, size - 3.5, s) + 17.0 }) }
+
+/// A ring that fills. `part` from 0 to 1.
+priv fn dial(mut b: Body, cx: f32, cy: f32, r: f32, part: f32, c: u32) {
+    let sk = b.u.s
+    b.u.l.ring(cx - r, cy - r, 2.0 * r, 2.0 * r, r, 2.0, sk.line)
+    let n = (std.f32.min(std.f32.max(part, 0.0), 1.0) * 40.0 + 0.5).to_i64()
+    if n == 0 { return }
+    let q = r - 1.0
+    for i in 0..n {
+        let (a, z) = (i.to_f64() * 0.15707963 - 1.5707963, (i + 1).to_f64() * 0.15707963 - 1.5707963)
+        b.u.l.line(cx + q * std.f64.cos(a).to_f32(), cy + q * std.f64.sin(a).to_f32(), cx + q * std.f64.cos(z).to_f32(), cy + q * std.f64.sin(z).to_f32(), 2.0, c)
+    }
+}
+
+priv fn full_tone(b: Body, part: f32) -> u32 { if part > 0.9 { b.u.s.warn } else if part > 0.7 { vein.blend(b.u.s.art, b.u.s.warn, 0.4) } else { b.u.s.art } }
+
+/// How a model asks before it uses tools, which model answers, and how full its memory is. Drawn
+/// from the right; answers how high the line is.
+priv fn room_foot(mut b: Body, i: u64, id: str, x: f32, y: f32, w: f32) -> f32 {
+    let sk = b.u.s
+    let h: f32 = if b.app.touch { 42.0 } else { 30.0 }
+    let right = x + w - 4.0
+    let ctx = atrium.ai.memory(b)
+    let used = atrium.ai.filled(b, i)
+    let part = if ctx > 0 { used.to_f32() / ctx.to_f32() } else { 0.0 }
+    let ds: f32 = h - 4.0
+    let hot = b.u.tap(right - ds, y + 2.0, ds, ds, ai_msg("panel", "$id|memory"))
+    b.u.tip_as(if ctx > 0 { "Context: ${few(used)} of ${few(ctx)}" } else { "Context" })
+    if hot || b.ai.panel == "memory" { b.u.l.round(right - ds, y + 2.0, ds, ds, ds / 2.0, b.u.lit(b.ai.panel == "memory", hot)) }
+    dial(mut b, right - ds / 2.0, y + h / 2.0, if b.app.touch { 9.0 } else { 7.5 }, part, full_tone(b, part))
+    right -= ds + 4.0
+    // The model, with a light that says whether it is in memory.
+    let m = atrium.ai.model(b.app)
+    let mw = std.f32.min(badge_width(mut b, m, 13.0) + 30.0, w * 0.55)
+    let hot2 = b.u.tap(right - mw, y + 2.0, mw, h - 4.0, ai_msg("panel", "$id|models"))
+    b.u.tip_as(if m.is_empty() { "Choose who answers" } else { m.clone() })
+    if hot2 || b.ai.panel == "models" { b.u.l.round(right - mw, y + 2.0, mw, h - 4.0, 8.0, b.u.lit(b.ai.panel == "models", hot2)) }
+    state_dot(mut b, m, right - mw + 11.0, y + h / 2.0)
+    let _ = model_badge(mut b, m, right - mw + 21.0, y + h / 2.0, mw - 26.0, 13.0, sk.ink)
+    right -= mw + 4.0
+    if w > 330.0 && atrium.app.pref(b.app, "ai_tools") == "on" {
+        let how = atrium.app.pref(b.app, "ai_ask")
+        let t = match how { "ask" => "Always ask", "free" => "Never ask", _ => "Auto" }
+        let aw = b.u.measure(vein.SOFT, 12.5, t) + 18.0
+        let hot3 = b.u.tap(right - aw, y + 2.0, aw, h - 4.0, ai_msg("panel", "$id|asks"))
+        b.u.tip("Whether a model asks before it uses a tool")
+        if hot3 || b.ai.panel == "asks" { b.u.l.round(right - aw, y + 2.0, aw, h - 4.0, 8.0, b.u.lit(b.ai.panel == "asks", hot3)) }
+        let _ = b.u.word(vein.SOFT, 12.5, t, right - aw + 9.0, y + h / 2.0, aw, if how == "free" { sk.warn } else { sk.soft })
+        right -= aw + 4.0
+    }
+    // While something is loaded, how far it is.
+    let say = ""
+    if atrium.ai.chosen(b) is .Some(k) { if b.ai.models[k].state is .Loading && !(b.ai.chats[i].busy is .Meeting) { say = "Loading ${atrium.llama.name(m).0}… ${(b.ai.models[k].part * 100.0).to_i64()}%" } }
+    if say.is_empty() && atrium.ai.is_far(b.app) && b.ai.chats[i].turns.len() == 0 { say = if atrium.ai.is_claude(b.app) { "What you write and attach is sent to Anthropic." } else { "What you write and attach is sent to Google." } }
+    if !say.is_empty() { let _ = b.u.word(vein.SOFT, 11.5, say, x + 8.0, y + h / 2.0, right - x - 14.0, sk.faint) }
+    b.ai.spot = (x, y, w)
+    h
+}
+
+/// A light: green in memory, hollow outside of it, and a ring that fills while it is loaded.
+priv fn state_dot(mut b: Body, m: str, cx: f32, cy: f32) {
+    let sk = b.u.s
+    let st = if b.ai.models.find_index({ q => q.id == m }) is .Some(k) { (b.ai.models[k].state, b.ai.models[k].part.to_f32()) } else { (atrium.llama.State.Other, 0.0f32) }
+    if !b.ai.router { b.u.l.cell(cx, cy, 3.5, 0.0, if atrium.ai.lacks(b).is_empty() && b.ai.models_why.is_empty() { if b.ai.models.len() > 0 { LIVE } else { sk.faint } } else { sk.warn }); return }
+    match st.0 {
+        .Loaded => b.u.l.round(cx - 3.5, cy - 3.5, 7.0, 7.0, 3.5, LIVE),
+        .Sleeping => b.u.l.round(cx - 3.5, cy - 3.5, 7.0, 7.0, 3.5, 0xFFD29922),
+        .Loading => { dial(mut b, cx, cy, 5.5, std.f32.max(st.1, 0.04), sk.art); b.u.wake(400.0) },
+        .Failed => b.u.l.round(cx - 3.5, cy - 3.5, 7.0, 7.0, 3.5, sk.warn),
+        _ => b.u.l.round(cx - 3.5, cy - 3.5, 7.0, 7.0, 3.5, sk.faint),
+    }
+}
+
+// ── What opens above that line ──────────────────────────────────────────────────────────────
+
+priv fn room_panel(mut b: Body) {
+    if b.ai.panel.is_empty() && !b.ai.drawer { return }
+    let .Some(c) = chat_here(b) else { b.ai.panel = ""; b.ai.drawer = false; return }
+    let .Some(i) = atrium.ai.index(b, c.1) else { b.ai.panel = ""; return }
+    // With width for both, the list stands beside the talk.
+    if b.ai.drawer && b.ai.roomy { b.ai.drawer = false; if b.ai.panel.is_empty() { return } }
+    let was = b.u.layer
+    b.u.layer = 1
+    let (ww, wh) = (b.u.w, b.u.h)
+    if b.ai.drawer {
+        b.u.l.rect(0.0, 0.0, ww, wh, 0x60000000)
+        let _ = b.u.tap(0.0, 0.0, ww, wh, ai_msg("drawer", c.1))
+        let (dx, dy, dh) = b.ai.dock
+        room_side(mut b, c.1, dx, dy, std.f32.min(290.0, ww - dx - 40.0), dh, true, true)
+        b.u.layer = was
+        return
+    }
+    let _ = b.u.tap(0.0, 0.0, ww, wh, ai_msg("shut", c.1))
+    b.u.menu(ai_msg("shut", c.1))
+    let (sx, sy, sw) = b.ai.spot
+    let w = std.f32.min(match b.ai.panel { "models" => 350.0, "memory" => 310.0, _ => 330.0 }, ww - 16.0)
+    let x = vein.within32(sx + sw - w, 8.0, std.f32.max(ww - w - 8.0, 8.0))
+    match b.ai.panel {
+        "models" => models_panel(mut b, c.1, x, sy, w),
+        "memory" => memory_panel(mut b, i, c.1, x, sy, w),
+        _ => asks_panel(mut b, c.1, x, sy, w),
+    }
+    b.u.layer = was
+}
+
+priv fn asks_panel(mut b: Body, id: str, x: f32, bottom: f32, w: f32) {
+    let sk = b.u.s
+    let rh: f32 = if b.app.touch { 58.0 } else { 48.0 }
+    let h = rh * 3.0 + 44.0
+    let y = std.f32.max(bottom - h - 4.0, 8.0)
+    atrium.view.sheet(mut b.u, x, y, w, h, 12.0)
+    let _ = b.u.word(vein.SOFT_BOLD, 13.5, "Before a tool is used", x + 16.0, y + 20.0, w - 30.0, sk.ink)
+    let now = atrium.app.pref(b.app, "ai_ask")
+    let cy = y + 36.0
+    for o in [("auto", "Auto", "Tools of other servers ask before they run."), ("ask", "Always ask", "Every use of a tool waits for you."), ("free", "Never ask", "Everything runs at once.")] {
+        let hot = b.u.tap(x + 6.0, cy, w - 12.0, rh, ai_msg("asking", "$id|${o.0}"))
+        if hot || now == o.0 { b.u.l.round(x + 6.0, cy, w - 12.0, rh, 8.0, b.u.lit(now == o.0, hot)) }
+        let _ = b.u.word(vein.SOFT_BOLD, 13.5, o.1, x + 16.0, cy + 16.0, w - 60.0, if o.0 == "free" { sk.warn } else { sk.ink })
+        let _ = b.u.word(vein.SOFT, 11.5, o.2, x + 16.0, cy + 33.0, w - 32.0, sk.soft)
+        if now == o.0 { b.u.icon("check", x + w - 32.0, cy + 9.0, 14.0, sk.art) }
+        cy += rh
+    }
+}
+
+priv fn memory_panel(mut b: Body, i: u64, id: str, x: f32, bottom: f32, w: f32) {
+    let sk = b.u.s
+    let ctx = atrium.ai.memory(b)
+    let used = atrium.ai.filled(b, i)
+    let bag = std.num.min(atrium.ai.baggage(b), used)
+    let auto = atrium.app.pref(b.app, "ai_fold") == "on"
+    let can = atrium.ai.can_fold(b, i)
+    let (rs, ws, rm, wm): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    for t in b.ai.chats[i].turns { let s = t.stat; rs += s.read.to_f64(); rm += s.read_ms; ws += s.wrote.to_f64(); wm += s.write_ms }
+    let fast = rm > 0.0 && wm > 0.0
+    let rh: f32 = if b.app.touch { 34.0 } else { 24.0 }
+    let h = 66.0 + 3.0 * rh + (if fast { 2.0 * rh + 10.0 } else { 0.0 }) + (if b.app.touch { 56.0 } else { 42.0 }) + (if can { if b.app.touch { 52.0 } else { 44.0 } } else { 0.0 }) + 14.0
+    let y = std.f32.max(bottom - h - 4.0, 8.0)
+    atrium.view.sheet(mut b.u, x, y, w, h, 12.0)
+    let hw = b.u.word(vein.SOFT_BOLD, 13.5, "Context", x + 16.0, y + 20.0, 120.0, sk.ink)
+    let _ = b.u.word(vein.SOFT, 13.0, "·  ${few(used)} / ${if ctx > 0 { few(ctx) } else { "?" }}", x + 24.0 + hw, y + 20.0, w - 100.0, sk.soft)
+    let part = if ctx > 0 { std.f32.min(used.to_f32() / ctx.to_f32(), 1.0) } else { 0.0 }
+    let _ = b.u.word(vein.SOFT, 12.0, "${(part * 100.0 + 0.5).to_i64()}% used", x + 16.0, y + 41.0, 140.0, sk.soft)
+    if ctx > 0 { let _ = b.u.word_end(vein.SOFT, 12.0, "${few(if ctx > used { ctx - used } else { 0 })} left", x + w - 16.0, y + 41.0, sk.soft) }
+    let bw = w - 32.0
+    let share = if ctx > 0 { bag.to_f32() / ctx.to_f32() } else { 0.0 }
+    b.u.l.round(x + 16.0, y + 53.0, bw, 6.0, 3.0, sk.line)
+    b.u.l.round(x + 16.0, y + 53.0, bw * part, 6.0, 3.0, full_tone(b, part))
+    b.u.l.round(x + 16.0, y + 53.0, bw * std.f32.min(share, part), 6.0, 3.0, sk.ven)
+    let cy = y + 66.0
+    let all = if ctx > 0 { ctx.to_f64() } else { 1.0 }
+    for r in [("Messages", used - bag, full_tone(b, part)), ("Tools and instructions", bag, sk.ven), ("Free", if ctx > used { ctx - used } else { 0 }, sk.line)] {
+        b.u.l.round(x + 16.0, cy + rh / 2.0 - 4.5, 9.0, 9.0, 2.5, r.2)
+        let _ = b.u.word(vein.SOFT, 12.5, r.0, x + 33.0, cy + rh / 2.0, 160.0, sk.soft)
+        let _ = b.u.word_end(vein.SOFT, 12.5, if ctx > 0 { "${std.text.fmt_f64_fixed(r.1.to_f64() * 100.0 / all, 1)}%" } else { "" }, x + w - 16.0, cy + rh / 2.0, sk.ink)
+        let _ = b.u.word_end(vein.SOFT, 12.5, few(r.1), x + w - 70.0, cy + rh / 2.0, sk.faint)
+        cy += rh
+    }
+    if fast {
+        b.u.l.rect(x + 16.0, cy + 5.0, w - 32.0, 1.0, sk.line)
+        cy += 10.0
+        for r in [("Reading speed", rs * 1000.0 / rm), ("Writing speed", ws * 1000.0 / wm)] { let _ = b.u.word(vein.SOFT, 12.5, r.0, x + 16.0, cy + rh / 2.0, 180.0, sk.soft); let _ = b.u.word_end(vein.SOFT, 12.5, "${std.text.fmt_f64_fixed(r.1, if r.1 < 100.0 { 1 } else { 0 })} tokens/s", x + w - 16.0, cy + rh / 2.0, sk.ink); cy += rh }
+    }
+    b.u.l.rect(x + 16.0, cy + 5.0, w - 32.0, 1.0, sk.line)
+    cy += 10.0
+    let _ = b.u.valve("Make room at ${atrium.app.pref(b.app, "ai_fold_at")}% by itself", x + 16.0, cy, w - 32.0, auto, ai_msg("auto-fold", id))
+    cy += if b.app.touch { 50.0 } else { 36.0 }
+    if can { let _ = b.u.words("Put the talk into fewer words now", x + 16.0, cy, false, ai_msg("fold", id)) }
+}
+
+priv fn models_panel(mut b: Body, id: str, x: f32, bottom: f32, w: f32) {
+    let sk = b.u.s
+    let claude = atrium.ai.is_claude(b.app)
+    let rh: f32 = if b.app.touch { 46.0 } else { 34.0 }
+    let q = if b.u.input is .Some(n) && n.key == "findmodel" { std.text.lower(n.text.trim()) } else { "" }
+    // Favourites first, then as the server has them.
+    let fav = atrium.app.pref(b.app, "ai_fav").split("\n")
+    let v: Vec<atrium.llama.Model> = []
+    for pass in [true, false] { for m in b.ai.models { if (fav.find_index({ f => f == m.id }) is .Some(_)) == pass && (q.is_empty() || std.text.lower("${m.id} ${m.name}").contains(q)) { v.push(m.clone()) } } }
+    if v.len() == 0 && claude && q.is_empty() { for m in ["claude-fable-5-2", "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"] { v.push(atrium.llama.Model { id: m.clone(), name: model_name(m), sees: true, hears: false, state: .Loaded, part: 0.0, ctx: 0 }) } }
+    let think = atrium.ai.thinks(b)
+    let field: f32 = if b.ai.models.len() > 5 || !q.is_empty() { if b.app.touch { 48.0 } else { 40.0 } } else { 0.0 }
+    let foot = (if think { rh + 36.0 } else { 0.0 }) + rh + 16.0
+    let list = std.f32.min(std.num.max(v.len(), 1).to_f32() * rh, std.f32.max(bottom - foot - field - 40.0, rh * 2.0))
+    let h = field + list + foot + 14.0
+    let y = std.f32.max(bottom - h - 4.0, 8.0)
+    atrium.view.sheet(mut b.u, x, y, w, h, 12.0)
+    let cy = y + 6.0
+    if field > 0.0 {
+        let s = atrium.ui.slot("findmodel", "", "Search models")
+        s.escape = ai_msg("shut", id)
+        b.u.l.round(x + 8.0, cy + 2.0, w - 16.0, field - 8.0, 8.0, sk.bg)
+        b.u.l.ring(x + 8.0, cy + 2.0, w - 16.0, field - 8.0, 8.0, 1.0, sk.line)
+        b.u.icon("search", x + 18.0, cy + field / 2.0 - 9.0, 14.0, sk.soft)
+        b.u.field(move s, x + 40.0, cy + 3.0, w - 60.0, field - 10.0)
+        cy += field
+    }
+    let at = b.u.open("models", x, cy, w, list)
+    let ry = cy - at
+    let now = atrium.ai.model(b.app)
+    if v.len() == 0 { let _ = b.u.para(vein.SOFT, 12.5, if !b.ai.models_why.is_empty() { b.ai.models_why.clone() } else if b.ai.small.len() > 0 { "Asking the server…" } else if !q.is_empty() { "No model has that name." } else { "The server has no models." }, x + 16.0, ry + 8.0, w - 32.0, sk.soft) }
+    for m in v {
+        if ry + rh < cy - 10.0 || ry > cy + list + 10.0 { ry += rh; continue }
+        let hot = b.u.tap(x + 6.0, ry, w - 12.0, rh, ai_msg("model", "$id|${m.id}"))
+        b.u.tip_as(m.id.clone())
+        let on = m.id == now
+        if hot || on { b.u.l.round(x + 6.0, ry, w - 12.0, rh, 8.0, b.u.lit(on, hot)) }
+        let right = x + w - 14.0
+        let bs = rh - 6.0
+        let show = b.app.touch || (b.u.over && b.u.px >= x && b.u.px < x + w && b.u.py >= ry && b.u.py < ry + rh)
+        if b.ai.router && show && !(m.state is .Loading) {
+            let up = m.state is .Loaded | .Sleeping
+            b.u.button("power", if up { "Take out of memory" } else { "Load into memory" }, right - bs, ry + 3.0, bs, up, ai_msg(if up { "unload" } else { "load" }, "$id|${m.id}"))
+            right -= bs
+        } else if b.ai.router {
+            if m.state is .Loading { let _ = b.u.word_end(vein.SOFT, 11.5, "${(m.part * 100.0).to_i64()}%", right - 16.0, ry + rh / 2.0, sk.soft) }
+            state_dot(mut b, m.id, right - 5.0, ry + rh / 2.0)
+            right -= if m.state is .Loading { 50.0 } else { 16.0 }
+        }
+        let loved = fav.find_index({ f => f == m.id }) is .Some(_)
+        if show { b.u.button("star", if loved { "No favourite any more" } else { "Keep at the top" }, right - bs, ry + 3.0, bs, loved, ai_msg("fav", "$id|${m.id}")); right -= bs } else if loved { b.u.icon("star", right - 14.0, ry + rh / 2.0 - 6.0, 12.0, sk.art); right -= 18.0 }
+        if m.hears { b.u.icon("mic", right - 15.0, ry + rh / 2.0 - 6.5, 13.0, sk.faint); right -= 19.0 }
+        if m.sees && !atrium.ai.is_far(b.app) { b.u.icon("eye", right - 15.0, ry + rh / 2.0 - 6.5, 13.0, sk.faint); right -= 19.0 }
+        let _ = model_badge(mut b, m.id, x + 16.0, ry + rh / 2.0, right - x - 24.0, 13.5, if on || m.state is .Loaded { sk.ink } else { sk.soft })
+        ry += rh
+    }
+    b.u.close("models", v.len().to_f32() * rh)
+    cy += list + 6.0
+    b.u.l.rect(x + 12.0, cy, w - 24.0, 1.0, sk.line)
+    cy += 4.0
+    if think {
+        b.u.icon("bulb", x + 16.0, cy + rh / 2.0 - 7.5, 15.0, sk.soft)
+        let _ = b.u.word(vein.SOFT_BOLD, 13.0, "Thinking", x + 38.0, cy + rh / 2.0, 120.0, sk.ink)
+        cy += rh
+        let t = atrium.app.pref(b.app, "ai_think")
+        // Gemini knows three levels, and always thinks a little.
+        let levels: Vec<(str, str)> = if atrium.ai.is_gemini(b.app) { [("", "Default"), ("low", "Low"), ("medium", "Medium"), ("high", "High")] } else { [("", "Default"), ("off", "Off"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("max", "Max")] }
+        let sw = (w - 24.0) / levels.len().to_f32()
+        let sh: f32 = 26.0
+        for k in 0..levels.len() {
+            let o = levels[k].clone()
+            let bx = x + 12.0 + k.to_f32() * sw
+            let hot = b.u.tap(bx, cy, sw - 3.0, sh, ai_msg("think", "$id|${o.0}"))
+            b.u.l.round(bx, cy, sw - 3.0, sh, 7.0, if t == o.0 { sk.art } else if hot { sk.lift } else { sk.bg })
+            b.u.word_mid(vein.SOFT, 11.5, o.1, bx + (sw - 3.0) / 2.0, cy + sh / 2.0, if t == o.0 { sk.on_art } else { sk.soft })
+        }
+        cy += 36.0
+    }
+    // Who is asked at all.
+    let _ = b.u.choose([("Claude", claude, atrium.app.Msg.Set { key: "ai_kind", val: "claude" }), ("Gemini", atrium.ai.is_gemini(b.app), atrium.app.Msg.Set { key: "ai_kind", val: "gemini" }), ("Your server", !atrium.ai.is_far(b.app), atrium.app.Msg.Set { key: "ai_kind", val: "open" })], x + w - 12.0, cy + 4.0)
+    b.u.button("again", "Ask for the models again", x + 10.0, cy + 2.0, rh - 4.0, false, ai_msg("check", id))
+}
+
+// ── A tool that asks first ──────────────────────────────────────────────────────────────────
+
+priv fn asks_card(mut b: Body, id: str, k: u64, w0: atrium.ai.Wait, x: f32, y: f32, w: f32) -> f32 {
+    let sk = b.u.s
+    let of = atrium.ai.kin_name(b, w0.of)
+    let args = if w0.args.len() > 700 { "${w0.args[0..std.text.floor_char_boundary(w0.args, 700)]}…" } else { w0.args.clone() }
+    let title = if w0.of.is_empty() && w0.real.starts_with("fetch_") { "Fetch a picture from this address?" } else { "Use ${w0.real} of $of?" }
+    let bh: f32 = if b.app.touch { 42.0 } else { 34.0 }
+    let ah = if args.trim() == "{}" || args.is_empty() { 0.0 } else { b.u.para(vein.MONO, 11.5, args, -9000.0, 0.0, w - 40.0, sk.soft) + 8.0 }
+    let opts: Vec<(str, str, bool)> = if w0.of.is_empty() { [("Allow once", "once", true), ("Always allow", "always", false), ("Don't allow", "no", false)] } else { [("Allow once", "once", true), ("Always allow", "always", false), ("Allow all of $of", "all", false), ("Don't allow", "no", false)] }
+    // As many rows as the buttons need.
+    let bx = x + 16.0
+    let rows: f32 = 1.0
+    for o in opts { let bw = b.u.measure(vein.SOFT_BOLD, 13.5, o.0) + 30.0; if bx + bw > x + w - 10.0 && bx > x + 16.0 { bx = x + 16.0; rows += 1.0 }; bx += bw + 8.0 }
+    let h = 40.0 + ah + rows * (bh + 8.0) + 6.0
+    b.u.l.round(x, y, w, h, 12.0, sk.side)
+    b.u.l.ring(x, y, w, h, 12.0, 1.0, sk.art)
+    b.u.icon("shield", x + 14.0, y + 12.0, 16.0, sk.art)
+    let _ = b.u.word(vein.SOFT_BOLD, 14.0, title, x + 38.0, y + 20.0, w - 50.0, sk.ink)
+    if ah > 0.0 { let _ = b.u.para(vein.MONO, 11.5, args, x + 16.0, y + 38.0, w - 40.0, sk.soft) }
+    bx = x + 16.0
+    let by = y + 38.0 + ah
+    for o in opts {
+        let bw = b.u.measure(vein.SOFT_BOLD, 13.5, o.0) + 30.0
+        if bx + bw > x + w - 10.0 && bx > x + 16.0 { bx = x + 16.0; by += bh + 8.0 }
+        bx += b.u.words(o.0, bx, by, o.2, ai_msg("decide", "$id|$k|${o.1}")) + 8.0
+    }
+    h + 10.0
+}

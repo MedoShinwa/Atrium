@@ -1,0 +1,285 @@
+/// Assay: the full-text query language. Words must all appear; `"a phrase"`, `-not`, `OR`,
+/// `/regex/`, and the fields `path:` `file:` `tag:` `line:` `task:` `todo:` `done:` and
+/// `[property]` or `[property:value]` narrow it, as they do in Obsidian.
+namespace atrium.search
+
+@derive(Copy, Eq)
+pub enum What { Text, Path, File, Tag, Line, Task, Todo, Done, Prop, Regex }
+
+pub struct Term { what: What, text: str, key: str, not: bool, re: Option<regex.Matcher> }
+
+/// Any group may match; every term in a group must.
+pub struct Query { any: Vec<Vec<Term>>, bad: str }
+
+priv fn field(s: [u8], i: u64) -> (What, u64) {
+    if atrium.txt.starts_ci(s, i, b"path:") { return (.Path, 5) }
+    if atrium.txt.starts_ci(s, i, b"file:") { return (.File, 5) }
+    if atrium.txt.starts_ci(s, i, b"tag:") { return (.Tag, 4) }
+    if atrium.txt.starts_ci(s, i, b"line:") { return (.Line, 5) }
+    if atrium.txt.starts_ci(s, i, b"task-todo:") { return (.Todo, 10) }
+    if atrium.txt.starts_ci(s, i, b"task-done:") { return (.Done, 10) }
+    if atrium.txt.starts_ci(s, i, b"task:") { return (.Task, 5) }
+    if atrium.txt.starts_ci(s, i, b"todo:") { return (.Todo, 5) }
+    if atrium.txt.starts_ci(s, i, b"done:") { return (.Done, 5) }
+    (.Text, 0)
+}
+
+pub fn parse(q: str) -> Query {
+    let s: [u8] = q
+    let out = Query { any: [], bad: "" }
+    let all: Vec<Term> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if atrium.txt.is_space(s[i]) { i += 1; continue }
+        if atrium.txt.starts(s, i, b"OR") && (i + 2 >= s.len() || atrium.txt.is_space(s[i + 2])) && all.len() > 0 {
+            out.any.push(move all)
+            all = []
+            i += 2
+            continue
+        }
+        let not = false
+        if s[i] == '-' && i + 1 < s.len() && !atrium.txt.is_space(s[i + 1]) { not = true; i += 1 }
+        let (what, k) = field(s, i)
+        i += k
+        let text: str = ""
+        let key: str = ""
+        let re: Option<regex.Matcher> = .None
+        if i < s.len() && s[i] == '[' && what is .Text {
+            let e = atrium.txt.find(s, i, s.len(), ']')
+            let c = atrium.txt.find(s, i, e, ':')
+            what = .Prop
+            key = std.text.lower(atrium.txt.trimmed(s[i + 1..c]))
+            if c < e { text = std.text.lower(atrium.txt.trimmed(s[c + 1..e])) }
+            i = std.num.min(e + 1, s.len())
+        } else if i < s.len() && s[i] == '/' && what is .Text && atrium.txt.find(s, i + 1, s.len(), '/') < s.len() {
+            let e = i + 1
+            while e < s.len() && s[e] != '/' {
+                if s[e] == '\\' { e += 1 }
+                e += 1
+            }
+            e = std.num.min(e, s.len())
+            text = atrium.txt.lossy(s[i + 1..e])
+            what = .Regex
+            re = compile(text)
+            if re is .None { out.bad = "Assay can't read the pattern /$text/." }
+            i = std.num.min(e + 1, s.len())
+        } else if i < s.len() && (s[i] == '"' || s[i] == '(') {
+            let close: u8 = if s[i] == '"' { '"' } else { ')' }
+            let e = atrium.txt.find(s, i + 1, s.len(), close)
+            text = atrium.txt.lossy(s[i + 1..e])
+            i = std.num.min(e + 1, s.len())
+        } else {
+            let e = i
+            while e < s.len() && !atrium.txt.is_space(s[e]) { e += 1 }
+            text = atrium.txt.lossy(s[i..e])
+            i = e
+        }
+        if what is .Tag && text.starts_with("#") { text = text[1..text.len()].clone() }
+        let bare = what is .Prop | .Task | .Todo | .Done
+        if !text.is_empty() || bare { all.push(Term { what, text, key, not, re }) }
+    }
+    if all.len() > 0 { out.any.push(move all) }
+    out
+}
+
+pub fn compile(pat: str) -> Option<regex.Matcher> {
+    try { Option.Some(regex.Matcher.compile("(?i)$pat", regex.CompileOptions {})?) } catch { regex.Refused { .. } => Option.None }
+}
+
+pub struct Hit { line: u64, text: str, marks: Vec<atrium.txt.Span> }
+pub struct Found { file: u64, hits: Vec<Hit>, count: u64 }
+
+/// Files that match, best first is left to the caller; at most `limit`.
+pub fn run(ix: atrium.index.Index, q: Query, limit: u64) -> Vec<Found> {
+    let out: Vec<Found> = []
+    if q.any.len() == 0 || !q.bad.is_empty() { return out }
+    for i in 0..ix.files.len() {
+        if !ix.files[i].alive { continue }
+        for all in q.any {
+            let spots: Vec<atrium.txt.Span> = []
+            if file_ok(ix.files[i], all, mut spots) {
+                out.push(gather(ix.files[i], i, move spots))
+                break
+            }
+        }
+        if out.len() >= limit { break }
+    }
+    out
+}
+
+const PER_FILE: u64 = 400
+
+priv fn file_ok(f: atrium.index.File, all: Vec<Term>, mut spots: Vec<atrium.txt.Span>) -> bool {
+    for t in all {
+        let ok = term_ok(f, t, mut spots)
+        if ok == t.not { return false }
+    }
+    true
+}
+
+priv fn term_ok(f: atrium.index.File, t: Term, mut spots: Vec<atrium.txt.Span>) -> bool {
+    match t.what {
+        .Path => has(f.path, t.text),
+        .File => has(atrium.txt.base(f.path), t.text),
+        .Tag => {
+            let want = std.text.lower(t.text)
+            for g in f.meta.tags {
+                let have = std.text.lower(g.name)
+                if have == want || have.starts_with("$want/") { return true }
+            }
+            false
+        },
+        .Prop => {
+            for p in f.meta.props {
+                if std.text.lower(p.key) == t.key {
+                    if t.text.is_empty() { return true }
+                    for v in p.vals { if std.text.lower(v).contains(t.text) { return true } }
+                }
+            }
+            false
+        },
+        .Text => {
+            let any = marks(f.text, t.text, mut spots)
+            any || has(f.path, t.text)
+        },
+        .Regex => {
+            let from: u64 = 0
+            let any = false
+            let s: [u8] = f.text
+            if t.re is .Some(m) {
+                while spots.len() < PER_FILE {
+                    let .Some(sp) = m.find_bytes_at(s, from) else { break }
+                    if sp.hi > sp.lo { spots.push(atrium.txt.Span { a: sp.lo, b: sp.hi }) }
+                    any = true
+                    from = std.num.max(sp.hi, sp.lo + 1)
+                    if from > s.len() { break }
+                }
+            }
+            any
+        },
+        .Line => {
+            let words = t.text.split(" ")
+            by_line(f, mut spots, { l => {
+                for w in words { if !w.is_empty() && !has(l, w) { return false } }
+                true
+            } })
+        },
+        .Task | .Todo | .Done => {
+            let kind = t.what
+            by_line(f, mut spots, { l => {
+                let b: [u8] = l
+                let p = atrium.scan.strip(b)
+                let .Some(m) = atrium.md.marker_at(b, p) else { return false }
+                let .Some(c) = atrium.md.task_at(b, m.body) else { return false }
+                if kind is .Todo && c != ' ' { return false }
+                if kind is .Done && c == ' ' { return false }
+                has(l, t.text)
+            } })
+        },
+    }
+}
+
+priv fn has(s: str, w: str) -> bool {
+    if w.is_empty() { return true }
+    try { let _ = std.text.find_fold_from(s, w, 0)?; true } catch { NotFound { .. } => false }
+}
+
+priv fn marks(s: str, w: str, mut spots: Vec<atrium.txt.Span>) -> bool {
+    let at: u64 = 0
+    let any = false
+    while spots.len() < PER_FILE {
+        let k = std.text.find_fold_from(s, w, at) catch { NotFound { .. } => break }
+        any = true
+        // A folded match can differ in length from the word; the mark stays on whole characters.
+        let e = std.text.floor_char_boundary(s, std.num.min(k + w.len(), s.len()))
+        spots.push(atrium.txt.Span { a: k, b: std.num.max(e, k) })
+        at = std.num.max(e, k + 1)
+        while at < s.len() && !s.is_char_boundary(at) { at += 1 }
+        if at >= s.len() { break }
+    }
+    any
+}
+
+priv fn by_line(f: atrium.index.File, mut spots: Vec<atrium.txt.Span>, ok: str -> bool) -> bool {
+    let s: [u8] = f.text
+    let any = false
+    for sp in atrium.txt.lines(s) {
+        if spots.len() >= PER_FILE { break }
+        if ok(atrium.txt.lossy(s[sp.a..sp.b])) {
+            any = true
+            spots.push(sp)
+        }
+    }
+    any
+}
+
+/// Groups matches by line and trims long lines around the first one.
+priv fn gather(f: atrium.index.File, i: u64, move spots: Vec<atrium.txt.Span>) -> Found {
+    let out = Found { file: i, hits: [], count: spots.len() }
+    if spots.len() == 0 { return out }
+    spots.sort_by { a, b => a.a.cmp(b.a) }
+    let s: [u8] = f.text
+    let line: u64 = 0
+    let from: u64 = 0
+    let end = atrium.txt.find(s, 0, s.len(), '\n')
+    let k: u64 = 0
+    while k < spots.len() && out.hits.len() < 60 {
+        while spots[k].a > end && end < s.len() {
+            line += 1
+            from = end + 1
+            end = atrium.txt.find(s, from, s.len(), '\n')
+        }
+        let a = from
+        while a < end && atrium.txt.is_space(s[a]) { a += 1 }
+        if spots[k].a > a + 60 {
+            a = std.text.floor_char_boundary(f.text, spots[k].a - 40)
+            while a < spots[k].a && !atrium.txt.is_space(s[a]) { a += 1 }
+        }
+        let b = std.text.floor_char_boundary(f.text, std.num.min(end, a + 240))
+        let h = Hit { line, text: atrium.txt.lossy(s[a..std.num.max(a, b)]), marks: [] }
+        while k < spots.len() && spots[k].a <= end {
+            if spots[k].a >= a && spots[k].a < b {
+                h.marks.push(atrium.txt.Span { a: spots[k].a - a, b: std.num.min(spots[k].b, b) - a })
+            }
+            k += 1
+        }
+        out.hits.push(move h)
+    }
+    out
+}
+
+fn ask(q: str) -> str {
+    let ix = atrium.index.Index.new()
+    let _ = atrium.index.put(mut ix, "a/One.md", "---\nmood: calm\n---\nred Cells here\n- [ ] draw blood #lab/x\nred again", 1.0, 1.0, 1)
+    let _ = atrium.index.put(mut ix, "b/Two.md", "white cells\n- [x] blood drawn", 1.0, 1.0, 1)
+    let _ = atrium.index.put(mut ix, "b/pic.png", "", 1.0, 1.0, 1)
+    let r = run(ix, parse(q), 50)
+    let o: str = ""
+    for f in r { o.push(atrium.txt.stem(ix.files[f.file].path)); o.push("${f.count}/${f.hits.len()} ") }
+    o
+}
+
+test "words, phrases, not and or" {
+    assert ask("red") == "One2/2 " && ask("cells") == "One1/1 Two1/1 " && ask("cells -white") == "One1/1 "
+    assert ask("\"red again\"") == "One1/1 " && ask("white OR again") == "One1/1 Two1/1 " && ask("red white") == ""
+    assert ask("pic") == "pic0/0 " && ask("") == ""
+}
+
+test "fields" {
+    assert ask("path:b/ cells") == "Two1/1 " && ask("file:one") == "One0/0 " && ask("tag:#lab") == "One0/0 " && ask("tag:la") == ""
+    assert ask("todo:blood") == "One1/1 " && ask("task-done:") == "Two1/1 " && ask("task:") == "One1/1 Two1/1 "
+    assert ask("[mood]") == "One0/0 " && ask("[mood:CALM]") == "One0/0 " && ask("[mood:sad]") == "" && ask("line:(red here)") == "One1/1 "
+}
+
+test "patterns" {
+    assert ask("/r.d/") == "One2/2 " && ask("/^white/") == "Two1/1 " && ask("/(/") == ""
+    assert !parse("/(/").bad.is_empty()
+}
+
+test "marks sit on the words" {
+    let ix = atrium.index.Index.new()
+    let _ = atrium.index.put(mut ix, "x.md", "\n  éé Blood and blood", 1.0, 1.0, 1)
+    let r = run(ix, parse("blood"), 5)
+    let h = r[0].hits[0]
+    assert h.line == 1 && h.text == "éé Blood and blood" && h.marks.len() == 2 && h.text[h.marks[0].a..h.marks[0].b] == "Blood"
+}

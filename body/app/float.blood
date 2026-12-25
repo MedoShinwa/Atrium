@@ -1,0 +1,636 @@
+/// Whatever lies above the page or stands in for it: the welcome, menus, the palette, dialogs,
+/// Vitals, and drips.
+namespace atrium.view
+
+// ── Before a corpus is open ─────────────────────────────────────────────────────────────────
+
+pub fn welcome(a: atrium.app.App, mut u: atrium.ui.Ui) {
+    let top = bar_h(u)
+    let (ink, soft, faint) = (u.s.ink, u.s.soft, u.s.faint)
+    let wide = u.w > 760.0
+    let w = std.f32.min(u.w - 48.0, 460.0)
+    let x = if wide { std.f32.max((u.w - 740.0) / 2.0, 30.0) + 280.0 } else { 24.0 }
+    let at = u.open("welcome", 0.0, top, u.w, u.h - top)
+    let y = std.f32.max(top + 30.0, if wide { u.h * 0.24 } else { top + 24.0 }) - at
+    let y0 = y
+    let _ = u.word(vein.SOFT_HEAVY, 46.0, "Atrium", x - 2.0, y + 26.0, w, ink)
+    y += 64.0
+    y += u.para(vein.SOFT, 16.0, u.say("Where everything flows together. Atrium works on a folder of Markdown files, so an Obsidian vault opens as it is."), x, y, w, soft) + 22.0
+    let bx = x
+    for b in [("Open a folder", true, "open"), ("Start an empty corpus", false, "new"), ("Try the sample corpus", false, "sample")] {
+        let bw = u.measure(vein.SOFT_BOLD, 13.5, u.say(b.0)) + 30.0
+        if bx + bw > x + w + 8.0 && bx > x { bx = x; y += if u.touch { 50.0 } else { 42.0 } }
+        bx += u.words(b.0, bx, y, b.1, .Pick(b.2.clone())) + 8.0
+    }
+    y += 62.0
+    if a.recents.len() > 0 {
+        let _ = u.word(vein.SOFT_BOLD, 14.0, "Opened before", x, y, w, ink)
+        y += 18.0
+        for r in a.recents {
+            let hot = u.tap(x - 10.0, y, w - 20.0, 46.0, .OpenCorpus(r.path.clone()))
+            u.l.round(x - 10.0, y, w + 14.0, 46.0, 8.0, u.lit(false, hot))
+            let _ = u.word(vein.SOFT_BOLD, 14.0, r.name, x, y + 15.0, w - 40.0, ink)
+            let _ = u.word(vein.SOFT, 12.0, r.path, x, y + 33.0, w - 40.0, faint)
+            u.button("x", "Forget ${r.name}. The folder stays where it is.", x + w - 34.0, y + 8.0, 30.0, false, .Forget(r.path.clone()))
+            y += 48.0
+        }
+    }
+    u.close("welcome", y + at - top + 30.0)
+    u.quiet.push((x - 6.0, y0 - 6.0, w, y - y0 - 14.0))
+}
+
+/// Where the big heart of the welcome and loading screens sits: x, y, height.
+pub fn big_heart(a: atrium.app.App, u: atrium.ui.Ui) -> (f32, f32, f32) {
+    if a.stage is .Loading { return (u.w / 2.0 - 60.0, u.h / 2.0 - 104.0, 120.0) }
+    if u.w <= 760.0 { return (0.0, 0.0, 0.0) }
+    (std.f32.max((u.w - 740.0) / 2.0, 30.0) + 26.0, std.f32.max(bar_h(u) + 30.0, u.h * 0.24) - 2.0, 190.0)
+}
+
+pub fn loading(a: atrium.app.App, mut u: atrium.ui.Ui) {
+    let n = a.ix.files.len()
+    let of = if a.total > 0 { " of ${atrium.txt.group(a.total)}" } else { "" }
+    let soft = u.s.soft
+    u.word_mid(vein.SOFT, 15.0, "Reading ${a.name}: ${atrium.txt.group(n)}$of", u.w / 2.0, u.h / 2.0 + 62.0, soft)
+    let t = if a.total > 0 { std.f32.min(n.to_f32() / a.total.to_f32(), 1.0) } else { 0.0 }
+    u.l.round(u.w / 2.0 - 110.0, u.h / 2.0 + 84.0, 220.0, 4.0, 2.0, u.s.line)
+    u.l.round(u.w / 2.0 - 110.0, u.h / 2.0 + 84.0, 220.0 * t, 4.0, 2.0, u.s.art)
+}
+
+/// An empty tab.
+pub fn blank(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, h: f32) {
+    let cw = std.f32.min(w - 40.0, 420.0)
+    let cx = x + (w - cw) / 2.0
+    let n = std.num.min(a.recent_open.len(), 5)
+    let cy = y + std.f32.max((h - 170.0 - n.to_f32() * 36.0) / 2.6, 20.0)
+    let top = cy
+    let (ink, soft, faint) = (u.s.ink, u.s.soft, u.s.faint)
+    let _ = u.word(vein.SOFT_HEAVY, 24.0, u.say("Nothing under the lens"), cx, cy + 14.0, cw, ink)
+    cy += 46.0
+    let bx = cx
+    for b in [("Find a cell", true, atrium.app.Msg.Finder), ("New cell", false, atrium.app.Msg.NewCell(atrium.app.new_dir(a, ""))), ("Today's draw", false, atrium.app.Msg.Daily)] {
+        let bw = u.measure(vein.SOFT_BOLD, 13.5, u.say(b.0)) + 30.0
+        if bx + bw > cx + cw + 8.0 && bx > cx { bx = cx; cy += 44.0 }
+        bx += u.words(b.0, bx, cy, b.1, b.2.clone()) + 8.0
+    }
+    cy += 62.0
+    let k: u64 = 0
+    for p in a.recent_open {
+        if k >= 5 { break }
+        let .Some(i) = atrium.index.find(a.ix, p) else { continue }
+        k += 1
+        let hot = u.tap(cx - 10.0, cy, cw + 20.0, 34.0, .Open { path: p.clone(), how: atrium.app.HERE })
+        u.l.round(cx - 10.0, cy, cw + 20.0, 34.0, 7.0, u.lit(false, hot))
+        u.icon(atrium.app.icon_of(p), cx, cy + 9.0, 16.0, soft)
+        let _ = u.word(vein.SOFT, 14.0, atrium.index.title(a.ix, i), cx + 26.0, cy + 17.0, cw - 130.0, ink)
+        let _ = u.word_end(vein.SOFT, 12.0, atrium.clock.ago(a.now, a.ix.files[i].mtime), cx + cw, cy + 17.0, faint)
+        cy += 36.0
+    }
+    u.quiet.push((cx - 8.0, top - 6.0, cw + 16.0, cy - top - (if k == 0 { 18.0 } else { 0.0 })))
+}
+
+// ── Floating things ─────────────────────────────────────────────────────────────────────────
+
+priv fn veil(mut u: atrium.ui.Ui, a: u32) {
+    let h = u.h
+    let w = u.w
+    u.l.rect(0.0, 0.0, w, h, a << 24)
+    let _ = u.tap(0.0, 0.0, w, h, .Dismiss)
+}
+
+/// A raised sheet with a hairline and a soft edge below it.
+pub fn sheet(mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    let dark: u32 = if u.s.dark { 0x30000000 } else { 0x16200008 }
+    u.l.round(x - 5.0, y + 1.0, w + 10.0, h + 9.0, r + 5.0, dark)
+    u.l.round(x - 2.0, y + 1.0, w + 4.0, h + 4.0, r + 2.0, dark)
+    u.l.round(x, y, w, h, r, u.s.side)
+    u.l.ring(x, y, w, h, r, 1.0, u.s.line)
+    let _ = u.zone(x, y, w, h, .Block)
+}
+
+pub fn overlays(a: atrium.app.App, mut u: atrium.ui.Ui) {
+    if a.modal is .Some(m) { u.layer = 1; modal(a, mut u, m) }
+    if a.pal is .Some(p) { u.layer = 2; palette(mut u, p) }
+    if a.menu is .Some(m) { u.layer = 3; menu(mut u, m) }
+    drips(a, mut u)
+}
+
+priv fn menu(mut u: atrium.ui.Ui, m: atrium.app.Menu) {
+    let _ = u.tap(0.0, 0.0, u.w, u.h, .Dismiss)
+    u.menu(.Dismiss)
+    let rh: f32 = if u.touch { 44.0 } else { 29.0 }
+    let w: f32 = 180.0
+    for i in m.items { w = std.f32.max(w, u.measure(vein.SOFT, 13.5, u.say(i.label)) + 62.0) }
+    w = std.f32.min(std.f32.min(w, 320.0), u.w - 16.0)
+    let th: f32 = if m.title.is_empty() { 0.0 } else { 27.0 }
+    let h = th + 12.0
+    for i in m.items { h += rh; if i.line { h += 9.0 } }
+    let x = vein.within32(m.x.to_f32(), 8.0, std.f32.max(u.w - w - 8.0, 8.0))
+    let y = vein.within32(m.y.to_f32(), 8.0, std.f32.max(u.h - h - 8.0, 8.0))
+    if h > u.h - 16.0 { h = u.h - 16.0 }
+    sheet(mut u, x, y, w, h, 10.0)
+    let at = u.open("menu", x, y, w, h)
+    let cy = y + 6.0 - at
+    let (ink, soft, art, line) = (u.s.ink, u.s.soft, u.s.art, u.s.line)
+    if th > 0.0 { let _ = u.word(vein.SOFT, 12.0, m.title, x + 14.0, cy + 11.0, w - 28.0, soft); cy += th }
+    for i in m.items {
+        if i.line { u.l.rect(x + 10.0, cy + 4.0, w - 20.0, 1.0, line); cy += 9.0 }
+        let hot = u.tap(x + 5.0, cy, w - 10.0, rh, i.msg.clone())
+        if hot { u.l.round(x + 5.0, cy, w - 10.0, rh, 6.0, if i.danger { art } else { u.s.lift }) }
+        let c = if i.danger { if hot { u.s.on_art } else { art } } else { ink }
+        if i.icon.is_empty() { if i.on { u.l.cell(x + 21.0, cy + rh / 2.0, 4.5, 0.0, art) } } else { u.icon(i.icon, x + 13.0, cy + rh / 2.0 - 8.0, 16.0, if i.on || i.danger { c } else { soft }) }
+        let _ = u.word(if i.on { vein.SOFT_BOLD } else { vein.SOFT }, 13.5, u.say(i.label), x + 38.0, cy + rh / 2.0, w - 50.0, c)
+        cy += rh
+    }
+    u.close("menu", h)
+}
+
+priv fn palette(mut u: atrium.ui.Ui, p: atrium.app.Palette) {
+    veil(mut u, 0x50)
+    let (hint, ic): (str, str) = match p.kind {
+        .Reflex => ("Run a command", "reflex"),
+        .Finder => ("Find or create a cell", "finder"),
+        .Folder(f) => (if u.plain { "Move ${atrium.txt.stem(f)} to which folder?" } else { "Move ${atrium.txt.stem(f)} to which vessel?" }, "vessel"),
+        .Stem => ("Insert a template", "stem"),
+        .Marker => ("Find a marker", "marker"),
+        .HandDir(_) => ("Handwritten notes go in which vessel?", "vessel"),
+        .HandPdf => ("Which PDF gets the page?", "film"),
+        .Pin => ("Which file should it read?", "clip"),
+        .Talks => ("Find a talk", "cyborg"),
+    }
+    hint = u.say(hint)
+    let rh: f32 = if u.touch { 46.0 } else { 34.0 }
+    let w = std.f32.min(u.w - 24.0, 600.0)
+    let x = (u.w - w) / 2.0
+    let y = std.f32.min(u.h * 0.12, 90.0) + 10.0
+    let fh: f32 = 50.0
+    let n = p.list.len()
+    let lh = std.f32.min(std.f32.max(n.to_f32() * rh + 14.0, 48.0), std.f32.min(u.h - y - fh - 24.0, 440.0))
+    sheet(mut u, x, y, w, fh + lh, 12.0)
+    let (ink, soft, faint, art) = (u.s.ink, u.s.soft, u.s.faint, u.s.art)
+    u.icon(ic, x + 17.0, y + fh / 2.0 - 9.0, 18.0, art)
+    let s = atrium.ui.slot("palette", p.q, hint)
+    s.size = 16.0
+    s.input = .PalType
+    s.escape = .Dismiss
+    u.field(move s, x + 48.0, y + 4.0, w - 64.0, fh - 8.0)
+    u.l.rect(x + 1.0, y + fh, w - 2.0, 1.0, u.s.line)
+    // Keep the chosen row in sight.
+    let i = u.scroll_of("palette")
+    let want = p.at.to_f32() * rh
+    if want < u.scrolls[i].at { u.scrolls[i].at = want }
+    if want + rh + 10.0 > u.scrolls[i].at + lh { u.scrolls[i].at = want + rh + 10.0 - lh; u.scrolls[i].all = std.f32.max(u.scrolls[i].all, n.to_f32() * rh + 10.0) }
+    let at = u.open("palette", x, y + fh + 1.0, w, lh - 2.0)
+    if n == 0 { let _ = u.word(vein.SOFT, 14.0, u.say(match p.kind { .Stem => "No stem cells yet. Any cell in the Stem cells vessel becomes a template.", _ => "Nothing matches." }), x + 18.0, y + fh + 23.0, w - 30.0, soft) }
+    for k in 0..n {
+        let ry = y + fh + 6.0 + k.to_f32() * rh - at
+        if ry + rh < y + fh || ry > y + fh + lh { continue }
+        let c = p.list[k]
+        let hot = u.tap(x + 6.0, ry, w - 12.0, rh, .PalPick(k))
+        if k == p.at || hot { u.l.round(x + 6.0, ry, w - 12.0, rh, 7.0, if k == p.at { u.s.lift } else { u.lit(false, true) }) }
+        u.icon(c.icon, x + 17.0, ry + rh / 2.0 - 8.0, 16.0, if k == p.at { art } else { soft })
+        let kw: f32 = 0.0
+        if !c.key.is_empty() && !u.touch { kw = u.word_end(vein.SOFT, 11.5, c.key, x + w - 18.0, ry + rh / 2.0, faint) + 14.0 }
+        let tw = u.measure(vein.SOFT, 14.0, c.text)
+        let room = w - 72.0 - kw
+        let h = u.marked(14.0, c.text, runs(c.text, c.marks), x + 46.0, ry + rh / 2.0 - 10.0, room, ink, art, 1)
+        let _ = h
+        if !c.note.is_empty() && tw + 30.0 < room { let _ = u.word(vein.SOFT, 12.0, c.note, x + 56.0 + tw, ry + rh / 2.0, room - tw - 10.0, faint) }
+    }
+    u.close("palette", n.to_f32() * rh + 10.0)
+}
+
+/// Single matched bytes joined into runs on character boundaries.
+priv fn runs(t: str, m: Vec<u64>) -> Vec<atrium.txt.Span> {
+    let b: [u8] = t
+    let out: Vec<atrium.txt.Span> = []
+    for i in m {
+        if i >= b.len() || (b[i] >= 128 && b[i] < 192) { continue }
+        let e = i + 1
+        while e < b.len() && b[e] >= 128 && b[e] < 192 { e += 1 }
+        let n = out.len()
+        if n > 0 && out[n - 1].b == i { out[n - 1].b = e } else { out.push(atrium.txt.Span { a: i, b: e }) }
+    }
+    out
+}
+
+priv fn drips(a: atrium.app.App, mut u: atrium.ui.Ui) {
+    // In a talk they stay clear of the writing and the line under it.
+    let talk = atrium.app.tab_of(a) is .Some(t) && t.at is .Chat(_)
+    let y = u.h - status_h(u) - 14.0 - (if u.touch { 52.0 } else { 0.0 }) - (if talk { if u.touch { 116.0 } else { 92.0 } } else { 0.0 })
+    let k = a.drips.len()
+    while k > 0 {
+        k -= 1
+        let d = a.drips[k]
+        let act = d.act is .Some(_)
+        let aw: f32 = if act { u.measure(vein.SOFT_BOLD, 12.0, d.label) + 32.0 } else { 0.0 }
+        let most = std.f32.min(u.w - 32.0, 460.0)
+        let t = vein.lay(mut u.f, d.text, [vein.Span.text(0, d.text.len(), vein.Sty.new(vein.SOFT, 13.5, u.s.ink))], vein.How { lead: 1.4, ..vein.How.new(most - 82.0 - aw) })
+        let w = std.f32.min(t.w + 82.0 + aw, most)
+        let h = t.h + 20.0
+        y -= h + 8.0
+        let x = u.w - w - 16.0
+        sheet(mut u, x, y, w, h, 12.0)
+        u.icon("drop", x + 13.0, y + h / 2.0 - 8.0, 16.0, if d.bad { u.s.warn } else { u.s.art })
+        u.l.text(t, x + 39.0, y + 10.0)
+        if act { let _ = u.small(d.label, x + w - 38.0, y + (h - (if u.touch { 34.0 } else { 24.0 })) / 2.0, .DripAct(d.id)) }
+        u.button("x", "Dismiss", x + w - 34.0, y + h / 2.0 - 14.0, 28.0, false, .DripGone(d.id))
+    }
+}
+
+pub fn tooltip(mut u: atrium.ui.Ui, t: str, z: (f32, f32, f32, f32)) {
+    let w = std.f32.min(u.measure(vein.SOFT, 12.0, t) + 18.0, 320.0)
+    let x = vein.within32(z.0 + z.2 / 2.0 - w / 2.0, 6.0, std.f32.max(u.w - w - 6.0, 6.0))
+    let y = if z.1 + z.3 + 34.0 < u.h { z.1 + z.3 + 5.0 } else { z.1 - 31.0 }
+    if z.2 < 60.0 && z.0 < 60.0 { x = z.0 + z.2 + 6.0; y = z.1 + z.3 / 2.0 - 13.0 }
+    u.l.round(x, y, w, 26.0, 6.0, u.s.ink)
+    let c = u.s.bg
+    let _ = u.word(vein.SOFT, 12.0, t, x + 9.0, y + 13.0, w - 14.0, c)
+}
+
+// ── Dialogs ─────────────────────────────────────────────────────────────────────────────────
+
+priv fn modal_head(mut u: atrium.ui.Ui, title0: str, plain0: str, x: f32, y: f32, w: f32) -> f32 {
+    let (title, plain) = (u.say(title0), u.say(plain0))
+    let (ink, soft) = (u.s.ink, u.s.soft)
+    let _ = u.word(vein.SOFT_HEAVY, 19.0, title, x + 24.0, y + 30.0, w - 90.0, ink)
+    u.button("x", "Close", x + w - 46.0, y + 14.0, 32.0, false, .Dismiss)
+    if plain.is_empty() { return 56.0 }
+    52.0 + u.para(vein.SOFT, 13.5, plain, x + 24.0, y + 48.0, w - 60.0, soft) + 8.0
+}
+
+priv fn modal(a: atrium.app.App, mut u: atrium.ui.Ui, m: atrium.app.Modal) {
+    veil(mut u, 0x70)
+    let (ink, soft, art) = (u.s.ink, u.s.soft, u.s.art)
+    match m {
+        .Ask { title, text, yes, msg, .. } => {
+            let w = std.f32.min(u.w - 24.0, 430.0)
+            let t = vein.lay(mut u.f, text, [vein.Span.text(0, text.len(), vein.Sty.new(vein.SOFT, 14.0, soft))], vein.How.new(w - 48.0))
+            let h = t.h + 130.0
+            let x = (u.w - w) / 2.0
+            let y = std.f32.max((u.h - h) / 2.4, 10.0)
+            sheet(mut u, x, y, w, h, 14.0)
+            let _ = u.word(vein.SOFT_HEAVY, 19.0, title, x + 24.0, y + 32.0, w - 48.0, ink)
+            u.l.text(t, x + 24.0, y + 54.0)
+            let yw = u.measure(vein.SOFT_BOLD, 13.5, yes) + 30.0
+            let _ = u.words(yes, x + w - 24.0 - yw, y + h - 56.0, true, msg.clone())
+            let _ = u.words("Cancel", x + w - 24.0 - yw - 8.0 - u.measure(vein.SOFT_BOLD, 13.5, "Cancel") - 30.0, y + h - 56.0, false, .Dismiss)
+        },
+        .Spleen => {
+            let w = std.f32.min(u.w - 24.0, 560.0)
+            let h = std.f32.min(u.h - 40.0, 520.0)
+            let x = (u.w - w) / 2.0
+            let y = (u.h - h) / 2.4
+            sheet(mut u, x, y, w, h, 14.0)
+            let top = y + modal_head(mut u, "Spleen", "Deleted cells wait here, in the corpus's .trash folder.", x, y, w)
+            if a.trash.len() == 0 { let _ = u.word(vein.SOFT, 14.0, u.say("The Spleen is empty."), x + 24.0, top + 14.0, w - 48.0, soft); return }
+            let at = u.open("spleen", x + 12.0, top, w - 24.0, h - (top - y) - 66.0)
+            let cy = top - at
+            for t in a.trash {
+                u.icon(atrium.app.icon_of(t), x + 24.0, cy + 9.0, 16.0, soft)
+                let bw = u.small("Bring it back", x + w - 28.0, cy + 5.0, .Revive(t.clone()))
+                let _ = u.word(vein.SOFT, 13.5, t, x + 48.0, cy + 17.0, w - 90.0 - bw, ink)
+                cy += 34.0
+            }
+            u.close("spleen", a.trash.len().to_f32() * 34.0 + 8.0)
+            let _ = u.words("Empty the Spleen", x + 24.0, y + h - 54.0, false, .AskEmpty)
+        },
+        .Bank { path, stamps, at: cur, text } => {
+            let w = std.f32.min(u.w - 24.0, 860.0)
+            let h = std.f32.min(u.h - 40.0, 640.0)
+            let x = (u.w - w) / 2.0
+            let y = (u.h - h) / 2.4
+            sheet(mut u, x, y, w, h, 14.0)
+            let top = y + modal_head(mut u, "Blood bank", "Earlier versions of ${atrium.txt.stem(path)}, kept on this computer.", x, y, w)
+            if stamps.len() == 0 { let _ = u.para(vein.SOFT, 14.0, "No earlier versions yet. Atrium banks one every few minutes while you write.", x + 24.0, top + 4.0, w - 48.0, soft); return }
+            let lw = std.f32.min(230.0, w * 0.4)
+            let lh = h - (top - y) - 20.0
+            let at = u.open("bank", x + 14.0, top, lw, lh)
+            let rh = row_h(u) + 2.0
+            for i in 0..stamps.len() {
+                let s = stamps[i]
+                let ry = top + i.to_f32() * rh - at
+                let hot = u.tap(x + 14.0, ry, lw - 4.0, rh, .BankShow(s.0.clone()))
+                u.l.round(x + 14.0, ry, lw - 4.0, rh, 6.0, u.lit(s.0 == cur, hot))
+                let t = std.num.parse_f64(s.0) ?? 0.0
+                let _ = u.word(if s.0 == cur { vein.SOFT_BOLD } else { vein.SOFT }, 13.0, atrium.clock.format(atrium.clock.at(t, a.zone), "ddd D MMM, HH:mm"), x + 24.0, ry + rh / 2.0, lw - 70.0, ink)
+                let _ = u.word_end(vein.SOFT, 11.5, s.1, x + lw + 2.0, ry + rh / 2.0, soft)
+            }
+            u.close("bank", stamps.len().to_f32() * rh + 4.0)
+            let px = x + lw + 26.0
+            let pw = w - lw - 46.0
+            let ph = lh - (if cur.is_empty() { 0.0 } else { 50.0 })
+            u.l.round(px, top, pw, ph, 8.0, u.s.bg)
+            let at2 = u.open("banktext", px, top, pw, ph)
+            let shown = if cur.is_empty() { "Pick a version to look at it." } else { text.clone() }
+            let th = u.para(vein.MONO, 12.5, shown, px + 14.0, top + 12.0 - at2, pw - 28.0, if cur.is_empty() { soft } else { ink })
+            u.close("banktext", th + 26.0)
+            if !cur.is_empty() { let _ = u.words("Bring this version back", px, y + h - 54.0, true, .BankBack) }
+        },
+        .Vitals(t) => vitals(a, mut u, t),
+        .Hand(f) => hand_form(a, mut u, f),
+        .Pages { path, pages, of, .. } => pages_form(mut u, path, pages, of),
+    }
+    let _ = art
+}
+
+// ── Vitals ──────────────────────────────────────────────────────────────────────────────────
+
+const VITALS: [(str, str, str); 10] = [("look", "Look", "drop"), ("beat", "Heart and flow", "pulse"), ("write", "Writing", "cell"), ("ai", "Cyborgs", "cyborg"), ("ai-kin", "Tools and MCP", "tool"), ("ai-mcp", "MCP server", "server"), ("pros", "Prosthetics", "bone"), ("corpus", "This corpus", "body"), ("keys", "Keys", "keys"), ("about", "About", "vial")]
+const THEMES: [(str, str, str); 7] = [
+    ("oxblood", "Oxblood", "Deep red, for evenings"), ("chalk", "Smear", "A stained slide, bright"), ("arterial", "Arterial", "Full, oxygen-rich red"), ("venous", "Venous", "Blue going home"),
+    ("plasma", "Plasma", "Straw yellow, light"), ("clot", "Clot", "Nearly black"), ("hemoglobin", "Hemoglobin", "Pick your own colour"),
+]
+
+priv fn vitals(a: atrium.app.App, mut u: atrium.ui.Ui, t: str) {
+    let w = std.f32.min(u.w - 20.0, 860.0)
+    let h = std.f32.min(u.h - 30.0, 640.0)
+    let x = (u.w - w) / 2.0
+    let y = (u.h - h) / 2.4
+    sheet(mut u, x, y, w, h, 14.0)
+    let slim = w < 620.0
+    let nw: f32 = if slim { 54.0 } else { 184.0 }
+    let (ink, soft, art) = (u.s.ink, u.s.soft, u.s.art)
+    let _ = u.word(vein.SOFT_HEAVY, 19.0, u.say("Vitals"), x + 24.0, y + 30.0, 200.0, ink)
+    u.button("x", "Close", x + w - 46.0, y + 14.0, 32.0, false, .Dismiss)
+    let top = y + 58.0
+    let rh: f32 = if u.touch { 46.0 } else { 34.0 }
+    let row: f32 = 0.0
+    for i in 0..VITALS.len() {
+        let r = VITALS[i]
+        let on = t == r.0
+        // Without the cyborgs there is no server to set up either.
+        if r.0.starts_with("ai-") && !on && atrium.app.pref(a, "ai") != "on" { continue }
+        let ry = top + row * rh
+        row += 1.0
+        let hot = u.tap(x + 10.0, ry, nw - 8.0, rh, .Vitals(r.0.clone()))
+        u.tip(if slim { r.1 } else { "" })
+        u.l.round(x + 10.0, ry, nw - 8.0, rh, 7.0, u.lit(on, hot))
+        u.icon(r.2, x + 22.0, ry + rh / 2.0 - 8.0, 16.0, if on { art } else { soft })
+        if !slim { let _ = u.word(if on { vein.SOFT_BOLD } else { vein.SOFT }, 13.5, u.say(r.1), x + 48.0, ry + rh / 2.0, nw - 50.0, if on { ink } else { soft }) }
+    }
+    let key = "vitals-$t"
+    let vx = x + nw + 16.0
+    let vw = w - nw - 40.0
+    let at = u.open(key, x + nw + 6.0, top - 4.0, w - nw - 8.0, h - 62.0)
+    let cy = top - at
+    match t {
+        "beat" => {
+            cy += choice(a, mut u, vx, cy, vw, "motion", "Movement", "Everything that moves on its own.", [("full", "Full"), ("calm", "Calm"), ("still", "Still")])
+            cy += slider(a, mut u, vx, cy, vw, "bpm", "Resting heart rate", "How fast the heart beats when you aren't typing.", 40.0, 100.0, 1.0, " bpm")
+            cy += choice(a, mut u, vx, cy, vw, "effort", "Heart feels your writing", "The rate climbs while you write quickly and settles when you stop.", [("on", "On"), ("off", "Off")])
+            cy += choice(a, mut u, vx, cy, vw, "flow", "Cells beside the page", "Faint blood cells drifting in the margins.", [("off", "Off"), ("calm", "Faint"), ("rich", "Clear")])
+            cy += slider(a, mut u, vx, cy, vw, "flow_speed", "Flow speed", "", 0.25, 3.0, 0.25, "x")
+            cy += choice(a, mut u, vx, cy, vw, "sound", "Sounds", "A heartbeat when a cell is saved.", [("off", "Off"), ("on", "On")])
+        },
+        "write" => {
+            cy += slider(a, mut u, vx, cy, vw, "size", "Text size", "", 13.0, 24.0, 1.0, " px")
+            cy += slider(a, mut u, vx, cy, vw, "width", "Line length", "In widths of a letter.", 40.0, 120.0, 2.0, "")
+            cy += choice(a, mut u, vx, cy, vw, "font", "Typeface", "", [("soft", "Soft"), ("book", "Book"), ("mono", "Mono")])
+            cy += choice(a, mut u, vx, cy, vw, "mode", "New tabs open in", "", [("live", "Write"), ("source", "Source"), ("read", "Read")])
+            cy += choice(a, mut u, vx, cy, vw, "lines", "Line numbers", "", [("off", "Off"), ("on", "On")])
+            cy += choice(a, mut u, vx, cy, vw, "breaks", "Single line breaks", "Obsidian shows them; strict Markdown joins the lines.", [("on", "Show"), ("off", "Join")])
+            cy += choice(a, mut u, vx, cy, vw, "props", "Properties above the text", "", [("show", "Show"), ("hide", "Hide")])
+            cy += choice(a, mut u, vx, cy, vw, "touchbar", "Writing tools for touch", "", [("auto", "On touch"), ("off", "Off")])
+        },
+        "pros" => { cy += prosthetics(a, mut u, vx, cy, vw) },
+        "ai" => { cy += cyborgs(a, mut u, vx, cy, vw) },
+        "ai-kin" => { cy += kin_page(a, mut u, vx, cy, vw) },
+        "ai-mcp" => { cy += server(a, mut u, vx, cy, vw) },
+        "corpus" => {
+            let n = atrium.app.clock(a)
+            cy += typed(a, mut u, vx, cy, vw, "new_dir", "New cells go in", "A vessel, empty for the top, or . for beside the open cell.")
+            cy += typed(a, mut u, vx, cy, vw, "attach_dir", "Pictures and files go in", "Where pasted and dropped files are kept.")
+            cy += typed(a, mut u, vx, cy, vw, "stem_dir", "Stem cells live in", "Every cell in this vessel can be inserted as a template.")
+            cy += typed(a, mut u, vx, cy, vw, "daily_dir", "Daily draws go in", "")
+            cy += typed(a, mut u, vx, cy, vw, "daily_format", "Daily draw name", "Today it gives ${atrium.clock.format(n, atrium.app.conf(a, "daily_format"))}.")
+            cy += typed(a, mut u, vx, cy, vw, "daily_stem", "Daily stem cell", "The path of a cell to start each draw from.")
+            cy += typed(a, mut u, vx, cy, vw, "date", "{{date}} gives", "Now: ${atrium.clock.format(n, atrium.app.conf(a, "date"))}")
+            cy += typed(a, mut u, vx, cy, vw, "time", "{{time}} gives", "Now: ${atrium.clock.format(n, atrium.app.conf(a, "time"))}")
+            cy += choice(a, mut u, vx, cy, vw, "trash", "Deleted cells go to", "The Spleen is a .trash folder inside the corpus, the same one Obsidian uses.", [("spleen", "Spleen"), ("system", "Recycle Bin")])
+        },
+        "keys" => {
+            cy += label(mut u, vx, cy, vw - 200.0, "Key set", "Choosing a set clears your own changes below.")
+            let k = atrium.app.pref(a, "keys")
+            let _ = u.choose([("Atrium", k != "obsidian", atrium.app.Msg.Preset("atrium")), ("Obsidian", k == "obsidian", atrium.app.Msg.Preset("obsidian"))], vx + vw, cy - 46.0)
+            for c in atrium.app.commands() {
+                if !atrium.app.offered(a, c) { continue }
+                let r: f32 = if u.touch { 44.0 } else { 32.0 }
+                if cy > y + h || cy + r < top - 4.0 { cy += r; continue }
+                let ks = atrium.app.key_for(a, c)
+                let wait = a.binding == c.id
+                let s = if wait { "Press the keys" } else if ks.is_empty() { "Set" } else { atrium.app.key_label(ks) }
+                let bx = vx + vw - (if ks.is_empty() { 0.0 } else { 30.0 })
+                let kw = u.measure(vein.SOFT, 12.0, s) + 20.0
+                let hot = u.tap(bx - kw, cy + 3.0, kw, r - 6.0, .Bind(c.id.clone()))
+                u.tip_as("Change the keys for ${u.say(c.name)}")
+                u.l.round(bx - kw, cy + 3.0, kw, r - 6.0, 6.0, if wait { art } else if hot { u.s.lift } else { 0 })
+                u.l.ring(bx - kw, cy + 3.0, kw, r - 6.0, 6.0, 1.0, u.s.line)
+                let _ = u.word(vein.SOFT, 12.0, s, bx - kw + 10.0, cy + r / 2.0, kw, if wait { u.s.on_art } else if ks.is_empty() { u.s.faint } else { ink })
+                if !ks.is_empty() { u.button("x", "Remove the keys for ${u.say(c.name)}", vx + vw - 27.0, cy + r / 2.0 - 13.0, 26.0, false, .Unbind(c.id.clone())) }
+                let _ = u.word(vein.SOFT, 13.5, u.say(c.name), vx, cy + r / 2.0, vw - kw - 44.0, ink)
+                cy += r
+            }
+        },
+        "about" => {
+            let _ = u.word(vein.SOFT_HEAVY, 17.0, "Atrium ${atrium.app.VERSION}", vx, cy + 10.0, vw, ink)
+            cy += 34.0
+            for p in ABOUT { cy += u.para(vein.SOFT, 14.0, u.say(p), vx, cy, vw, soft) + 12.0 }
+            let bx = vx
+            bx += u.words("Save settings to a file", bx, cy, false, .Do("prefs-out")) + 8.0
+            let _ = u.words("Load settings", bx, cy, false, .Do("prefs-in"))
+            cy += 50.0
+        },
+        _ => {
+            let cols: u64 = if vw > 520.0 { 3 } else if vw > 330.0 { 2 } else { 1 }
+            let cw = (vw - 10.0 * (cols - 1).to_f32()) / cols.to_f32()
+            for i in 0..THEMES.len() {
+                let q = THEMES[i]
+                let tx = vx + (i % cols).to_f32() * (cw + 10.0)
+                let ty = cy + (i / cols).to_f32() * 96.0
+                let on = atrium.app.pref(a, "theme") == q.0
+                let k = atrium.skin.named(q.0, std.num.parse_f64(atrium.app.pref(a, "hue")) ?? 355.0)
+                let hot = u.tap(tx, ty, cw, 86.0, .Set { key: "theme", val: q.0.clone() })
+                u.l.round(tx, ty, cw, 86.0, 10.0, k.bg)
+                u.l.ring(tx, ty, cw, 86.0, 10.0, if on { 2.0 } else { 1.0 }, if on { art } else if hot { soft } else { u.s.line })
+                let _ = u.word(vein.SOFT_BOLD, 14.0, u.say(q.1), tx + 13.0, ty + 20.0, cw - 20.0, k.ink)
+                let _ = u.word(vein.SOFT, 12.0, u.say(q.2), tx + 13.0, ty + 38.0, cw - 20.0, k.soft)
+                u.l.cell(tx + 22.0, ty + 64.0, 9.0, 0.0, k.art)
+                u.l.cell(tx + 44.0, ty + 64.0, 9.0, 0.4, k.ven)
+                u.l.round(tx + 62.0, ty + 61.0, cw * 0.36, 6.0, 3.0, k.line)
+            }
+            cy += ((THEMES.len() + cols - 1) / cols).to_f32() * 96.0 + 8.0
+            if atrium.app.pref(a, "theme") == "hemoglobin" { cy += slider(a, mut u, vx, cy, vw, "hue", "Colour of your blood", "Red is iron. Crabs bleed blue, leeches green.", 0.0, 359.0, 1.0, "") }
+            cy += choice(a, mut u, vx, cy, vw, "names", "Names of things", "Blood: cells, vessels, Vitals. Normal: notes, folders, Settings, as in Obsidian.", [("blood", "Blood"), ("plain", "Normal")])
+            cy += choice(a, mut u, vx, cy, vw, "follow", "Unfold the tree to the open cell", "When a cell opens, its vessels unfold and the tree rolls to it. Off leaves the tree as you set it.", [("on", "On"), ("off", "Off")])
+            cy += choice(a, mut u, vx, cy, vw, "pdf", "PDF pages", "", [("paper", "As printed"), ("film", "Match the theme")])
+            cy += slider(a, mut u, vx, cy, vw, "zoom", "Size of the interface", "", 0.8, 1.6, 0.05, "x")
+        },
+    }
+    u.close(key, cy + at - top + 30.0)
+}
+
+/// Parts that can be switched on and off, each with its own settings under it. Answers the height.
+priv fn prosthetics(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32 {
+    let (ink, soft, faint, art, line) = (u.s.ink, u.s.soft, u.s.faint, u.s.art, u.s.line)
+    let cy = y
+    let intro = u.say("Parts that can be taken off, like a plugin in Obsidian.")
+    cy += u.para(vein.SOFT, 13.0, intro, x, cy, w, soft) + 16.0
+    let on = atrium.app.hand_on(a)
+    u.icon("pen", x, cy + 1.0, 18.0, if on { art } else { soft })
+    let _ = u.word(vein.SOFT_HEAVY, 16.0, "Handwritten Notes", x + 28.0, cy + 10.0, w - 140.0, ink)
+    let _ = u.choose([("On", on, atrium.app.Msg.Set { key: "hand", val: "on" }), ("Off", !on, atrium.app.Msg.Set { key: "hand", val: "off" })], x + w - 2.0, cy - 3.0)
+    cy += 28.0
+    cy += u.para(vein.SOFT, 12.5, "The pen at the top right of a PDF opens it in your default PDF app. Write on it there and save, and the page here follows. After the plugin for Obsidian by FBarrCa, version 1.4.0.", x + 28.0, cy, w - 28.0, soft) + 14.0
+    if !on { return cy - y }
+    if a.stage is .Welcome { return cy - y }
+    u.l.rect(x, cy, w, 1.0, line)
+    cy += 12.0
+    cy += confs(a, mut u, x, cy, w, "hand_fold", "Fold PDFs inside notes", "A PDF placed in a cell shows only its name until you open it there.")
+    cy += confs(a, mut u, x, cy, w, "hand_tab", "Open new ones in a new tab", "")
+    cy += confs(a, mut u, x, cy, w, "hand_beside", "Beside the open cell", "New handwritten notes go in the vessel of the open cell.")
+    cy += typed(a, mut u, x, cy, w, "hand_dir", "Otherwise in", "The folder new handwritten notes go in, unless they go beside the open cell.")
+    cy += confs(a, mut u, x, cy, w, "hand_make", "Make missing vessels", "")
+    cy += typed(a, mut u, x, cy, w, "hand_stems", "Templates in", "Empty for the folder that comes with Atrium. Any PDF you put there becomes a template; its first page is used.")
+    let hh = label(mut u, x, cy, w - 80.0, "Templates", "The star marks the one used for quick notes.")
+    u.button("again", "Look again", x + w - 60.0, cy + 2.0, 28.0, false, .Vitals("pros"))
+    u.button("folder", "Open the folder of templates", x + w - 30.0, cy + 2.0, 28.0, false, .Do("papers"))
+    cy += hh
+    let fav = atrium.app.conf(a, "hand_fav")
+    let rh: f32 = if u.touch { 44.0 } else { 32.0 }
+    for p in a.papers {
+        u.l.rect(x, cy, w, 1.0, line)
+        let mine = p.name == fav
+        let hot = u.tap(x, cy + 2.0, rh, rh - 3.0, .HandFav(p.name.clone()))
+        u.tip("Use this one for quick notes")
+        u.icon("star", x + 7.0, cy + rh / 2.0 - 8.0, 16.0, if mine { art } else if hot { ink } else { faint })
+        let nw = u.word(if mine { vein.SOFT_BOLD } else { vein.SOFT }, 13.5, atrium.app.paper_name(p.name), x + rh + 4.0, cy + rh / 2.0, w * 0.6, ink)
+        let _ = u.word(vein.SOFT, 12.0, p.name, x + rh + 14.0 + nw, cy + rh / 2.0, w - nw - rh - 60.0, faint)
+        // Obsidian's own copies are left alone.
+        if p.name == "blank.pdf" || p.path.starts_with(".obsidian/") { u.icon("lock", x + w - 23.0, cy + rh / 2.0 - 7.0, 14.0, faint) } else { u.button("trash", "Delete this template", x + w - 30.0, cy + (rh - 28.0) / 2.0, 28.0, false, .HandDrop(p.name.clone())) }
+        cy += rh
+    }
+    cy - y + 6.0
+}
+
+/// On or off, for settings that travel with the corpus.
+priv fn confs(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, key: str, name: str, help: str) -> f32 {
+    let on = atrium.app.conf(a, key) == "on"
+    let h = label(mut u, x, y, w - 110.0, name, help)
+    let _ = u.choose([("On", on, atrium.app.Msg.ConfSet { key: key.clone(), val: "on" }), ("Off", !on, atrium.app.Msg.ConfSet { key: key.clone(), val: "off" })], x + w - 2.0, y + 6.0)
+    h
+}
+
+/// A new handwritten note, or one more page for a PDF: what it is called, where it goes, and what
+/// paper it is on.
+priv fn hand_form(a: atrium.app.App, mut u: atrium.ui.Ui, f: atrium.app.HandForm) {
+    let (ink, soft, art, line) = (u.s.ink, u.s.soft, u.s.art, u.s.line)
+    let w = std.f32.min(u.w - 24.0, 460.0)
+    let rh: f32 = if u.touch { 46.0 } else { 36.0 }
+    let shown = std.f32.min(a.papers.len().to_f32(), 5.0)
+    let fh: f32 = if u.touch { 42.0 } else { 32.0 }
+    let h = 66.0 + (if f.page { 58.0 } else { 2.0 * (fh + 34.0) + (if u.touch { 22.0 } else { 0.0 }) }) + 28.0 + shown * rh + 78.0
+    h = std.f32.min(h, u.h - 20.0)
+    let x = (u.w - w) / 2.0
+    let y = std.f32.max((u.h - h) / 2.4, 10.0)
+    sheet(mut u, x, y, w, h, 14.0)
+    let cy = y + modal_head(mut u, if f.page { "Add a page" } else { "New handwritten note" }, "", x, y, w) + 8.0
+    let (lx, lw) = (x + 24.0, w - 48.0)
+    if f.page {
+        let _ = u.word(vein.SOFT_BOLD, 13.0, "After the last page of", lx, cy + 8.0, lw, ink)
+        let bw = u.small(if f.pdf.is_empty() { "Choose a PDF" } else { "Another PDF" }, lx + lw, cy - 2.0, .Do("hand-pick"))
+        let _ = u.word(vein.SOFT, 13.5, if f.pdf.is_empty() { "No PDF chosen yet" } else { atrium.txt.base(f.pdf) }, lx, cy + 30.0, lw - bw - 10.0, soft)
+        cy += 58.0
+    } else {
+        for q in [("name", "Name", f.name.clone()), ("dir", "Folder", f.dir.clone())] {
+            // A finger's button is taller than the line it stands in.
+            if q.0 == "dir" { if u.touch { cy += 22.0 }; let _ = u.small("Choose", lx + lw, cy - (if u.touch { 22.0 } else { 4.0 }), .Do("hand-dir")) }
+            let _ = u.word(vein.SOFT_BOLD, 13.0, q.1, lx, cy + 8.0, lw, ink)
+            let s = atrium.ui.slot("hand-${q.0}", q.2, if q.0 == "dir" { "The top" } else { "" })
+            s.input = .HandType(q.0.clone())
+            s.enter = .HandGo
+            s.escape = .Dismiss
+            u.l.round(lx, cy + 20.0, lw, fh, 6.0, u.s.bg)
+            u.l.ring(lx, cy + 20.0, lw, fh, 6.0, 1.0, line)
+            u.field(move s, lx + 10.0, cy + 21.0, lw - 20.0, fh - 2.0)
+            cy += fh + 34.0
+        }
+    }
+    let _ = u.word(vein.SOFT_BOLD, 13.0, "Paper", lx, cy + 8.0, lw, ink)
+    cy += 24.0
+    let lh = std.f32.max(y + h - 62.0 - cy, rh)
+    let at = u.open("hand-papers", lx - 6.0, cy, lw + 12.0, lh)
+    for i in 0..a.papers.len() {
+        let p = a.papers[i]
+        let ry = cy + i.to_f32() * rh - at
+        let on = p.name == f.paper
+        let hot = u.tap(lx - 6.0, ry, lw + 6.0, rh, .HandSet { key: "paper", val: p.name.clone() })
+        u.l.round(lx - 6.0, ry + 1.0, lw + 6.0, rh - 2.0, 7.0, u.lit(on, hot))
+        if on { u.l.cell(lx + 9.0, ry + rh / 2.0, 5.0, 0.0, art) } else { u.l.ring(lx + 4.0, ry + rh / 2.0 - 5.0, 10.0, 10.0, 5.0, 1.2, soft) }
+        let _ = u.word(if on { vein.SOFT_BOLD } else { vein.SOFT }, 13.5, atrium.app.paper_name(p.name), lx + 26.0, ry + rh / 2.0, lw - 40.0, ink)
+    }
+    u.close("hand-papers", a.papers.len().to_f32() * rh + 2.0)
+    let yes = if f.page { "Add the page" } else { "Make the note" }
+    let yw = u.measure(vein.SOFT_BOLD, 13.5, yes) + 30.0
+    let _ = u.words(yes, x + w - 24.0 - yw, y + h - 52.0, true, .HandGo)
+    let _ = u.words("Cancel", x + w - 24.0 - yw - 8.0 - u.measure(vein.SOFT_BOLD, 13.5, "Cancel") - 30.0, y + h - 52.0, false, .Dismiss)
+}
+
+const ABOUT: [str; 5] = [
+    "The whole app is written in Blood: the Markdown reader, the index, the search, the map, the dish, the PDF and PowerPoint viewer, the talks with AI, the text engine and every pixel you see. There is no browser inside.",
+    "Your cells are plain .md files in your own folder. Atrium keeps its settings beside them in a .atrium folder and never writes to .obsidian.",
+    "Letters: Rubik, Literata, JetBrains Mono and STIX Two Math, all under the SIL Open Font License. Icons: Lucide, under the ISC licence.",
+    "Handwritten notes follow the Obsidian plugin of that name by FBarrCa, under the MIT licence.",
+    "Atrium isn't affiliated with Obsidian, Microsoft or Anthropic.",
+]
+
+/// Name and explanation of a setting; answers the height of its row.
+priv fn label(mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, name0: str, help0: str) -> f32 {
+    let (name, help) = (u.say(name0), u.say(help0))
+    let (ink, soft) = (u.s.ink, u.s.soft)
+    let _ = u.word(vein.SOFT_BOLD, 14.0, name, x, y + 14.0, w, ink)
+    if help.is_empty() { return 48.0 }
+    let h = u.para(vein.SOFT, 12.5, help, x, y + 25.0, w, soft)
+    std.f32.max(h + 40.0, 56.0)
+}
+
+priv fn choice(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, key: str, name: str, help: str, opts: Vec<(str, str)>) -> f32 {
+    let now = atrium.app.pref(a, key)
+    let v: Vec<(str, bool, atrium.app.Msg)> = [(o.1.clone(), now == o.0, atrium.app.Msg.Set { key: key.clone(), val: o.0.clone() }) for o in opts]
+    let cw: f32 = 12.0
+    for o in opts { cw += u.measure(vein.SOFT, 12.5, u.say(o.1)) + 22.0 }
+    let under = w - cw < 170.0
+    let h = label(mut u, x, y, if under { w } else { w - cw - 14.0 }, name, help)
+    if under { let _ = u.choose(v, x + cw - 10.0, y + h - 12.0); return h + 34.0 }
+    let _ = u.choose(v, x + w - 2.0, y + 6.0)
+    h
+}
+
+priv fn slider(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, key: str, name: str, help: str, lo: f64, hi: f64, step: f64, unit: str) -> f32 {
+    let now = atrium.app.pref(a, key)
+    let under = w < 420.0
+    let sw: f32 = if under { w - 70.0 } else { 180.0 }
+    let h = label(mut u, x, y, if under { w } else { w - sw - 84.0 }, name, help)
+    let sy = if under { y + h - 14.0 } else { y + 3.0 }
+    let sx = if under { x + 8.0 } else { x + w - sw - 70.0 }
+    u.slide(key, std.num.parse_f64(now) ?? lo, lo, hi, step, sx, sy, sw)
+    let ink = u.s.ink
+    let _ = u.word_end(vein.SOFT, 12.5, "$now$unit", x + w - 2.0, sy + (if u.touch { 22.0 } else { 14.0 }), ink)
+    if under { h + 32.0 } else { h }
+}
+
+priv fn typed(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, key: str, name: str, help: str) -> f32 {
+    let under = w < 420.0
+    let fw: f32 = if under { w } else { 200.0 }
+    let h = label(mut u, x, y, if under { w } else { w - fw - 16.0 }, name, help)
+    let fx = x + w - fw
+    let fy = if under { y + h - 12.0 } else { y + 4.0 }
+    let fh: f32 = if u.touch { 40.0 } else { 30.0 }
+    let s = atrium.ui.slot("conf:$key", atrium.app.conf(a, key), "")
+    let live = u.input is .Some(i) && i.key == s.key
+    s.enter = .Conf(key.clone())
+    s.blur = .Conf(key.clone())
+    u.l.round(fx, fy, fw, fh, 6.0, u.s.bg)
+    u.l.ring(fx, fy, fw, fh, 6.0, 1.0, if live { u.s.art } else { u.s.line })
+    u.field(move s, fx + 10.0, fy + 1.0, fw - 20.0, fh - 2.0)
+    if under { h + fh } else { h }
+}

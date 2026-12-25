@@ -1,0 +1,98 @@
+# Builds the version that the source names and publishes it as a release, once for each version.
+name: Release
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: 0.0.20
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Which version is this, and is it out already?
+        id: version
+        run: |
+          full=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' body/app/state.blood)
+          test -n "$full"
+          short=${full%.0}
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+          echo "short=$short" >> "$GITHUB_OUTPUT"
+          if gh release view "v$short" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "Release v$short exists. To publish a new one, change VERSION in body/app/state.blood." >> "$GITHUB_STEP_SUMMARY"
+            echo "new=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=yes" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Tools
+        id: tools
+        if: steps.version.outputs.new == 'yes'
+        continue-on-error: true
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-20 lld-20 llvm-20 mingw-w64-x86-64-dev binutils nsis zip python3
+          for at in "v$BLOOD_VERSION" HEAD; do
+            curl -fsSL --retry 5 -o "$RUNNER_TEMP/install.sh" "https://github.com/anomalyco/blood/raw/$at/tools/install/install.sh" && break
+          done
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        id: build
+        if: steps.version.outputs.new == 'yes' && steps.tools.outcome == 'success'
+        continue-on-error: true
+        run: sh build.sh
+
+      - name: Put the files together
+        if: steps.version.outputs.new == 'yes'
+        env:
+          BUILT: ${{ steps.build.outcome }}
+          FULL: ${{ steps.version.outputs.full }}
+        run: |
+          mkdir -p release
+          cp docs/release.md notes.md
+          if [ "$BUILT" = success ]; then
+            cp "out/Atrium Setup.exe" release/Atrium-Setup.exe
+            cp "out/Atrium Portable.zip" release/Atrium-Portable.zip
+            printf '\nBuilt from commit %s by GitHub Actions.\n' "$GITHUB_SHA" >> notes.md
+          elif [ -f "dist/$FULL/Atrium-Setup.exe" ]; then
+            echo "::warning::The build did not work here. The files from dist/ are published instead."
+            cp "dist/$FULL/Atrium-Setup.exe" "dist/$FULL/Atrium-Portable.zip" release/
+            printf '\nThese are the files in `dist/%s`, built before this commit was pushed.\n' "$FULL" >> notes.md
+          else
+            echo "::error::The build did not work, and dist/ has no files for version $FULL."
+            exit 1
+          fi
+          cp docs/atrium-film.mp4 release/Atrium-Film.mp4
+          (cd release && sha256sum Atrium-*) > SHA256.txt
+          printf '\n<details><summary>SHA-256</summary>\n\n```\n%s\n```\n\n</details>\n' "$(cat SHA256.txt)" >> notes.md
+          mv SHA256.txt release/
+          cat notes.md
+
+      - name: Publish
+        if: steps.version.outputs.new == 'yes'
+        env:
+          SHORT: ${{ steps.version.outputs.short }}
+        run: |
+          gh release create "v$SHORT" release/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_REF_NAME" \
+            --title "Atrium $SHORT" \
+            --notes-file notes.md \
+            --latest

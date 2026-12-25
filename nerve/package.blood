@@ -1,0 +1,6 @@
+/// `nerve`: how Atrium speaks with other machines. HTTP, server-sent events, JSON-RPC, MCP and
+/// the two common chat APIs, all as bytes in and bytes out: whoever holds the sockets moves them.
+Package {
+    name: "nerve"
+    caps: []
+}

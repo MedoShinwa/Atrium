@@ -1,0 +1,390 @@
+/// Pictures on a page: their samples, masks and colours, and laying them down through any matrix.
+namespace lens
+
+/// The dictionary and the bytes of a picture written straight into the page.
+fn inline(code: Vec<u8>, mut p: u64) -> (V, Vec<u8>) {
+    let d: Vec<(str, V)> = []
+    loop {
+        let k = value(code, mut p, false, 0)
+        if k is .End { return (.Dict(d), []) }
+        if k is .Word(w) { if w == "ID" { break }; continue }
+        let v = value(code, mut p, false, 0)
+        if v is .Word(w) { if w == "ID" { break } }
+        if k is .Name(n) { let long: str = match n { "W" => "Width", "H" => "Height", "BPC" => "BitsPerComponent", "CS" => "ColorSpace", "D" => "Decode", "IM" => "ImageMask", "F" => "Filter", "DP" => "DecodeParms", "I" => "Interpolate", x => x.clone() }; d.push((long, v)) }
+    }
+    if p < code.len() && white(code[p]) { p += 1 }
+    let from = p
+    // Plain samples have a known length; packed ones end at the first `EI` standing alone.
+    let q = from
+    if entry(d, "Filter") is .Null {
+        let n: u64 = if entry(d, "ImageMask") is .Yes(true) { 1 } else { match word(entry(d, "ColorSpace")) { "RGB" | "DeviceRGB" => 3, "CMYK" | "DeviceCMYK" => 4, _ => 1 } }
+        let bits: u64 = if entry(d, "ImageMask") is .Yes(true) { 1 } else { num(entry(d, "BitsPerComponent"), 8.0).to_u64() }
+        q = std.num.min(from + (std.num.min(num(entry(d, "Width"), 0.0).to_u64(), 100000) * n * std.num.min(bits, 16) + 7) / 8 * std.num.min(num(entry(d, "Height"), 0.0).to_u64(), 100000), code.len())
+    }
+    while q + 1 < code.len() {
+        if code[q] == 'E' && code[q + 1] == 'I' && (q + 2 >= code.len() || white(code[q + 2])) && (q == from || white(code[q - 1]) || q > from) {
+            // A real end is followed by more page, not by more picture.
+            let ok = true
+            for i in q + 2..std.num.min(q + 12, code.len()) { if code[i] > 127 || (code[i] < 32 && !white(code[i])) { ok = false } }
+            if ok { break }
+        }
+        q += 1
+    }
+    p = std.num.min(q + 2, code.len())
+    let e = std.num.min(q, code.len())
+    (.Dict(d), code.view_of()[from..e].to_vec())
+}
+
+fn Book.small(mut b: Book, d: V, data: Vec<u8>, res: V) needs { std.sys.Fs } {
+    let (x, left) = b.file.unfilter(data.clone(), d)
+    b.lay_picture(d, 0, res, .Some((x, left)))
+}
+
+fn Book.picture(mut b: Book, v: V, n: u64, res: V) needs { std.sys.Fs } { b.lay_picture(v, n, res, .None) }
+
+fn Book.lay_picture(mut b: Book, v: V, n: u64, res: V, given: Option<(Vec<u8>, str)>) needs { std.sys.Fs } {
+    let iw = std.f64.max(num(b.file.at(v, "Width"), 0.0), 0.0).to_u64()
+    let ih = std.f64.max(num(b.file.at(v, "Height"), 0.0), 0.0).to_u64()
+    if iw == 0 || ih == 0 || iw > 60000 || ih > 60000 || iw * ih > 90_000_000 { return }
+    let m = b.g.m
+    let (x0, y0, x1, y1): (f64, f64, f64, f64) = (1.0e18, 1.0e18, -1.0e18, -1.0e18)
+    for k in 0..4u64 { let (u, w): (f64, f64) = (if k % 2 == 0 { 0.0 } else { 1.0 }, if k < 2 { 0.0 } else { 1.0 }); let x = m[0] * u + m[2] * w + m[4]; let y = m[1] * u + m[3] * w + m[5]; x0 = std.f64.min(x0, x); x1 = std.f64.max(x1, x); y0 = std.f64.min(y0, y); y1 = std.f64.max(y1, y) }
+    if x1 - x0 > 1.0e6 || y1 - y0 > 1.0e6 { return }
+    let straight = std.f64.abs(m[1]) < 1.0e-3 && std.f64.abs(m[2]) < 1.0e-3
+    // Upright pictures cover whole pixels, so strips that touch leave no seam.
+    let bx = std.f64.floor(x0 + 0.02).to_i64()
+    let by = std.f64.floor(y0 + 0.02).to_i64()
+    let box = vein.Box.new(bx, by, std.num.max(std.f64.ceil(x1 - 0.02).to_i64() - bx, 1), std.num.max(std.f64.ceil(y1 - 0.02).to_i64() - by, 1))
+    let area = box.cut(b.g.box)
+    if area.empty() { return }
+    if straight { let (w, h) = (box.w.to_f64(), box.h.to_f64()); m = [if m[0] < 0.0 { -w } else { w }, 0.0, 0.0, if m[3] < 0.0 { -h } else { h }, (if m[0] < 0.0 { box.x + box.w } else { box.x }).to_f64(), (if m[3] < 0.0 { box.y + box.h } else { box.y }).to_f64()] }
+    let gw = std.num.clamp(std.f64.ceil(std.f64.hypot(m[0], m[1]) - 0.001).to_u64(), 1, iw)
+    let gh = std.num.clamp(std.f64.ceil(std.f64.hypot(m[2], m[3]) - 0.001).to_u64(), 1, ih)
+    let stencil = b.file.at(v, "ImageMask") is .Yes(true)
+    if stencil && straight && (gw < iw || gh < ih) {
+        // Letters made of dots: each pixel gets exactly the dots that fall on it.
+        let (d, left) = if given is .Some(q) { (q.0.clone(), q.1.clone()) } else { b.file.decode(v) }
+        let w0 = b.g.fill
+        b.g.fill = 0xFF000000
+        let got = b.samples(v, d, left, iw, ih, gw, gh, res, true)
+        b.g.fill = w0
+        let .Some((w, h, px)) = got else { return }
+        b.dots(area, x0, y0, x1, y1, b.g.m[0] < 0.0, b.g.m[3] > 0.0, w, h, px)
+        b.lay(area, false)
+        return
+    }
+    let key = if n == 0 { 0 } else { stir(stir(stir(n, gw), gh), if stencil { b.g.fill.to_u64() + 1 } else { 0 }) }
+    let at: Option<u64> = if key == 0 { .None } else { b.pics.find_index({ p => p.key == key && p.w == gw && p.h == gh }) }
+    if at is .None {
+        let (d, left) = if given is .Some(q) { (q.0.clone(), q.1.clone()) } else { b.file.decode(v) }
+        let .Some((w, h, px)) = b.samples(v, d, left, iw, ih, gw, gh, res, stencil) else { return }
+        let whole = vein.shrink(px, w, h, gw, gh)
+        let sum: u64 = 0
+        for p in b.pics { sum += p.w * p.h }
+        if sum + gw * gh > 5_000_000 { b.pics = [] }
+        b.pics.push(Pic { key, w: gw, h: gh, px: whole })
+        at = .Some(b.pics.len() - 1)
+    }
+    let i = at ?? 0
+    let g = b.g
+    if straight && m[0] > 0.0 && m[3] < 0.0 && gw == box.w.to_u64() && gh == box.h.to_u64() && g.mask == 0 && g.soft == 0 && g.mode == 0 && g.fa >= 1.0 && !(stencil && g.fp > 0) {
+        b.s.image(area, box.x, box.y, gw, gh, b.pics[i].px)
+    } else { b.sample(i, m, area, stencil) }
+    if key == 0 { b.pics.truncate(b.pics.len() - 1) }
+}
+
+/// Coverage of a one-bit picture stretched over `x0..x1, y0..y1`, by area.
+fn Book.dots(mut b: Book, area: vein.Box, x0: f64, y0: f64, x1: f64, y1: f64, back_x: bool, back_y: bool, w: u64, h: u64, px: Vec<u8>) {
+    let (kx, ky) = (w.to_f64() / (x1 - x0), h.to_f64() / (y1 - y0))
+    b.cov.clear()
+    for y in area.y..area.bottom() {
+        let (a, e) = (vein.within64((y.to_f64() - y0) * ky, 0.0, h.to_f64()), vein.within64((y.to_f64() + 1.0 - y0) * ky, 0.0, h.to_f64()))
+        let (r0, r1) = (a.to_u64(), std.num.min(std.f64.ceil(e).to_u64(), h))
+        for x in area.x..area.right() {
+            let (c, f) = (vein.within64((x.to_f64() - x0) * kx, 0.0, w.to_f64()), vein.within64((x.to_f64() + 1.0 - x0) * kx, 0.0, w.to_f64()))
+            let (q0, q1) = (c.to_u64(), std.num.min(std.f64.ceil(f).to_u64(), w))
+            let sum: f64 = 0.0
+            for r in r0..r1 {
+                let part = std.f64.min(e, r.to_f64() + 1.0) - std.f64.max(a, r.to_f64())
+                let row = (if back_y { h - 1 - r } else { r }) * w
+                for q in q0..q1 { if px[(row + (if back_x { w - 1 - q } else { q })) * 4 + 3] > 0 { sum += part * (std.f64.min(f, q.to_f64() + 1.0) - std.f64.max(c, q.to_f64())) } }
+            }
+            b.cov.push((std.f64.min(sum / (kx * ky), 1.0) * 255.0 + 0.5).to_u8())
+        }
+    }
+}
+
+/// Reads the picture back through the matrix, blending between its pixels.
+@overflow(wrap)
+fn Book.sample(mut b: Book, i: u64, m: [f64; 6], area: vein.Box, stencil: bool) {
+    let g = b.g
+    let inv = invert(m)
+    let (w, h) = (b.pics[i].w, b.pics[i].h)
+    let (wf, hf) = (w.to_f64(), h.to_f64())
+    let strong = (g.fa * 255.0 + 0.5).to_u32()
+    let sw = b.s.w
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            let (px, py) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
+            let u = inv[0] * px + inv[2] * py + inv[4]
+            let v = 1.0 - (inv[1] * px + inv[3] * py + inv[5])
+            if u < 0.0 || v < 0.0 || u >= 1.0 || v >= 1.0 { continue }
+            let e = strong
+            for q in [g.mask, g.soft] { if q > 0 && e > 0 { let mk = b.masks[q - 1].box; e = if mk.has(x, y) { e * b.masks[q - 1].cov[((y - mk.y) * mk.w + (x - mk.x)).to_u64()].to_u32() / 255 } else { 0 } } }
+            if e == 0 { continue }
+            let fx = vein.within64(u * wf - 0.5, 0.0, wf - 1.0)
+            let fy = vein.within64(v * hf - 0.5, 0.0, hf - 1.0)
+            let (ax, ay) = (fx.to_u64(), fy.to_u64())
+            let (bx, by) = (std.num.min(ax + 1, w - 1), std.num.min(ay + 1, h - 1))
+            let (kx, ky) = (((fx - ax.to_f64()) * 256.0).to_u32(), ((fy - ay.to_f64()) * 256.0).to_u32())
+            let c = both(both(b.pics[i].px[ay * w + ax], b.pics[i].px[ay * w + bx], kx), both(b.pics[i].px[by * w + ax], b.pics[i].px[by * w + bx], kx), ky)
+            let a = c >> 24
+            if a == 0 { continue }
+            let n = y.to_u64() * sw + x.to_u64()
+            let d = b.s.px[n]
+            if stencil && g.fp > 0 { if b.paints[g.fp - 1] is .Shade(s) { let q = a * e / 255; b.s.px[n] = vein.mix(d, s.at(px, py), q + (q >> 7)); continue } }
+            if g.mode > 0 {
+                let r = blended(g.mode, d, if a == 255 { c } else { whole(c, a) })
+                let q = a * e / 255
+                b.s.px[n] = vein.mix(d, r, q + (q >> 7))
+                continue
+            }
+            let k = e + (e >> 7)
+            let s = both(0, c, k)
+            let z = 256 - ((s >> 24) + (s >> 31))
+            b.s.px[n] = 0xFF000000 | ((((d & 0xFF00FF) * z) >> 8 & 0xFF00FF) + (s & 0xFF00FF)) | ((((d & 0xFF00) * z) >> 8 & 0xFF00) + (s & 0xFF00))
+        }
+    }
+}
+
+/// `k` of 256 of the way from `a` to `b`, on all four channels.
+@inline @overflow(wrap)
+fn both(a: u32, b: u32, k: u32) -> u32 {
+    if a == b { return a }
+    let j = 256 - k
+    let rb = (((a & 0xFF00FF) * j + (b & 0xFF00FF) * k) >> 8) & 0xFF00FF
+    let ag = (((a >> 8) & 0xFF00FF) * j + ((b >> 8) & 0xFF00FF) * k) & 0xFF00FF00
+    rb | ag
+}
+
+fn whole(c: u32, a: u32) -> u32 { 0xFF000000 | (std.num.min(((c >> 16) & 255) * 255 / a, 255) << 16) | (std.num.min(((c >> 8) & 255) * 255 / a, 255) << 8) | std.num.min((c & 255) * 255 / a, 255) }
+
+/// A picture as red, green, blue and alpha bytes. JPEGs come out smaller when that is enough.
+fn Book.samples(mut b: Book, v: V, d: Vec<u8>, left: str, iw: u64, ih: u64, gw: u64, gh: u64, res: V, stencil: bool) -> Option<(u64, u64, Vec<u8>)> needs { std.sys.Fs } {
+    let (w, h) = (iw, ih)
+    let out: Vec<u8> = []
+    let dec = b.file.nums(raw(v, "Decode"))
+    let data = d.clone()
+    let bits = if stencil { 1 } else { std.num.clamp(num(b.file.at(v, "BitsPerComponent"), 8.0).to_u64(), 1, 16) }
+    bits = if bits <= 1 { 1 } else if bits == 2 { 2 } else if bits <= 4 { 4 } else if bits <= 8 { 8 } else { 16 }
+    let kind: str = left
+    if kind == "CCITTFaxDecode" {
+        let p = b.file.at(v, "DecodeParms")
+        if p is .Arr(a) { p = if a.len() > 0 { b.file.real(a[a.len() - 1].clone()) } else { V.Null } }
+        data = fax(d, num(b.file.at(p, "K"), 0.0), num(b.file.at(p, "Columns"), 1728.0).to_u64(), ih, b.file.at(p, "BlackIs1") is .Yes(true), b.file.at(p, "EncodedByteAlign") is .Yes(true))
+        kind = ""
+    }
+    if kind == "DCTDecode" {
+        let s: u32 = 8
+        while s > 1 && iw * s.to_u64() / 16 >= gw && ih * s.to_u64() / 16 >= gh { s = s / 2 }
+        let img: Option<image.Image> = try { .Some(image.jpeg_decode(d, image.Caps { max_pixels: 90_000_000 }, s)?) } catch { _ => .None }
+        let .Some(q) = img else { b.lack = "a damaged JPEG"; return .None }
+        w = q.w.to_u64()
+        h = q.h.to_u64()
+        out = q.pixels
+        let cs = b.file.space(raw(v, "ColorSpace"), res, 0)
+        let one = cs is .Indexed { .. } || (cs is .Tint { n, .. } && n == 1)
+        let turned = dec.len() >= 2 && dec[0] > dec[1]
+        if one { let lut: Vec<u32> = Vec.from_fn(256, { i => cs.rgb([if cs is .Indexed { .. } { i.to_f64() } else { i.to_f64() / 255.0 }]) }); for i in 0..w * h { let c = lut[(if turned { 255 - out[4 * i] } else { out[4 * i] }).to_u64()]; out[4 * i] = ((c >> 16) & 255).to_u8(); out[4 * i + 1] = ((c >> 8) & 255).to_u8(); out[4 * i + 2] = (c & 255).to_u8() } } else if turned && !(cs is .Cmyk) { for i in 0..w * h { for q2 in 0..3u64 { out[4 * i + q2] = 255 - out[4 * i + q2] } } }
+    } else if kind == "JPXDecode" || kind == "JBIG2Decode" {
+        b.lack = if kind == "JPXDecode" { "JPEG 2000" } else { "JBIG2" }
+        // A pale plate where the picture belongs, so the page keeps its shape.
+        w = 1
+        h = 1
+        out = [226, 222, 220, 255]
+        return .Some((w, h, out))
+    } else if stencil {
+        let on: u8 = if dec.len() >= 2 && dec[0] > dec[1] { 1 } else { 0 }
+        let c = b.g.fill
+        let (r, g, bl) = (((c >> 16) & 255).to_u8(), ((c >> 8) & 255).to_u8(), (c & 255).to_u8())
+        let step = (w + 7) / 8
+        out = Vec.with_capacity(w * h * 4)
+        for y in 0..h { for x in 0..w { let q = y * step + x / 8; let bit: u8 = if q < data.len() { (data[q] >> (7 - x % 8).to_u8()) & 1 } else { 1 - on }; out.push(r); out.push(g); out.push(bl); out.push(if bit == on { 255 } else { 0 }) } }
+        return .Some((w, h, out))
+    } else {
+        let cs = b.file.space(raw(v, "ColorSpace"), res, 0)
+        let n = std.num.max(cs.count(), 1)
+        let step = (w * n * bits + 7) / 8
+        // Colours to leave out, as ranges of samples.
+        let keyed = b.file.nums(raw(v, "Mask"))
+        let key = keyed.len() >= 2 * n
+        let top = ((1u64 << bits) - 1).to_f64()
+        out = Vec.with_capacity(w * h * 4)
+        if n == 1 && bits <= 8 {
+            let ind = cs is .Indexed { .. }
+            let (d0, d1): (f64, f64) = if dec.len() >= 2 { (dec[0], dec[1]) } else if ind { (0.0, top) } else if cs is .Lab { .. } { (0.0, 100.0) } else { (0.0, 1.0) }
+            let lut: Vec<u32> = Vec.from_fn(1u64 << bits, { i => { let c = cs.rgb([d0 + i.to_f64() * (d1 - d0) / top]); if key && i.to_f64() >= keyed[0] && i.to_f64() <= keyed[1] { c & 0xFFFFFF } else { c } } })
+            let mask = ((1u32 << bits.to_u32()) - 1).to_u8()
+            for y in 0..h { for x in 0..w {
+                let q = y * step + x * bits / 8
+                let s: u8 = if q >= data.len() { 0 } else if bits == 8 { data[q] } else { (data[q] >> (8 - bits - x * bits % 8).to_u8()) & mask }
+                let c = if q >= data.len() && !ind { 0xFFFFFFFF } else { lut[s.to_u64()] }
+                out.push(((c >> 16) & 255).to_u8())
+                out.push(((c >> 8) & 255).to_u8())
+                out.push((c & 255).to_u8())
+                out.push((c >> 24).to_u8())
+            } }
+        } else if cs is .Rgb && bits == 8 && dec.len() == 0 && !key {
+            for y in 0..h { let q = y * step; for x in 0..w { let p = q + 3 * x; if p + 2 < data.len() { out.push(data[p]); out.push(data[p + 1]); out.push(data[p + 2]) } else { out.push(255); out.push(255); out.push(255) }; out.push(255) } }
+        } else {
+            let lo: Vec<f64> = []
+            let hi: Vec<f64> = []
+            for i in 0..n { if dec.len() >= 2 * n { lo.push(dec[2 * i]); hi.push(dec[2 * i + 1]) } else if cs is .Lab { range, .. } { if i == 0 { lo.push(0.0); hi.push(100.0) } else if range.len() == 4 { lo.push(range[2 * i - 2]); hi.push(range[2 * i - 1]) } else { lo.push(-100.0); hi.push(100.0) } } else { lo.push(0.0); hi.push(1.0) } }
+            let last: Vec<u64> = Vec.filled(n, 1u64 << 40)
+            let v: Vec<f64> = Vec.filled(n, 0.0)
+            let c: u32 = 0xFFFFFFFF
+            for y in 0..h { for x in 0..w {
+                let same = true
+                for i in 0..n { let s = take_bits(data, y * step * 8 + (x * n + i) * bits, bits); if s != last[i] { same = false; last[i] = s } }
+                if !same {
+                    let out_ = key
+                    for i in 0..n { let s = last[i].to_f64(); v[i] = lo[i] + s * (hi[i] - lo[i]) / top; if key { if s < keyed[2 * i] || s > keyed[2 * i + 1] { out_ = false } } }
+                    c = cs.rgb(v)
+                    if out_ { c = c & 0xFFFFFF }
+                }
+                out.push(((c >> 16) & 255).to_u8())
+                out.push(((c >> 8) & 255).to_u8())
+                out.push((c & 255).to_u8())
+                out.push((c >> 24).to_u8())
+            } }
+        }
+    }
+    // See-through pictures carry their mask as another picture.
+    let sm = b.file.at(v, "SMask")
+    let hard = false
+    if !(sm is .Stream { .. }) { sm = b.file.at(v, "Mask"); hard = true }
+    if sm is .Stream { .. } {
+        let mw = num(b.file.at(sm, "Width"), 0.0).to_u64()
+        let mh = num(b.file.at(sm, "Height"), 0.0).to_u64()
+        let (md, ml) = b.file.decode(sm)
+        if mw > 0 && mh > 0 && mw <= 60000 && mh <= 60000 && mw * mh <= 90_000_000 {
+            if b.samples(sm, md, ml, mw, mh, gw, gh, res, hard) is .Some((aw, ah, a)) {
+                let ch: u64 = if hard { 3 } else { 0 }
+                if aw * ah > w * h {
+                    let big_: Vec<u8> = Vec.with_capacity(aw * ah * 4)
+                    for y in 0..ah { for x in 0..aw { let q = (y * h / ah * w + x * w / aw) * 4; big_.push(out[q]); big_.push(out[q + 1]); big_.push(out[q + 2]); big_.push(a[(y * aw + x) * 4 + ch]) } }
+                    return .Some((aw, ah, big_))
+                }
+                for y in 0..h { for x in 0..w { out[(y * w + x) * 4 + 3] = a[(y * ah / h * aw + x * aw / w) * 4 + ch] } }
+            }
+        }
+    }
+    .Some((w, h, out))
+}
+
+// ── Fax ─────────────────────────────────────────────────────────────────────────────────────
+
+const WHITE: str = "00110101 000111 0111 1000 1011 1100 1110 1111 10011 10100 00111 01000 001000 000011 110100 110101 101010 101011 0100111 0001100 0001000 0010111 0000011 0000100 0101000 0101011 0010011 0100100 0011000 00000010 00000011 00011010 00011011 00010010 00010011 00010100 00010101 00010110 00010111 00101000 00101001 00101010 00101011 00101100 00101101 00000100 00000101 00001010 00001011 01010010 01010011 01010100 01010101 00100100 00100101 01011000 01011001 01011010 01011011 01001010 01001011 00110010 00110011 00110100 11011 10010 010111 0110111 00110110 00110111 01100100 01100101 01101000 01100111 011001100 011001101 011010010 011010011 011010100 011010101 011010110 011010111 011011000 011011001 011011010 011011011 010011000 010011001 010011010 011000 010011011"
+const BLACK: str = "0000110111 010 11 10 011 0011 0010 00011 000101 000100 0000100 0000101 0000111 00000100 00000111 000011000 0000010111 0000011000 0000001000 00001100111 00001101000 00001101100 00000110111 00000101000 00000010111 00000011000 000011001010 000011001011 000011001100 000011001101 000001101000 000001101001 000001101010 000001101011 000011010010 000011010011 000011010100 000011010101 000011010110 000011010111 000001101100 000001101101 000011011010 000011011011 000001010100 000001010101 000001010110 000001010111 000001100100 000001100101 000001010010 000001010011 000000100100 000000110111 000000111000 000000100111 000000101000 000001011000 000001011001 000000101011 000000101100 000001011010 000001100110 000001100111 0000001111 000011001000 000011001001 000001011011 000000110011 000000110100 000000110101 0000001101100 0000001101101 0000001001010 0000001001011 0000001001100 0000001001101 0000001110010 0000001110011 0000001110100 0000001110101 0000001110110 0000001110111 0000001010010 0000001010011 0000001010100 0000001010101 0000001011010 0000001011011 0000001100100 0000001100101"
+const LONG: str = "00000001000 00000001100 00000001101 000000010010 000000010011 000000010100 000000010101 000000010110 000000010111 000000011100 000000011101 000000011110 000000011111"
+
+fn runs_of(s: str) -> Vec<u16> {
+    // Indexed by the code with a one in front of it: run length plus one, or nothing.
+    let t: Vec<u16> = Vec.filled(1 << 14, 0u16)
+    let i: u64 = 0
+    for w in s.split(" ") { let b: [u8] = w; let k: u64 = 1; for c in b { k = k * 2 + (c - '0').to_u64() }; t[k] = ((if i < 64 { i } else { (i - 63) * 64 }) + 1).to_u16(); i += 1 }
+    i = 0
+    for w in LONG.split(" ") { let b: [u8] = w; let k: u64 = 1; for c in b { k = k * 2 + (c - '0').to_u64() }; t[k] = (1792 + i * 64 + 1).to_u16(); i += 1 }
+    t
+}
+
+struct Bits { d: Vec<u8>, at: u64 }
+fn Bits.take(mut b: Bits) -> u64 { let q = b.at / 8; let v: u64 = if q < b.d.len() { ((b.d[q] >> (7 - b.at % 8).to_u8()) & 1).to_u64() } else { 0 }; b.at += 1; v }
+fn Bits.peek(b: Bits, n: u64) -> u64 { let v: u64 = 0; for i in b.at..b.at + n { let q = i / 8; v = v * 2 + (if q < b.d.len() { ((b.d[q] >> (7 - i % 8).to_u8()) & 1).to_u64() } else { 0 }) }; v }
+
+fn Bits.run(mut b: Bits, t: Vec<u16>) -> Option<u64> {
+    let sum: u64 = 0
+    loop {
+        let k: u64 = 1
+        let got: u64 = 0
+        for _ in 0..13u64 { k = k * 2 + b.take(); if t[k] > 0 { got = t[k].to_u64(); break } }
+        if got == 0 { return .None }
+        sum += got - 1
+        if got - 1 < 64 { return .Some(sum) }
+    }
+}
+
+/// Group 3 and Group 4 fax data to one bit a pixel, padded to bytes a row.
+pub fn fax(d: Vec<u8>, k: f64, cols: u64, rows: u64, black1: bool, align: bool) -> Vec<u8> {
+    let b = Bits { d: d.clone(), at: 0 }
+    let (tw, tb) = (runs_of(WHITE), runs_of(BLACK))
+    let step = (cols + 7) / 8
+    let out: Vec<u8> = Vec.with_capacity(step * rows)
+    // Where the colour changes in the row above, always starting with white.
+    let up: Vec<u64> = [cols, cols]
+    let end = d.len() * 8
+    if cols == 0 || cols > 100000 { return out }
+    for y in 0..rows {
+        if b.at >= end { break }
+        if align { b.at = (b.at + 7) / 8 * 8 }
+        let two = k < 0.0
+        // Lines may begin with an end-of-line mark, then a bit that says how they are coded.
+        let z: u64 = 0
+        while k >= 0.0 && b.at + 12 <= end && b.peek(11) == 0 { while b.at < end && b.peek(1) == 0 { b.at += 1 }; b.at += 1; z += 1; if k > 0.0 { two = b.take() == 0 }; if z > 5 { break } }
+        if z > 5 { break }
+        if k < 0.0 && b.peek(24) == 0x001001 { break }
+        let cur: Vec<u64> = []
+        let a: u64 = 0
+        let dark = false
+        let bad = false
+        let start = true
+        if !two {
+            while a < cols { let .Some(r) = b.run(if dark { tb } else { tw }) else { bad = true; break }; a = std.num.min(a + r, cols); cur.push(a); dark = !dark }
+        } else {
+            let i: u64 = 0
+            while a < cols {
+                // The next change above, to the right of here, into the other colour.
+                i = if dark { 1 } else { 0 }
+                while i < up.len() && (up[i] < a || (up[i] == a && !start)) { i += 2 }
+                let b1 = if i < up.len() { up[i] } else { cols }
+                let b2 = if i + 1 < up.len() { up[i + 1] } else { cols }
+                if b.take() == 1 { a = b1; cur.push(a); dark = !dark; start = false; continue }
+                let q = b.take() * 2 + b.take()
+                if q == 1 {
+                    let .Some(r1) = b.run(if dark { tb } else { tw }) else { bad = true; break }
+                    let .Some(r2) = b.run(if dark { tw } else { tb }) else { bad = true; break }
+                    a = std.num.min(a + r1, cols)
+                    cur.push(a)
+                    a = std.num.min(a + r2, cols)
+                    cur.push(a)
+                    start = false
+                    continue
+                }
+                let off: i64 = 0
+                if q == 3 { off = 1 } else if q == 2 { off = -1 } else {
+                    if b.take() == 1 { a = b2; start = false; continue }
+                    let e = b.take()
+                    if e == 1 { off = if b.take() == 1 { 2 } else { -2 } } else { if b.take() == 1 { off = if b.take() == 1 { 3 } else { -3 } } else { bad = true; break } }
+                }
+                let n = b1.to_i64() + off
+                a = std.num.min(if n < a.to_i64() { a } else { n.to_u64() }, cols)
+                cur.push(a)
+                dark = !dark
+                start = false
+            }
+        }
+        if bad && cur.len() == 0 && k < 0.0 { break }
+        let row: Vec<u8> = Vec.filled(step, if black1 { 0u8 } else { 255u8 })
+        let j: u64 = 0
+        while j < cur.len() { let e = if j + 1 < cur.len() { cur[j + 1] } else { cols }; for x in cur[j]..std.num.max(e, cur[j]) { let bit: u8 = 128 >> (x % 8).to_u8(); row[x / 8] = if black1 { row[x / 8] | bit } else { row[x / 8] & (255 - bit) } }; j += 2 }
+        for x in row { out.push(x) }
+        if bad && k < 0.0 { break }
+        while cur.len() < 2 || cur[cur.len() - 1] < cols { cur.push(cols) }
+        cur.push(cols)
+        cur.push(cols)
+        up = cur
+        let _ = y
+    }
+    while out.len() < step * rows { out.push(if black1 { 0 } else { 255 }) }
+    out
+}

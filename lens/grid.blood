@@ -1,0 +1,236 @@
+/// Tables on slides. A table style colours the whole table, then its bands, then its first and last
+/// rows and columns, each over the one before.
+namespace lens
+
+fn edge_of(k: str, c: str, w: str) -> str { "<$k><ln w='$w'><solidFill><schemeClr val='$c'/></solidFill></ln></$k>" }
+
+/// The styles PowerPoint has built in, by the first part of their long numbers: a family and the
+/// accent it is in, 0 for black. Other programs refer to them without writing them out.
+const FAMILIES: str = "3C2FFA5D T11 284E427A T12 69C7853C T13 775DCB02 T14 35758FB7 T15 08FB837D T16 D113A9D2 T21 18603FDC T22 306799F8 T23 E269D01E T24 327F97BB T25 638B1855 T26 9D7B26C5 L10 3B4B98B0 L11 0E3FDE45 L12 C083E6E3 L13 D27102A9 L14 5FD0F851 L15 68D230F3 L16 7E9639D4 L20 69012ECD L21 72833802 L22 F2DE63D5 L23 17292A2E L24 5A111915 L25 912C8C85 L26 616DA210 L30 BC89EF96 L31 5DA37D80 L32 8799B23B L33 ED083AE6 L34 BDBED569 L35 E8B1032C L36 793D81CF M10 B301B821 M11 9DCAF9ED M12 1FECB4D8 M13 1E171933 M14 FABFCF23 M15 10A1B5D5 M16 073A0DAA M20 5C22544A M21 21E4AEA4 M22 F5AB1C69 M23 00A15C55 M24 7DF18680 M25 93296810 M26 8EC20E35 M30 6E25E649 M31 85BE263C M32 EB344D84 M33 EB9631B5 M34 74C1A8A3 M35 2A488322 M36 D7AC3CCA M40 69CF1AB2 M41 8A107856 M42 0505E3EF M43 C4B1156A M44 22838BEF M45 16D9F66E M46 E8034E78 D10 125E5076 D11 37CE84F3 D12 D03447BB D13 E929F9F4 D14 8FD4443E D15 AF606853 D16 5202B0CA D20 0660B408 D21 91EBBBCC D23 46F890A9 D25"
+
+fn built_in(id: str) -> str {
+    if id.starts_with("{5940675A") { return "<s><wholeTbl><tcTxStyle><schemeClr val='tx1'/></tcTxStyle><tcStyle><tcBdr>${edges_of("tx1", "left right top bottom insideH insideV")}</tcBdr></tcStyle></wholeTbl></s>" }
+    if id.len() < 10 { return "" }
+    let kind: str = ""
+    let hit = false
+    for w in FAMILIES.split(" ") { if hit { kind = w.clone(); break }; hit = id[1..9] == w }
+    if kind.len() != 3 { return "" }
+    let c: str = if kind[2..3] == "0" { "dk1" } else { "accent${kind[2..3]}" }
+    let f = kind[0..2].clone()
+    let head = "<tcTxStyle b='on'><schemeClr val='lt1'/></tcTxStyle><tcStyle><tcBdr>%</tcBdr>${solid_of(c, "")}</tcStyle>"
+    let bold = "<tcTxStyle b='on'/><tcStyle><tcBdr/></tcStyle>"
+    let whole_ = match f {
+        "T1" => "<tcTxStyle><schemeClr val='dk1'/></tcTxStyle><tcStyle><tcBdr>${edges_of(c, "left right top bottom insideH insideV")}</tcBdr></tcStyle>",
+        "T2" => "<tcTxStyle><schemeClr val='lt1'/></tcTxStyle><tcStyle><tcBdr>${edges_of(c, "left right top bottom")}</tcBdr>${solid_of(c, "")}</tcStyle>",
+        "L1" => "<tcTxStyle><schemeClr val='tx1'/></tcTxStyle><tcStyle><tcBdr>${edges_of(c, "top bottom")}</tcBdr></tcStyle>",
+        "L2" => "<tcTxStyle><schemeClr val='tx1'/></tcTxStyle><tcStyle><tcBdr>${edges_of(c, "left right top bottom")}</tcBdr></tcStyle>",
+        "L3" => "<tcTxStyle><schemeClr val='tx1'/></tcTxStyle><tcStyle><tcBdr>${edges_of(c, "left right top bottom insideH insideV")}</tcBdr></tcStyle>",
+        "M1" => "<tcTxStyle><schemeClr val='dk1'/></tcTxStyle><tcStyle><tcBdr>${edges_of(c, "left right top bottom insideH")}</tcBdr>${solid_of("lt1", "")}</tcStyle>",
+        "M2" => "<tcTxStyle><schemeClr val='dk1'/></tcTxStyle><tcStyle><tcBdr>${edges_of("lt1", "left right top bottom insideH insideV")}</tcBdr>${solid_of(c, "<tint val='20000'/>")}</tcStyle>",
+        "M3" => "<tcTxStyle><schemeClr val='dk1'/></tcTxStyle><tcStyle><tcBdr>${edges_of("dk1", "top bottom")}</tcBdr>${solid_of("lt1", "")}</tcStyle>",
+        "M4" => "<tcTxStyle><schemeClr val='dk1'/></tcTxStyle><tcStyle><tcBdr>${edges_of(c, "left right top bottom insideH insideV")}</tcBdr>${solid_of(c, "<tint val='20000'/>")}</tcStyle>",
+        "D1" => "<tcTxStyle><schemeClr val='lt1'/></tcTxStyle><tcStyle><tcBdr/>${solid_of(c, if c == "dk1" { "<tint val='20000'/>" } else { "" })}</tcStyle>",
+        _ => "<tcTxStyle><schemeClr val='dk1'/></tcTxStyle><tcStyle><tcBdr/>${solid_of(c, "<tint val='20000'/>")}</tcStyle>",
+    }
+    let band = match f { "T1" | "L3" | "L1" => solid_of(c, "<alpha val='${if f == "T1" { "40000" } else { "20000" }}'/>"), "T2" => solid_of("lt1", "<alpha val='20000'/>"), "M1" => solid_of(c, "<tint val='20000'/>"), "M3" => solid_of("dk1", "<tint val='20000'/>"), "D1" => solid_of(c, if c == "dk1" { "<tint val='40000'/>" } else { "<shade val='60000'/>" }), "L2" => "", _ => solid_of(c, "<tint val='40000'/>") }
+    let top = match f {
+        "T1" | "L2" | "M1" | "D2" => std.text.replace(head, "%", ""),
+        "L1" | "T2" => "<tcTxStyle b='on'/><tcStyle><tcBdr>${edge_of("bottom", if f == "T2" { "lt1" } else { c }, "12700")}</tcBdr></tcStyle>",
+        "L3" => "<tcTxStyle b='on'><schemeClr val='$c'/></tcTxStyle><tcStyle><tcBdr>${edge_of("bottom", c, "25400")}</tcBdr></tcStyle>",
+        "M2" => std.text.replace(head, "%", edge_of("bottom", "lt1", "38100")),
+        "M3" => std.text.replace(head, "%", edge_of("bottom", "dk1", "25400")),
+        "M4" => "<tcTxStyle b='on'><schemeClr val='$c'/></tcTxStyle><tcStyle><tcBdr/>${solid_of(c, "<tint val='20000'/>")}</tcStyle>",
+        _ => "<tcTxStyle b='on'/><tcStyle><tcBdr>${edge_of("bottom", "lt1", "25400")}</tcBdr>${solid_of("dk1", "")}</tcStyle>",
+    }
+    let foot = match f { "M2" => std.text.replace(head, "%", edge_of("top", "lt1", "38100")), "D1" => "<tcTxStyle b='on'/><tcStyle><tcBdr>${edge_of("top", "lt1", "25400")}</tcBdr>${solid_of(c, "<shade val='40000'/>")}</tcStyle>", _ => "<tcTxStyle b='on'/><tcStyle><tcBdr>${edge_of("top", if f == "T2" { "lt1" } else if f == "M3" || f == "D2" { "dk1" } else { c }, if f == "L1" { "12700" } else { "25400" })}</tcBdr></tcStyle>" }
+    let side = if f == "M2" || f == "M3" { std.text.replace(head, "%", "") } else { bold }
+    let stripes = if band.is_empty() { "<band1H><tcStyle><tcBdr>${edges_of(c, "top bottom")}</tcBdr></tcStyle></band1H><band1V><tcStyle><tcBdr>${edges_of(c, "left right")}</tcBdr></tcStyle></band1V>" } else { "<band1H><tcStyle>$band</tcStyle></band1H><band1V><tcStyle>$band</tcStyle></band1V>" }
+    "<s><wholeTbl>$whole_</wholeTbl>$stripes<lastCol>$side</lastCol><firstCol>$side</firstCol><lastRow>$foot</lastRow><firstRow>$top</firstRow></s>"
+}
+
+fn edges_of(c: str, which: str) -> str { let o: str = ""; for k in which.split(" ") { o.push(edge_of(k, c, "12700")) }; o }
+fn solid_of(c: str, how: str) -> str { "<fill><solidFill><schemeClr val='$c'>$how</schemeClr></solidFill></fill>" }
+
+/// Part of a table style and the cells it covers: rows `r0..r1`, columns `c0..c1`.
+@derive(Copy)
+struct Zone { at: At, r0: u64, r1: u64, c0: u64, c1: u64 }
+
+/// Which parts of the style are on, and the rows and columns the bands run over.
+@derive(Copy)
+struct Plan { st: At, nr: u64, nc: u64, r0: u64, re: u64, c0: u64, ce: u64, fr: bool, lr: bool, fc: bool, lc: bool, bh: bool, bv: bool }
+
+fn Deck.zone(d: Deck, st: At, n: str, r0: u64, r1: u64, c0: u64, c1: u64, mut v: Vec<Zone>) { let k = d.kid(st, n); if k.some() { v.push(Zone { at: k, r0, r1, c0, c1 }) } }
+
+/// The parts of the style that have a say in one cell, weakest first.
+fn Book.zones(b: Book, p: Plan, r: u64, c: u64) -> Vec<Zone> {
+    let v: Vec<Zone> = []
+    if !p.st.some() { return v }
+    let (nr, nc) = (p.nr, p.nc)
+    b.d.zone(p.st, "wholeTbl", 0, nr, 0, nc, mut v)
+    if p.bv && c >= p.c0 && c < p.ce { b.d.zone(p.st, if (c - p.c0) % 2 == 0 { "band1V" } else { "band2V" }, p.r0, p.re, c, c + 1, mut v) }
+    if p.bh && r >= p.r0 && r < p.re { b.d.zone(p.st, if (r - p.r0) % 2 == 0 { "band1H" } else { "band2H" }, r, r + 1, 0, nc, mut v) }
+    if p.lc && c + 1 == nc { b.d.zone(p.st, "lastCol", 0, nr, c, nc, mut v) }
+    if p.fc && c == 0 { b.d.zone(p.st, "firstCol", 0, nr, 0, 1, mut v) }
+    if p.lr && r + 1 == nr { b.d.zone(p.st, "lastRow", r, nr, 0, nc, mut v) }
+    if p.fr && r == 0 { b.d.zone(p.st, "firstRow", 0, 1, 0, nc, mut v) }
+    // The four corners may be told apart.
+    if p.fr && r == 0 && c == 0 { b.d.zone(p.st, "nwCell", 0, 1, 0, 1, mut v) }
+    if p.fr && r == 0 && c + 1 == nc { b.d.zone(p.st, "neCell", 0, 1, c, nc, mut v) }
+    if p.lr && r + 1 == nr && c == 0 { b.d.zone(p.st, "swCell", r, nr, 0, 1, mut v) }
+    if p.lr && r + 1 == nr && c + 1 == nc { b.d.zone(p.st, "seCell", r, nr, c, nc, mut v) }
+    v
+}
+
+struct Cell { at: At, r: u64, c: u64, rows: u64, cols: u64, pars: Vec<Par> }
+
+fn Book.sheet_style(mut b: Book, id: str) -> At needs { std.sys.Fs } {
+    if b.kin(0, "tableStyles") is .Some(d) { for s in b.d.kids(b.d.root(d)) { if b.d.attr(s, "styleId") == id { return s } } }
+    let src = built_in(id)
+    if src.is_empty() { return NONE }
+    let name = "built-in $id"
+    if b.d.docs.find_index({ d => d.name == name }) is .Some(i) { b.d.docs[i].used = b.d.beat; return b.d.root(i) }
+    let d = Doc.read(name, bytes_of(src))
+    d.used = b.d.beat
+    b.d.docs.push(d)
+    b.d.root(b.d.docs.len() - 1)
+}
+
+fn Book.table(mut b: Book, mut t: vein.Fonts, a: At, s: Seat) needs { std.sys.Fs } {
+    let u = 12700.0
+    let pr = b.d.kid(a, "tblPr")
+    let cols: Vec<f64> = [0.0]
+    for g in b.d.kids(b.d.kid(a, "tblGrid")) { if b.d.is(g, "gridCol") { cols.push(cols[cols.len() - 1] + std.f64.max(b.d.num(g, "w", 0.0) / u, 0.0)) } }
+    let nc = cols.len() - 1
+    let trs: Vec<At> = [r for r in b.d.kids(a) if b.d.is(r, "tr")]
+    let nr = trs.len()
+    if nc == 0 || nr == 0 || nc > 500 { return }
+    // The table is as wide as its columns, whatever its frame says, unless a group stretched it.
+    let id = b.d.kid(pr, "tableStyleId")
+    let st = if id.some() { b.sheet_style(std.text.trim(b.d.text(id)).clone()) } else { NONE }
+    let (fr, lr, fc, lc, bh, bv) = (b.d.yes(pr, "firstRow", false), b.d.yes(pr, "lastRow", false), b.d.yes(pr, "firstCol", false), b.d.yes(pr, "lastCol", false), b.d.yes(pr, "bandRow", false), b.d.yes(pr, "bandCol", false))
+    let r0: u64 = if fr { 1 } else { 0 }
+    let c0: u64 = if fc { 1 } else { 0 }
+    let (re, ce) = (if lr && nr > 0 { nr - 1 } else { nr }, if lc { nc - 1 } else { nc })
+    let plan = Plan { st, nr, nc, r0, re, c0, ce, fr, lr, fc, lc, bh, bv }
+    // The cells, with their text ready to be set.
+    let cells: Vec<Cell> = []
+    let from = b.d.kid(b.d.root_of_deck(), "defaultTextStyle")
+    let where_: Vec<u64> = Vec.filled(nr * nc, 0u64)
+    for r in 0..nr {
+        let c: u64 = 0
+        for x in b.d.kids(trs[r]) {
+            if !b.d.is(x, "tc") || c >= nc { continue }
+            if !b.d.yes(x, "hMerge", false) && !b.d.yes(x, "vMerge", false) {
+                let (gs, rs) = (vein.within64(b.d.num(x, "gridSpan", 1.0), 1.0, (nc - c).to_f64()).to_u64(), vein.within64(b.d.num(x, "rowSpan", 1.0), 1.0, (nr - r).to_f64()).to_u64())
+                let over = PLAINLY
+                for z in b.zones(plan, r, c) {
+                    let q = b.d.kid(z.at, "tcTxStyle")
+                    if !q.some() { continue }
+                    let f = b.d.ink_in(q, 0xFF000000)
+                    if f is .Some(i) { over.ink = i }
+                    let fo = b.d.kid(q, "fontRef")
+                    if fo.some() { over.font = match b.d.attr(fo, "idx") { "major" => 1, "minor" => 2, _ => over.font } }
+                    match b.d.attr(q, "b") { "on" => over.bold = 1, "off" => over.bold = 2, _ => () }
+                    match b.d.attr(q, "i") { "on" => over.slant = 1, "off" => over.slant = 2, _ => () }
+                }
+                let body = b.d.kid(x, "txBody")
+                let pars = b.paras(mut t, body, [from, b.d.kid(body, "lstStyle")], over, 0xFF000000)
+                cells.push(Cell { at: x, r, c, rows: rs, cols: gs, pars })
+                for i in r..r + rs { for j in c..c + gs { where_[i * nc + j] = cells.len() } }
+            }
+            c += 1
+        }
+    }
+    // Rows grow until their text fits.
+    let tall: Vec<f64> = [std.f64.max(b.d.num(r, "h", 0.0) / u, 1.0) for r in trs]
+    for pass in 0..2u8 { for c in cells {
+        if (c.rows > 1) != (pass == 1) { continue }
+        let q = b.d.kid(c.at, "tcPr")
+        if !b.d.attr(q, "vert").is_empty() && b.d.attr(q, "vert") != "horz" { continue }
+        let f = b.cell_frame(q, cols[c.c + c.cols] - cols[c.c], 1.0e6)
+        let need = b.compose(mut t, c.pars, f, 1.0, 0.0).h + (b.d.num(q, "marT", 45720.0) + b.d.num(q, "marB", 45720.0)) / u
+        let have: f64 = 0.0
+        for i in c.r..c.r + c.rows { have += tall[i] }
+        if need > have + 0.05 { tall[c.r + c.rows - 1] += need - have }
+    } }
+    let rows: Vec<f64> = [0.0]
+    for h in tall { rows.push(rows[rows.len() - 1] + h) }
+    let m = s.m
+    let whole: [f64; 4] = [0.0, 0.0, cols[nc], rows[nr]]
+    if !b.quiet {
+        let g = b.wash(pr, 0xFF000000, whole, m)
+        if g is .None {
+            let y = b.d.kid(st, "tblBg")
+            g = b.wash(b.d.kid(y, "fill"), 0xFF000000, whole, m)
+            let e = b.d.kid(y, "fillRef")
+            if e.some() { let l = b.d.styled("fillStyleLst", b.d.num(e, "idx", 0.0).to_u64()); let ph = b.d.ink_in(e, 0xFF000000) ?? 0xFF000000; if l.some() { g = b.wash_one(l, ph, whole, m) } }
+        }
+        if g is .Some(f) { b.pour_in(mut t, f, oblong(0.0, 0.0, cols[nc], rows[nr]), whole, m, 1) }
+        for c in cells {
+            let box: [f64; 4] = [cols[c.c], rows[c.r], cols[c.c + c.cols] - cols[c.c], rows[c.r + c.rows] - rows[c.r]]
+            let f = b.wash(b.d.kid(c.at, "tcPr"), 0xFF000000, box, m)
+            if f is .None {
+                for z in b.zones(plan, c.r, c.c) {
+                    let q = b.d.kid(z.at, "tcStyle")
+                    if b.wash(b.d.kid(q, "fill"), 0xFF000000, box, m) is .Some(y) { f = .Some(y) }
+                    let e = b.d.kid(q, "fillRef")
+                    if e.some() { let l = b.d.styled("fillStyleLst", b.d.num(e, "idx", 0.0).to_u64()); let ph = b.d.ink_in(e, 0xFF000000) ?? 0xFF000000; if l.some() { if b.wash_one(l, ph, box, m) is .Some(y) { f = .Some(y) } } }
+                }
+            }
+            if f is .Some(y) { b.pour_in(mut t, y, oblong(box[0], box[1], box[2], box[3]), box, m, 1) }
+        }
+        for c in cells {
+            let q = b.d.kid(c.at, "tcPr")
+            let (x0, x1, y0, y1) = (cols[c.c], cols[c.c + c.cols], rows[c.r], rows[c.r + c.rows])
+            let zs = b.zones(plan, c.r, c.c)
+            for e in 0..4u8 {
+                // Its own line, else what the neighbour says about the same edge, else the style's.
+                let ln = b.d.kid(q, match e { 0 => "lnL", 1 => "lnR", 2 => "lnT", _ => "lnB" })
+                if !ln.some() {
+                    let (nr_, nc_): (i64, i64) = match e { 0 => (c.r.to_i64(), c.c.to_i64() - 1), 1 => (c.r.to_i64(), (c.c + c.cols).to_i64()), 2 => (c.r.to_i64() - 1, c.c.to_i64()), _ => ((c.r + c.rows).to_i64(), c.c.to_i64()) }
+                    if nr_ >= 0 && nc_ >= 0 && nr_ < nr.to_i64() && nc_ < nc.to_i64() { let i = where_[nr_.to_u64() * nc + nc_.to_u64()]; if i > 0 { ln = b.d.kid(b.d.kid(cells[i - 1].at, "tcPr"), match e { 0 => "lnR", 1 => "lnL", 2 => "lnB", _ => "lnT" }) } }
+                }
+                let from_: Vec<At> = []
+                let hue_: u32 = 0xFF000000
+                if ln.some() { from_.push(ln) } else {
+                    for z in zs {
+                        let bd = b.d.sub(z.at, "tcStyle/tcBdr")
+                        if !bd.some() { continue }
+                        let n = match e { 0 => if c.c == z.c0 { "left" } else { "insideV" }, 1 => if c.c + c.cols == z.c1 { "right" } else { "insideV" }, 2 => if c.r == z.r0 { "top" } else { "insideH" }, _ => if c.r + c.rows == z.r1 { "bottom" } else { "insideH" } }
+                        let k = b.d.sub(bd, "$n/ln")
+                        if k.some() { from_ = [k] }
+                        let y = b.d.sub(bd, "$n/lnRef")
+                        if y.some() { let e_ = b.d.styled("lnStyleLst", b.d.num(y, "idx", 0.0).to_u64()); from_ = if e_.some() { [e_] } else { [] }; hue_ = b.d.ink_in(y, 0xFF000000) ?? 0xFF000000 }
+                    }
+                }
+                if from_.len() == 0 { continue }
+                if b.rim(from_, hue_, whole, m) is .Some(r0_) {
+                    let r = r0_
+                    r.cap = 2
+                    let l = Shape.new()
+                    match e { 0 => { l.go(x0, y0); l.line(x0, y1) }, 1 => { l.go(x1, y0); l.line(x1, y1) }, 2 => { l.go(x0, y0); l.line(x1, y0) }, _ => { l.go(x0, y1); l.line(x1, y1) } }
+                    b.draw_line(mut t, l, r, m)
+                }
+            }
+        }
+    }
+    for c in cells {
+        let q = b.d.kid(c.at, "tcPr")
+        let (w, h) = (cols[c.c + c.cols] - cols[c.c], rows[c.r + c.rows] - rows[c.r])
+        let any = false
+        for p in c.pars { if !p.text.is_empty() { any = true } }
+        if !any { continue }
+        let o = times6([1.0, 0.0, 0.0, 1.0, cols[c.c], rows[c.r]], m)
+        match b.d.attr(q, "vert") {
+            "vert" | "eaVert" => { let f = b.cell_frame(q, h, w); let _ = b.prose(mut t, c.pars, f, times6([0.0, 1.0, -1.0, 0.0, w, 0.0], o)) },
+            "vert270" => { let f = b.cell_frame(q, h, w); let _ = b.prose(mut t, c.pars, f, times6([0.0, -1.0, 1.0, 0.0, 0.0, h], o)) },
+            _ => { let f = b.cell_frame(q, w, h); let _ = b.prose(mut t, c.pars, f, o) },
+        }
+    }
+}
+
+fn Book.cell_frame(b: Book, q: At, w: f64, h: f64) -> Frame {
+    let u = 12700.0
+    let (l, r, t, e) = (b.d.num(q, "marL", 91440.0) / u, b.d.num(q, "marR", 91440.0) / u, b.d.num(q, "marT", 45720.0) / u, b.d.num(q, "marB", 45720.0) / u)
+    Frame { x: l, y: t, w: std.f64.max(w - l - r, 1.0), h: std.f64.max(h - t - e, 1.0), anchor: match b.d.attr(q, "anchor") { "ctr" => 1, "b" => 2, _ => 0 }, wrap: true, cols: 1, gutter: 0.0, fit: false, scale: 1.0, less: 0.0, mid: false }
+}

@@ -1,0 +1,818 @@
+/// Obsidian-flavoured Markdown to HTML. Blocks first: each container strips its own prefix and
+/// hands the rest to the same function, so quotes, callouts and lists nest to any depth.
+///
+/// Blocks carry `data-l`, their line in the source, which is how a tapped checkbox or a scroll
+/// position finds its way back to the file.
+namespace atrium.md
+
+pub struct Opts {
+    /// Link text to resolved vault path; `""` marks a link that leads nowhere yet.
+    targets: Map<str, str>
+    /// Link text to the already rendered HTML of an embedded note.
+    embeds: Map<str, str>
+    /// Obsidian shows a single line break; CommonMark folds it into a space.
+    soft_breaks: bool = true
+    dark: bool = true
+    /// Off inside canvas cards and other places where a tap must not toggle a task.
+    tasks: bool = true
+}
+
+pub fn Opts.new() -> Opts { Opts { targets: Map.new(), embeds: Map.new() } }
+
+pub struct Ref { href: str, title: str }
+
+pub struct Ctx {
+    out: std.bytes.Bytes
+    opts: Opts
+    refs: Map<str, Ref>
+    notes: Map<str, str>
+    used: Vec<str>
+    depth: u64
+}
+
+priv const MAX_DEPTH: u64 = 24
+
+pub fn render(src: str, move opts: Opts) -> str {
+    let c = Ctx { out: std.bytes.Bytes.with_capacity(src.len() * 2), opts, refs: Map.new(), notes: Map.new(), used: [], depth: 0 }
+    let b: [u8] = src
+    collect(mut c, b)
+    let skip = front_end(b)
+    let base: u64 = 0
+    for i in 0..skip { if b[i] == '\n' { base += 1 } }
+    blocks(mut c, b[skip..b.len()], base, false)
+    footnotes(mut c)
+    atrium.txt.lossy(c.out)
+}
+
+/// Where the body starts after `---` front matter; 0 when there is none.
+pub fn front_end(s: [u8]) -> u64 {
+    if !atrium.txt.starts(s, 0, b"---\n") && !atrium.txt.starts(s, 0, b"---\r\n") { return 0 }
+    let at = atrium.txt.find(s, 0, s.len(), '\n') + 1
+    while at < s.len() {
+        let e = atrium.txt.find(s, at, s.len(), '\n')
+        let t = if e > at && s[e - 1] == '\r' { e - 1 } else { e }
+        if t - at == 3 && atrium.txt.starts(s, at, b"---") { return if e < s.len() { e + 1 } else { e } }
+        at = e + 1
+    }
+    0
+}
+
+/// Link and footnote definitions may come after their first use, so they are read first.
+priv fn collect(mut c: Ctx, s: [u8]) {
+    let fence = false
+    let ls = atrium.txt.lines(s)
+    let i: u64 = 0
+    while i < ls.len() {
+        let l = s[ls[i].a..ls[i].b]
+        let p = indent(l)
+        if p.cols < 4 && fence_at(l, p.at) is .Some(_) { fence = !fence }
+        if !fence && p.cols < 4 && p.at < l.len() && l[p.at] == '[' {
+            let e = atrium.txt.find(l, p.at, l.len(), ']')
+            if e + 1 < l.len() && l[e + 1] == ':' && e > p.at + 1 {
+                let label = std.text.lower(atrium.txt.lossy(l[p.at + 1..e]))
+                if l[p.at + 1] == '^' {
+                    let body = std.bytes.Bytes.new()
+                    body.push_bytes(l[e + 2..l.len()])
+                    while i + 1 < ls.len() {
+                        let n = s[ls[i + 1].a..ls[i + 1].b]
+                        let q = indent(n)
+                        if q.at >= n.len() || q.cols < 2 { break }
+                        body.push_byte('\n')
+                        body.push_bytes(n[q.at..n.len()])
+                        i += 1
+                    }
+                    let id = label[1..label.len()].clone()
+                    if !c.notes.contains(id) { c.notes.insert(id, atrium.txt.trimmed(body)) }
+                } else {
+                    let (a, b) = atrium.txt.trim(l[e + 2..l.len()])
+                    let rest = l[e + 2 + a..e + 2 + b]
+                    if rest.len() > 0 {
+                        let (href, title) = dest(rest)
+                        if !c.refs.contains(label) { c.refs.insert(label, Ref { href, title }) }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+/// Splits `url "title"`.
+pub fn dest(s: [u8]) -> (str, str) {
+    let n = s.len()
+    let e: u64 = 0
+    let from: u64 = 0
+    let next: u64 = 0
+    if n > 0 && s[0] == '<' {
+        from = 1
+        e = atrium.txt.find(s, 1, n, '>')
+        next = if e < n { e + 1 } else { e }
+    } else {
+        while e < n && !atrium.txt.is_space(s[e]) { e += 1 }
+        next = e
+    }
+    let href = atrium.txt.lossy(s[from..e])
+    let (a, b) = atrium.txt.trim(s[next..n])
+    let t = s[next + a..next + b]
+    let title = if t.len() >= 2 && (t[0] == '"' || t[0] == '\'' || t[0] == '(') { atrium.txt.lossy(t[1..t.len() - 1]) } else { "" }
+    (href, title)
+}
+
+@derive(Copy)
+pub struct Indent { cols: u64, at: u64 }
+
+/// Columns of leading white space (tabs stop every four) and the first other byte.
+pub fn indent(l: [u8]) -> Indent {
+    let cols: u64 = 0
+    let i: u64 = 0
+    while i < l.len() {
+        if l[i] == ' ' { cols += 1 } else if l[i] == '\t' { cols += 4 - cols % 4 } else { break }
+        i += 1
+    }
+    Indent { cols, at: i }
+}
+
+@derive(Copy)
+pub struct Fence { ch: u8, n: u64 }
+
+pub fn fence_at(l: [u8], at: u64) -> Option<Fence> {
+    if at >= l.len() { return .None }
+    let ch = l[at]
+    if ch != '`' && ch != '~' { return .None }
+    let n: u64 = 0
+    while at + n < l.len() && l[at + n] == ch { n += 1 }
+    if n < 3 { return .None }
+    if ch == '`' && atrium.txt.find(l, at + n, l.len(), '`') < l.len() { return .None }
+    .Some(Fence { ch, n })
+}
+
+pub fn heading_at(l: [u8], at: u64) -> u64 {
+    let n: u64 = 0
+    while at + n < l.len() && l[at + n] == '#' { n += 1 }
+    if n == 0 || n > 6 { return 0 }
+    if at + n < l.len() && l[at + n] != ' ' && l[at + n] != '\t' { return 0 }
+    n
+}
+
+pub fn is_rule(l: [u8], at: u64) -> bool {
+    if at >= l.len() { return false }
+    let ch = l[at]
+    if ch != '-' && ch != '*' && ch != '_' { return false }
+    let n: u64 = 0
+    for i in at..l.len() {
+        if l[i] == ch { n += 1 } else if l[i] != ' ' && l[i] != '\t' { return false }
+    }
+    n >= 3
+}
+
+@derive(Copy)
+pub struct Marker { ordered: bool, ch: u8, num: u64, body: u64, end: u64 }
+
+/// A list marker at `at`; `body` is where the text after it starts, `end` is just past the marker.
+pub fn marker_at(l: [u8], at: u64) -> Option<Marker> {
+    if at >= l.len() { return .None }
+    let ch = l[at]
+    let e = at
+    let num: u64 = 0
+    let ordered = false
+    if ch == '-' || ch == '*' || ch == '+' {
+        e = at + 1
+    } else if atrium.txt.is_digit(ch) {
+        while e < l.len() && atrium.txt.is_digit(l[e]) && e - at < 9 {
+            num = num * 10 + (l[e] - '0').to_u64()
+            e += 1
+        }
+        if e >= l.len() || (l[e] != '.' && l[e] != ')') { return .None }
+        ch = l[e]
+        ordered = true
+        e += 1
+    } else {
+        return .None
+    }
+    if e >= l.len() { return .Some(Marker { ordered, ch, num, body: e, end: e }) }
+    if l[e] != ' ' && l[e] != '\t' { return .None }
+    let b = e
+    while b < l.len() && (l[b] == ' ' || l[b] == '\t') { b += 1 }
+    // Five or more spaces after a marker start an indented code block inside the item.
+    if b - e > 4 || b >= l.len() { b = e + 1 }
+    .Some(Marker { ordered, ch, num, body: b, end: e })
+}
+
+/// The character of a task box such as `[x] ` at `at`.
+pub fn task_at(l: [u8], at: u64) -> Option<u8> {
+    if at + 2 >= l.len() || l[at] != '[' || l[at + 2] != ']' { return .None }
+    if at + 3 < l.len() && l[at + 3] != ' ' && l[at + 3] != '\t' { return .None }
+    .Some(l[at + 1])
+}
+
+priv fn is_blank(l: [u8]) -> bool { indent(l).at >= l.len() }
+
+priv fn open_line(mut c: Ctx, tag: str, line: u64) {
+    c.out.push_str("<")
+    c.out.push_str(tag)
+    c.out.push_str(" data-l=\"")
+    c.out.push_u64(line)
+    c.out.push_str("\"")
+}
+
+/// Whether a line would end the paragraph above it.
+priv fn interrupts(l: [u8], p: Indent) -> bool {
+    if p.cols >= 4 { return false }
+    let a = p.at
+    if heading_at(l, a) > 0 || is_rule(l, a) || fence_at(l, a) is .Some(_) || l[a] == '>' { return true }
+    if atrium.txt.starts(l, a, b"$$") || atrium.txt.starts(l, a, b"%%") { return true }
+    if marker_at(l, a) is .Some(m) { return m.body < l.len() && (!m.ordered || m.num == 1) }
+    html_block(l, a) > 0
+}
+
+/// 0: not HTML. 1: runs to a blank line. 2: runs to `-->`.
+priv fn html_block(l: [u8], a: u64) -> u8 {
+    if l[a] != '<' { return 0 }
+    if atrium.txt.starts(l, a, b"<!--") { return 2 }
+    let i = a + 1
+    if i < l.len() && l[i] == '/' { i += 1 }
+    let from = i
+    while i < l.len() && atrium.txt.is_alnum(l[i]) { i += 1 }
+    if i == from { return 0 }
+    let name = std.text.ascii_lower_str(atrium.txt.lossy(l[from..i]))
+    for t in BLOCK_TAGS { if t == name { return 1 } }
+    0
+}
+
+priv const BLOCK_TAGS: [str; 22] = ["div", "p", "table", "thead", "tbody", "tr", "td", "th", "details", "summary", "section", "article", "aside", "center", "figure", "figcaption", "ul", "ol", "li", "iframe", "video", "audio"]
+
+pub fn blocks(mut c: Ctx, s: [u8], base: u64, tight: bool) {
+    if c.depth >= MAX_DEPTH { return }
+    c.depth += 1
+    let ls = atrium.txt.lines(s)
+    let n = ls.len()
+    let i: u64 = 0
+    while i < n {
+        let l = s[ls[i].a..ls[i].b]
+        let p = indent(l)
+        if p.at >= l.len() { i += 1; continue }
+        if p.cols >= 4 { i = code_indented(mut c, s, ls, i, base); continue }
+        let a = p.at
+        if fence_at(l, a) is .Some(f) { i = code_fenced(mut c, s, ls, i, base, f, p); continue }
+        let h = heading_at(l, a)
+        if h > 0 { heading(mut c, l[a + h..l.len()], h, base + i); i += 1; continue }
+        if is_rule(l, a) { open_line(mut c, "hr", base + i); c.out.push_str(">"); i += 1; continue }
+        if l[a] == '>' { i = quote(mut c, s, ls, i, base); continue }
+        if atrium.txt.starts(l, a, b"$$") { i = math(mut c, s, ls, i, base); continue }
+        if atrium.txt.starts(l, a, b"%%") { i = comment(s, ls, i, a); continue }
+        if marker_at(l, a) is .Some(m) { i = list(mut c, s, ls, i, base, m, p); continue }
+        if definition(l, a) {
+            i += 1
+            // A footnote's continuation lines belong to it, not to the page.
+            if l[a + 1] == '^' {
+                while i < n {
+                    let q = indent(s[ls[i].a..ls[i].b])
+                    if q.cols < 2 || q.at >= ls[i].b - ls[i].a { break }
+                    i += 1
+                }
+            }
+            continue
+        }
+        let kind = html_block(l, a)
+        if kind > 0 {
+            let from = ls[i].a
+            let first = i
+            while i < n {
+                let k = s[ls[i].a..ls[i].b]
+                i += 1
+                if kind == 2 && atrium.txt.find_seq(k, 0, k.len(), b"-->") < k.len() { break }
+                if kind == 1 && i < n && is_blank(s[ls[i].a..ls[i].b]) { break }
+            }
+            open_line(mut c, "div", base + first)
+            c.out.push_str(" class=\"html\">")
+            html(mut c, s[from..ls[i - 1].b])
+            c.out.push_str("</div>")
+            continue
+        }
+        if i + 1 < n && atrium.txt.find(l, 0, l.len(), '|') < l.len() && table_rule(s[ls[i + 1].a..ls[i + 1].b]) {
+            let head = cells(l)
+            let rule = cells(s[ls[i + 1].a..ls[i + 1].b])
+            if head.len() == rule.len() { i = table(mut c, s, ls, i, base, move head, move rule); continue }
+        }
+        i = paragraph(mut c, s, ls, i, base, tight)
+    }
+    c.depth -= 1
+}
+
+priv fn definition(l: [u8], a: u64) -> bool {
+    if l[a] != '[' { return false }
+    let e = atrium.txt.find(l, a, l.len(), ']')
+    e > a + 1 && e + 1 < l.len() && l[e + 1] == ':' && (l[a + 1] == '^' || !is_blank(l[e + 2..l.len()]))
+}
+
+priv fn heading(mut c: Ctx, raw: [u8], h: u64, line: u64) {
+    let (a, b) = atrium.txt.trim(raw)
+    // Closing hashes are decoration.
+    let e = b
+    while e > a && raw[e - 1] == '#' { e -= 1 }
+    if e < b && (e == a || raw[e - 1] == ' ') {
+        while e > a && raw[e - 1] == ' ' { e -= 1 }
+        b = e
+    }
+    let t = raw[a..b]
+    open_line(mut c, "h$h", line)
+    c.out.push_str(" dir=\"auto\" data-h=\"")
+    atrium.txt.esc(mut c.out, slug(t))
+    c.out.push_str("\">")
+    inline(mut c, t)
+    c.out.push_str("</h$h>")
+}
+
+/// How a heading is written in a link: lower case, single spaces, no link syntax.
+pub fn slug(t: [u8]) -> str {
+    let o = std.bytes.Bytes.new()
+    let gap = false
+    for i in 0..t.len() {
+        let b = t[i]
+        if b == '#' || b == '|' || b == '^' || b == ':' || b == '[' || b == ']' || b == '`' || b == '*' || b == '%' || b == '\\' || atrium.txt.is_space(b) {
+            gap = true
+        } else {
+            if gap && o.len() > 0 { o.push_byte(' ') }
+            gap = false
+            o.push_byte(b)
+        }
+    }
+    std.text.lower(atrium.txt.lossy(o))
+}
+
+priv fn paragraph(mut c: Ctx, s: [u8], ls: Vec<atrium.txt.Span>, from: u64, base: u64, tight: bool) -> u64 {
+    let i = from + 1
+    let level: u64 = 0
+    while i < ls.len() {
+        let l = s[ls[i].a..ls[i].b]
+        let p = indent(l)
+        if p.at >= l.len() { break }
+        if p.cols < 4 {
+            let u = underline(l, p.at)
+            if u > 0 { level = u; break }
+            if interrupts(l, p) { break }
+            if i + 1 < ls.len() && atrium.txt.find(l, 0, l.len(), '|') < l.len() && table_rule(s[ls[i + 1].a..ls[i + 1].b]) { break }
+        }
+        i += 1
+    }
+    let text = std.bytes.Bytes.new()
+    for k in from..i {
+        let l = s[ls[k].a..ls[k].b]
+        if k > from { text.push_byte('\n') }
+        text.push_bytes(l[indent(l).at..l.len()])
+    }
+    if level > 0 {
+        heading(mut c, text, level, base + from)
+        return i + 1
+    }
+    if tight {
+        c.out.push_str("<span class=\"tl\" dir=\"auto\">")
+        inline(mut c, text)
+        c.out.push_str("</span>")
+    } else {
+        open_line(mut c, "p", base + from)
+        c.out.push_str(" dir=\"auto\">")
+        inline(mut c, text)
+        c.out.push_str("</p>")
+    }
+    i
+}
+
+/// Setext underline: 1 for `===`, 2 for `---`.
+priv fn underline(l: [u8], a: u64) -> u64 {
+    let ch = l[a]
+    if ch != '=' && ch != '-' { return 0 }
+    let i = a
+    while i < l.len() && l[i] == ch { i += 1 }
+    if !is_blank(l[i..l.len()]) { return 0 }
+    if ch == '=' { 1 } else { 2 }
+}
+
+priv fn code_indented(mut c: Ctx, s: [u8], ls: Vec<atrium.txt.Span>, from: u64, base: u64) -> u64 {
+    let last = from
+    let i = from
+    while i < ls.len() {
+        let l = s[ls[i].a..ls[i].b]
+        let p = indent(l)
+        if p.at < l.len() {
+            if p.cols < 4 { break }
+            last = i
+        }
+        i += 1
+    }
+    open_line(mut c, "pre", base + from)
+    c.out.push_str("><code>")
+    for k in from..last + 1 {
+        let l = s[ls[k].a..ls[k].b]
+        atrium.txt.esc(mut c.out, unindent(l, 4))
+        c.out.push_str("\n")
+    }
+    c.out.push_str("</code></pre>")
+    last + 1
+}
+
+/// Drops up to `cols` columns of leading white space.
+pub fn unindent(l: [u8], cols: u64) -> [u8] {
+    let got: u64 = 0
+    let i: u64 = 0
+    while i < l.len() && got < cols {
+        if l[i] == ' ' { got += 1 } else if l[i] == '\t' { got += 4 - got % 4 } else { break }
+        i += 1
+    }
+    l[i..l.len()]
+}
+
+priv fn code_fenced(mut c: Ctx, s: [u8], ls: Vec<atrium.txt.Span>, from: u64, base: u64, f: Fence, p: Indent) -> u64 {
+    let l0 = s[ls[from].a..ls[from].b]
+    let info = atrium.txt.trimmed(l0[p.at + f.n..l0.len()])
+    let lang = first_word(info)
+    let body: Vec<str> = []
+    let i = from + 1
+    while i < ls.len() {
+        let l = s[ls[i].a..ls[i].b]
+        let q = indent(l)
+        i += 1
+        if q.cols < 4 && q.at < l.len() && l[q.at] == f.ch {
+            let e = q.at
+            while e < l.len() && l[e] == f.ch { e += 1 }
+            if e - q.at >= f.n && is_blank(l[e..l.len()]) { break }
+        }
+        body.push(atrium.txt.lossy(unindent(l, p.cols)))
+    }
+    code_block(mut c, lang, body, base + from)
+    i
+}
+
+priv fn first_word(s: str) -> str {
+    let b: [u8] = s
+    let e: u64 = 0
+    while e < b.len() && !atrium.txt.is_space(b[e]) && b[e] != '{' { e += 1 }
+    std.text.ascii_lower_str(s[0..e].clone())
+}
+
+priv fn code_block(mut c: Ctx, lang: str, body: Vec<str>, line: u64) {
+    let text = std.text.join(body, "\n")
+    if lang == "mermaid" {
+        // Drawn by whoever shows the page.
+        open_line(mut c, "div", line)
+        c.out.push_str(" class=\"mermaid\" data-code=\"")
+        atrium.txt.esc(mut c.out, text)
+        c.out.push_str("\"></div>")
+        return
+    }
+    if lang == "math" || lang == "latex" {
+        open_line(mut c, "div", line)
+        c.out.push_str(" class=\"math block\">")
+        atrium.txt.esc(mut c.out, text)
+        c.out.push_str("</div>")
+        return
+    }
+    let known = !(syntax.lang_from_name(lang) is .Plain)
+    open_line(mut c, "pre", line)
+    c.out.push_str(" class=\"code\" data-lang=\"")
+    atrium.txt.esc(mut c.out, lang)
+    c.out.push_str(if known || lang.is_empty() { "\"><code>" } else { "\" data-hl=\"1\"><code>" })
+    if known { paint(mut c.out, lang, body) } else { atrium.txt.esc(mut c.out, text) }
+    c.out.push_str("</code></pre>")
+}
+
+/// Colours code with the Blood `syntax` package.
+pub fn paint(mut o: std.bytes.Bytes, lang: str, body: Vec<str>) {
+    let lx = syntax.start(lang)
+    let spans: Vec<syntax.Span> = []
+    for i in 0..body.len() {
+        if i > 0 { o.push_byte('\n') }
+        let l: [u8] = body[i]
+        spans.clear()
+        syntax.lex_line(mut lx, body[i], mut spans)
+        for sp in spans {
+            let cls = tone(sp.tone)
+            if cls.is_empty() {
+                atrium.txt.esc(mut o, l[sp.start..sp.end])
+            } else {
+                o.push_str("<i class=\"")
+                o.push_str(cls)
+                o.push_str("\">")
+                atrium.txt.esc(mut o, l[sp.start..sp.end])
+                o.push_str("</i>")
+            }
+        }
+    }
+}
+
+pub fn tone(t: syntax.Tone) -> str {
+    match t {
+        .Keyword => "tk", .StringLit => "ts", .Comment => "tc", .Number | .Constant => "tn", .Type => "tt",
+        .Function => "tf", .Property => "tp", .Addition => "ta", .Deletion => "td", .Info => "tc",
+        _ => "",
+    }
+}
+
+priv fn math(mut c: Ctx, s: [u8], ls: Vec<atrium.txt.Span>, from: u64, base: u64) -> u64 {
+    let start = atrium.txt.find_seq(s, ls[from].a, ls[from].b, b"$$") + 2
+    let e = atrium.txt.find_seq(s, start, s.len(), b"$$")
+    let i = from
+    while i < ls.len() && ls[i].b < e { i += 1 }
+    open_line(mut c, "div", base + from)
+    c.out.push_str(" class=\"math block\">")
+    atrium.txt.esc(mut c.out, s[start..e])
+    c.out.push_str("</div>")
+    // Text after the closing `$$` on the same line starts a paragraph of its own.
+    if e + 2 < s.len() && i < ls.len() && ls[i].b > e + 2 && !is_blank(s[e + 2..ls[i].b]) {
+        c.out.push_str("<p dir=\"auto\">")
+        inline(mut c, s[e + 2..ls[i].b])
+        c.out.push_str("</p>")
+    }
+    i + 1
+}
+
+priv fn comment(s: [u8], ls: Vec<atrium.txt.Span>, from: u64, a: u64) -> u64 {
+    let e = atrium.txt.find_seq(s, ls[from].a + a + 2, s.len(), b"%%")
+    let i = from
+    while i < ls.len() && ls[i].b < e { i += 1 }
+    i + 1
+}
+
+priv fn quote(mut c: Ctx, s: [u8], ls: Vec<atrium.txt.Span>, from: u64, base: u64) -> u64 {
+    let body = std.bytes.Bytes.new()
+    let i = from
+    let lazy = false
+    while i < ls.len() {
+        let l = s[ls[i].a..ls[i].b]
+        let p = indent(l)
+        if p.at >= l.len() { break }
+        if p.cols < 4 && l[p.at] == '>' {
+            let k = p.at + 1
+            if k < l.len() && l[k] == ' ' { k += 1 }
+            if i > from { body.push_byte('\n') }
+            body.push_bytes(l[k..l.len()])
+            let rest = l[k..l.len()]
+            let q = indent(rest)
+            lazy = q.at < rest.len() && !interrupts(rest, q)
+        } else {
+            if !lazy || interrupts(l, p) { break }
+            body.push_byte('\n')
+            body.push_bytes(l)
+        }
+        i += 1
+    }
+    let v = body.view_of()
+    let e = atrium.txt.find(v, 0, v.len(), '\n')
+    let first = v[0..e]
+    let rest = if e < v.len() { v[e + 1..v.len()] } else { v[e..e] }
+    if callout_at(first) is .Some(k) {
+        callout(mut c, first, k, rest, base + from)
+    } else {
+        open_line(mut c, "blockquote", base + from)
+        c.out.push_str(">")
+        blocks(mut c, v, base + from, false)
+        c.out.push_str("</blockquote>")
+    }
+    i
+}
+
+@derive(Copy)
+pub struct Callout { kind: atrium.txt.Span, fold: u8, title: u64 }
+
+/// `[!kind]`, an optional `+` or `-`, then the title.
+pub fn callout_at(l: [u8]) -> Option<Callout> {
+    let p = indent(l).at
+    if !atrium.txt.starts(l, p, b"[!") { return .None }
+    let e = atrium.txt.find(l, p, l.len(), ']')
+    if e >= l.len() || e == p + 2 { return .None }
+    let t = e + 1
+    let fold: u8 = 0
+    if t < l.len() && (l[t] == '+' || l[t] == '-') { fold = l[t]; t += 1 }
+    .Some(Callout { kind: atrium.txt.Span { a: p + 2, b: e }, fold, title: t })
+}
+
+/// Aliases Obsidian accepts, folded onto the twelve kinds that have their own colour.
+pub fn callout_kind(raw: str) -> str {
+    let k = std.text.ascii_lower_str(raw)
+    let t: str = match k {
+        "summary" | "tldr" => "abstract",
+        "hint" | "important" => "tip",
+        "check" | "done" => "success",
+        "help" | "faq" => "question",
+        "caution" | "attention" => "warning",
+        "fail" | "missing" => "failure",
+        "error" => "danger",
+        "cite" => "quote",
+        "abstract" | "info" | "todo" | "tip" | "success" | "question" | "warning" | "failure" | "danger" | "bug" | "example" | "quote" | "note" => k.clone(),
+        _ => "note",
+    }
+    t
+}
+
+priv fn callout(mut c: Ctx, first: [u8], k: Callout, rest: [u8], line: u64) {
+    let raw = atrium.txt.trimmed(first[k.kind.a..k.kind.b])
+    // `[!note|wide]` carries metadata after the bar.
+    let bar = atrium.txt.find(raw, 0, raw.len(), '|')
+    let kind = callout_kind(raw[0..bar].clone())
+    let folds = k.fold != 0
+    open_line(mut c, if folds { "details" } else { "div" }, line)
+    if k.fold == '+' { c.out.push_str(" open") }
+    c.out.push_str(" class=\"callout\" data-kind=\"$kind\">")
+    c.out.push_str(if folds { "<summary class=\"ct\" dir=\"auto\">" } else { "<div class=\"ct\" dir=\"auto\">" })
+    c.out.push_str("<svg class=\"i\"><use href=\"#i-c-$kind\"/></svg><span>")
+    let (a, b) = atrium.txt.trim(first[k.title..first.len()])
+    if a == b {
+        let name = std.bytes.Bytes.new()
+        atrium.txt.esc(mut name, raw[0..bar])
+        let t = name.view_of()
+        c.out.push_str(std.text.ascii_upper_str(atrium.txt.lossy(t[0..1])))
+        c.out.push_bytes(t[1..t.len()])
+    } else {
+        inline(mut c, first[k.title + a..k.title + b])
+    }
+    c.out.push_str(if folds { "</span></summary>" } else { "</span></div>" })
+    if rest.len() > 0 {
+        c.out.push_str("<div class=\"cb\">")
+        blocks(mut c, rest, line + 1, false)
+        c.out.push_str("</div>")
+    }
+    c.out.push_str(if folds { "</details>" } else { "</div>" })
+}
+
+priv struct Item { from: u64, body: std.bytes.Bytes, task: Option<u8>, num: u64, loose: bool }
+
+priv fn list(mut c: Ctx, s: [u8], ls: Vec<atrium.txt.Span>, from: u64, base: u64, m0: Marker, p0: Indent) -> u64 {
+    let items: Vec<Item> = []
+    let i = from
+    let loose = false
+    let m = m0
+    let p = p0
+    loop {
+        // One item: its first line, then every line indented past its marker.
+        let l = s[ls[i].a..ls[i].b]
+        let off = p.cols + (m.body - p.at)
+        let start = m.body
+        let task = task_at(l, m.body)
+        if task is .Some(_) { start = std.num.min(m.body + 4, l.len()) }
+        let it = Item { from: i, body: std.bytes.Bytes.new(), task, num: m.num, loose: false }
+        it.body.push_bytes(l[start..l.len()])
+        let head = l[start..l.len()]
+        let hp = indent(head)
+        let para = hp.at < head.len() && !(fence_at(head, hp.at) is .Some(_)) && heading_at(head, hp.at) == 0
+        let fence: Option<Fence> = fence_at(head, hp.at)
+        i += 1
+        let blanks: u64 = 0
+        let next: Option<(Marker, Indent)> = .None
+        while i < ls.len() {
+            let k = s[ls[i].a..ls[i].b]
+            let q = indent(k)
+            if q.at >= k.len() { blanks += 1; i += 1; continue }
+            if q.cols >= off || (q.cols >= 2 && q.cols >= p.cols + 2 && !m.ordered) {
+                if blanks > 0 && !(fence is .Some(_)) { it.loose = true }
+                for _ in 0..blanks + 1 { it.body.push_byte('\n') }
+                blanks = 0
+                let t = unindent(k, std.num.min(off, q.cols))
+                it.body.push_bytes(t)
+                let tp = indent(t)
+                if fence is .Some(f) {
+                    if tp.at < t.len() && t[tp.at] == f.ch && fence_at(t, tp.at) is .Some(_) { fence = .None }
+                } else {
+                    fence = fence_at(t, tp.at)
+                    para = tp.at < t.len() && fence is .None && heading_at(t, tp.at) == 0
+                }
+                i += 1
+                continue
+            }
+            if q.cols < 4 + p.cols && !is_rule(k, q.at) && marker_at(k, q.at) is .Some(n) {
+                if n.ordered == m.ordered && n.ch == m.ch { next = .Some((n, q)) }
+                break
+            }
+            if blanks == 0 && para && !interrupts(k, q) {
+                it.body.push_byte('\n')
+                it.body.push_bytes(k[q.at..k.len()])
+                i += 1
+                continue
+            }
+            break
+        }
+        if blanks > 0 && next is .Some(_) { loose = true }
+        if it.loose { loose = true }
+        items.push(move it)
+        if next is .Some(nx) {
+            m = nx.0
+            p = nx.1
+        } else {
+            i -= blanks
+            break
+        }
+    }
+    let tag = if m0.ordered { "ol" } else { "ul" }
+    open_line(mut c, tag, base + from)
+    if m0.ordered && m0.num != 1 { c.out.push_str(" start=\"${m0.num}\"") }
+    c.out.push_str(">")
+    for it in items {
+        open_line(mut c, "li", base + it.from)
+        c.out.push_str(" dir=\"auto\"")
+        if it.task is .Some(t) {
+            let on = t != ' '
+            c.out.push_str(" class=\"task\" data-task=\"")
+            atrium.txt.esc(mut c.out, [t])
+            c.out.push_str("\"><input type=\"checkbox\" aria-label=\"Task\"")
+            if on { c.out.push_str(" checked") }
+            if !c.opts.tasks { c.out.push_str(" disabled") }
+            c.out.push_str(">")
+        } else {
+            c.out.push_str(">")
+        }
+        blocks(mut c, it.body, base + it.from, !loose)
+        c.out.push_str("</li>")
+    }
+    c.out.push_str("</$tag>")
+    i
+}
+
+/// `| --- | :-: |`
+pub fn table_rule(l: [u8]) -> bool {
+    let dash = false
+    let pipe = false
+    for i in 0..l.len() {
+        let b = l[i]
+        if b == '-' { dash = true } else if b == '|' { pipe = true } else if b != ':' && b != ' ' && b != '\t' { return false }
+    }
+    dash && pipe
+}
+
+/// A row's cells: unescaped bars separate, except inside `[[wikilinks]]`' escaped bars.
+pub fn cells(l: [u8]) -> Vec<str> {
+    let (a, b) = atrium.txt.trim(l)
+    if a < b && l[a] == '|' { a += 1 }
+    if b > a && l[b - 1] == '|' && (b < 2 || l[b - 2] != '\\') { b -= 1 }
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i = a
+    let code = false
+    while i < b {
+        if l[i] == '\\' && i + 1 < b && l[i + 1] == '|' {
+            cur.push_byte('|')
+            i += 2
+            continue
+        }
+        if l[i] == '`' { code = !code }
+        if l[i] == '|' && !code {
+            out.push(atrium.txt.trimmed(cur))
+            cur.clear()
+        } else {
+            cur.push_byte(l[i])
+        }
+        i += 1
+    }
+    out.push(atrium.txt.trimmed(cur))
+    out
+}
+
+priv fn table(mut c: Ctx, s: [u8], ls: Vec<atrium.txt.Span>, from: u64, base: u64, move head: Vec<str>, move rule: Vec<str>) -> u64 {
+    let align: Vec<str> = []
+    for r in rule {
+        let l = r.starts_with(":")
+        let e = r.ends_with(":")
+        align.push(if l && e { " style=\"text-align:center\"" } else if e { " style=\"text-align:right\"" } else if l { " style=\"text-align:left\"" } else { "" })
+    }
+    open_line(mut c, "div", base + from)
+    c.out.push_str(" class=\"tw\"><table><thead><tr>")
+    for k in 0..head.len() {
+        c.out.push_str("<th dir=\"auto\"${align[k]}>")
+        inline(mut c, head[k])
+        c.out.push_str("</th>")
+    }
+    c.out.push_str("</tr></thead><tbody>")
+    let i = from + 2
+    while i < ls.len() {
+        let l = s[ls[i].a..ls[i].b]
+        let p = indent(l)
+        if p.at >= l.len() || interrupts(l, p) { break }
+        let row = cells(l)
+        open_line(mut c, "tr", base + i)
+        c.out.push_str(">")
+        for k in 0..head.len() {
+            c.out.push_str("<td dir=\"auto\"${align[k]}>")
+            if k < row.len() { inline(mut c, row[k]) }
+            c.out.push_str("</td>")
+        }
+        c.out.push_str("</tr>")
+        i += 1
+    }
+    c.out.push_str("</tbody></table></div>")
+    i
+}
+
+priv fn footnotes(mut c: Ctx) {
+    if c.used.len() == 0 { return }
+    c.out.push_str("<section class=\"footnotes\"><ol>")
+    let i: u64 = 0
+    // A footnote may cite another, so the list can grow while it is written.
+    while i < c.used.len() && i < 500 {
+        let id = c.used[i].clone()
+        let n = i + 1
+        c.out.push_str("<li id=\"fn-$n\" dir=\"auto\">")
+        let body = if id.starts_with("\n") { id[1..id.len()].clone() } else { c.notes.get_cloned(id) ?? "" }
+        inline(mut c, body)
+        c.out.push_str(" <a class=\"fnb\" href=\"#fnr-$n\" aria-label=\"Back to text\">↩</a></li>")
+        i += 1
+    }
+    c.out.push_str("</ol></section>")
+}

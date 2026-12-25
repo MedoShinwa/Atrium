@@ -1,0 +1,163 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /Outlines 8 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Count 2 /Kids [20 0 R 22 0 R] >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman /Encoding /WinAnsiEncoding >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Times-Bold /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Times-Italic /Encoding /WinAnsiEncoding >>
+endobj
+6 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+7 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>
+endobj
+8 0 obj
+<< /Type /Outlines /First 9 0 R /Last 14 0 R /Count 6 >>
+endobj
+9 0 obj
+<< /Title (The circulation of the blood) /Parent 8 0 R /Next 10 0 R /Dest [20 0 R /XYZ 0 800 0] >>
+endobj
+10 0 obj
+<< /Title (1  Two rounds) /Parent 8 0 R /Prev 9 0 R /Next 11 0 R /Dest [20 0 R /XYZ 0 444 0] >>
+endobj
+11 0 obj
+<< /Title (2  The pump) /Parent 8 0 R /Prev 10 0 R /Next 12 0 R /Dest [20 0 R /XYZ 0 337 0] >>
+endobj
+12 0 obj
+<< /Title (3  The pipes) /Parent 8 0 R /Prev 11 0 R /Next 13 0 R /Dest [20 0 R /XYZ 0 246 0] >>
+endobj
+13 0 obj
+<< /Title (4  What sets the flow) /Parent 8 0 R /Prev 12 0 R /Next 14 0 R /Dest [22 0 R /XYZ 0 770 0] >>
+endobj
+14 0 obj
+<< /Title (5  Try it here) /Parent 8 0 R /Prev 13 0 R /Dest [22 0 R /XYZ 0 557 0] >>
+endobj
+15 0 obj
+null
+endobj
+16 0 obj
+null
+endobj
+17 0 obj
+null
+endobj
+18 0 obj
+null
+endobj
+19 0 obj
+null
+endobj
+20 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /T 3 0 R /B 4 0 R /I 5 0 R /H 6 0 R /HB 7 0 R >> >> /Contents 21 0 R >>
+endobj
+21 0 obj
+<< /Length 2648 >>
+stream
+BT 0.13 0.05 0.07 rg /B 24 Tf 154.992 770 Td (The circulation of the blood) Tj ET
+BT 0.13 0.05 0.07 rg /I 12 Tf 194.166 746 Td (A short paper to read, pick apart and stain) Tj ET
+0.25 0.40 0.72 RG 8 w 1 J
+281 606 m 277 670 207 640 205 678 c 205 704 257 704 297 704 c S
+0.82 0.10 0.17 RG 8 w 1 J
+297 704 m 337 704 389 704 389 678 c 387 640 317 670 313 606 c S
+0.82 0.10 0.17 RG 8 w 1 J
+313 592 m 321 540 407 560 409 524 c 409 496 347 496 297 496 c S
+0.25 0.40 0.72 RG 8 w 1 J
+297 496 m 247 496 185 496 185 524 c 187 560 273 540 281 592 c S
+0.60 0.05 0.11 rg 297 566 m 275 584 257 604 263 622 c 269 638 289 636 297 620 c 305 636 325 638 331 622 c 337 604 319 584 297 566 c f
+1 1 1 rg 0.6 0.5 0.52 RG 1 w 265 693 64 22 re B
+BT 0.13 0.05 0.07 rg /H 11 Tf 283.855 700 Td (lungs) Tj ET
+1 1 1 rg 0.6 0.5 0.52 RG 1 w 265 485 64 22 re B
+BT 0.13 0.05 0.07 rg /H 11 Tf 285.076 492 Td (body) Tj ET
+BT 1 1 1 rg /HB 9.5 Tf 285.386 597 Td (heart) Tj ET
+BT 0.13 0.05 0.07 rg /I 10.5 Tf 144.913 466 Td (Figure 1. Two rounds in one. Blue: poor in oxygen. Red: rich in oxygen.) Tj ET
+BT 0.65 0.04 0.12 rg /HB 14 Tf 72 428 Td (1  Two rounds) Tj ET
+BT 0.13 0.05 0.07 rg /T 11.5 Tf 72 408 Td (Blood moves in a figure of eight. From the right side of the heart it goes to the lungs, takes up) Tj ET
+BT 0.13 0.05 0.07 rg /T 11.5 Tf 72 392 Td (oxygen and returns to the left side. From there it goes out to the body, gives up its oxygen and) Tj ET
+BT 0.13 0.05 0.07 rg /T 11.5 Tf 72 376 Td (comes back to the right side. One drop needs about a minute for the whole journey at rest, and far) Tj ET
+BT 0.13 0.05 0.07 rg /T 11.5 Tf 72 360 Td (less when you run.) Tj ET
+BT 0.65 0.04 0.12 rg /HB 14 Tf 72 321 Td (2  The pump) Tj ET
+BT 0.13 0.05 0.07 rg /T 11.5 Tf 72 301 Td (Each beat ejects about 70 mL from either side. At 70 beats a minute that makes almost 5 litres,) Tj ET
+BT 0.13 0.05 0.07 rg /T 11.5 Tf 72 285 Td (which is close to all the blood an adult has. The two sides must move the same volume; if one) Tj ET
+BT 0.13 0.05 0.07 rg /T 11.5 Tf 72 269 Td (falls behind, blood dams up in front of it.) Tj ET
+BT 0.65 0.04 0.12 rg /HB 14 Tf 72 230 Td (3  The pipes) Tj ET
+BT 0.13 0.05 0.07 rg /T 11.5 Tf 72 210 Td (Arteries are thick and elastic. They stretch when the heart ejects and spring back while it fills, so) Tj ET
+BT 0.13 0.05 0.07 rg /T 11.5 Tf 72 194 Td (that the flow in the smallest vessels hardly stops. Veins are slack and hold more than half of all) Tj ET
+BT 0.13 0.05 0.07 rg /T 11.5 Tf 72 178 Td (the blood. In the limbs they have valves, and every step you take squeezes blood towards the) Tj ET
+BT 0.13 0.05 0.07 rg /T 11.5 Tf 72 162 Td (heart.) Tj ET
+endstream
+endobj
+22 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /T 3 0 R /B 4 0 R /I 5 0 R /H 6 0 R /HB 7 0 R >> >> /Contents 23 0 R >>
+endobj
+23 0 obj
+<< /Length 2022 >>
+stream
+BT 0.65 0.04 0.12 rg /HB 14 Tf 72 754 Td (4  What sets the flow) Tj ET
+BT 0.13 0.05 0.07 rg /T 11.5 Tf 72 734 Td (Flow through a narrow tube rises with the pressure across it and with the fourth power of its) Tj ET
+BT 0.13 0.05 0.07 rg /T 11.5 Tf 72 718 Td (radius. A vessel half as wide lets through one sixteenth of the blood. The body uses this all the) Tj ET
+BT 0.13 0.05 0.07 rg /T 11.5 Tf 72 702 Td (time: small arteries in a resting muscle tighten, and those in a working muscle open.) Tj ET
+0.96 0.92 0.93 rg 72 581 451 104 re f
+BT 0.13 0.05 0.07 rg /HB 10.5 Tf 84 665 Td (Radius) Tj ET
+BT 0.13 0.05 0.07 rg /HB 10.5 Tf 170 665 Td (Flow, compared with a full-width vessel) Tj ET
+BT 0.13 0.05 0.07 rg /T 11 Tf 84 647 Td (100 %) Tj ET
+0.82 0.10 0.17 rg 170 646 280 9 re f
+BT 0.13 0.05 0.07 rg /T 11 Tf 456 647 Td (100 %) Tj ET
+BT 0.13 0.05 0.07 rg /T 11 Tf 84 632 Td (90 %) Tj ET
+0.82 0.10 0.17 rg 170 631 183.68 9 re f
+BT 0.13 0.05 0.07 rg /T 11 Tf 359.68 632 Td (66 %) Tj ET
+BT 0.13 0.05 0.07 rg /T 11 Tf 84 617 Td (80 %) Tj ET
+0.82 0.10 0.17 rg 170 616 114.8 9 re f
+BT 0.13 0.05 0.07 rg /T 11 Tf 290.8 617 Td (41 %) Tj ET
+BT 0.13 0.05 0.07 rg /T 11 Tf 84 602 Td (70 %) Tj ET
+0.82 0.10 0.17 rg 170 601 67.2 9 re f
+BT 0.13 0.05 0.07 rg /T 11 Tf 243.2 602 Td (24 %) Tj ET
+BT 0.13 0.05 0.07 rg /T 11 Tf 84 587 Td (50 %) Tj ET
+0.82 0.10 0.17 rg 170 586 17.5 9 re f
+BT 0.13 0.05 0.07 rg /T 11 Tf 193.5 587 Td (6 %) Tj ET
+BT 0.65 0.04 0.12 rg /HB 14 Tf 72 541 Td (5  Try it here) Tj ET
+BT 0.13 0.05 0.07 rg /T 11.5 Tf 72 521 Td (Pick a sentence with the mouse, or press and hold a word with a finger, and choose a colour.) Tj ET
+BT 0.13 0.05 0.07 rg /T 11.5 Tf 72 505 Td (Atrium writes the words into a cell named after this file, with a link back to this page. Click the) Tj ET
+BT 0.13 0.05 0.07 rg /T 11.5 Tf 72 489 Td (stain to open that cell or to take the stain away.) Tj ET
+BT 0.13 0.05 0.07 rg /T 11.5 Tf 72 466 Td (The side strip lists the pages, the contents and all stains. Ctrl and F searches the text.) Tj ET
+endstream
+endobj
+xref
+0 24
+0000000000 65535 f 
+0000000009 00000 n 
+0000000074 00000 n 
+0000000139 00000 n 
+0000000238 00000 n 
+0000000336 00000 n 
+0000000436 00000 n 
+0000000533 00000 n 
+0000000635 00000 n 
+0000000707 00000 n 
+0000000821 00000 n 
+0000000933 00000 n 
+0000001044 00000 n 
+0000001156 00000 n 
+0000001277 00000 n 
+0000001378 00000 n 
+0000001399 00000 n 
+0000001420 00000 n 
+0000001441 00000 n 
+0000001462 00000 n 
+0000001483 00000 n 
+0000001647 00000 n 
+0000004348 00000 n 
+0000004512 00000 n 
+trailer
+<< /Size 24 /Root 1 0 R >>
+startxref
+6587
+%%EOF

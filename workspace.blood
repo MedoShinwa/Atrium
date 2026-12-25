@@ -1,0 +1,4 @@
+/// Atrium: `heart` thinks (Markdown, index, search, graph), `vein` draws (pixels, type, layout),
+/// `glass` is the only part that knows Windows, `nerve` speaks HTTP, MCP and the languages of AI
+/// servers, and `body` is the app itself.
+Workspace { members: ["heart", "vein", "nerve", "glass", "lens", "body", "film"] }

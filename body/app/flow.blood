@@ -1,0 +1,119 @@
+/// Blood that only decorates: cells drifting behind the page, and the trace of the heart.
+namespace atrium.flow
+
+@derive(Copy)
+pub struct Drift { x: f64, y: f64, r: f64, v: f64, sway: f64, seed: f64 }
+
+pub struct Stream { cells: Vec<Drift>, w: f64, h: f64, last: f64, phase: f64, trace: Vec<f64>, head: f64, salt: f64 }
+
+pub fn Stream.new() -> Stream { Stream { cells: [], w: 0.0, h: 0.0, last: 0.0, phase: 0.0, trace: [], head: 0.0, salt: 0.0 } }
+
+priv fn rnd(n: f64) -> f64 { std.f64.fract(std.f64.abs(std.f64.sin(n * 127.1 + 11.7) * 43758.5453)) }
+
+priv fn f(mut s: atrium.graph.Scene, x: f64) { s.ops.push_u32_le(x.to_f32().to_bits()) }
+
+/// Display op 4: tumbling cells: alpha, count, then x y radius tilt.
+pub fn drift(mut s: Stream, mut out: atrium.graph.Scene, ms: f64, w: f64, h: f64, speed: f64, dense: f64, quiet: Vec<(f64, f64, f64, f64)>) {
+    out.ops.clear()
+    out.text.clear()
+    if w < 10.0 || h < 10.0 { return }
+    let want = vein.within64(w * h / 26000.0 * dense, 6.0, 70.0).to_u64()
+    if s.w != w || s.h != h || s.cells.len() != want {
+        s.w = w
+        s.h = h
+        s.cells = []
+        for i in 0..want {
+            let k = i.to_f64() + 1.0 + s.salt
+            s.cells.push(Drift { x: rnd(k) * w, y: rnd(k * 3.3) * h, r: 7.0 + rnd(k * 5.1) * 15.0, v: 10.0 + rnd(k * 7.7) * 22.0, sway: 8.0 + rnd(k * 9.9) * 26.0, seed: k })
+        }
+    }
+    let dt = vein.within64((ms - s.last) / 1000.0, 0.0, 0.1)
+    s.last = ms
+    f(mut out, 4.0)
+    f(mut out, 1.0)
+    f(mut out, s.cells.len().to_f64())
+    for i in 0..s.cells.len() {
+        let d = s.cells[i]
+        // Flow is fastest mid-stream and slows at the walls, as it does in a vessel.
+        let u = d.x / w * 2.0 - 1.0
+        let y = d.y - d.v * speed * (1.25 - u * u * 0.8) * dt
+        if y < -30.0 { y = h + 30.0 }
+        s.cells[i].y = y
+        let t = ms / 1000.0
+        let x = d.x + std.f64.sin(t * 0.3 * speed + d.seed) * d.sway
+        // Cells grow small before they reach words, so nothing is read through them.
+        let r = d.r
+        for q in quiet { let away = std.f64.max(std.f64.max(q.0 - x, x - q.0 - q.2), std.f64.max(q.1 - y, y - q.1 - q.3)) - d.r; r = std.f64.min(r, d.r * vein.within64(away / 36.0, 0.0, 1.0)) }
+        // At the sides too: half a cell cut off by a straight edge looks like a mistake.
+        r = std.f64.min(r, std.f64.max(std.f64.min(x, w - x), 0.0))
+        f(mut out, x)
+        f(mut out, y)
+        f(mut out, r)
+        f(mut out, t * 0.4 * speed * (if i % 2 == 0 { 1.0 } else { -1.0 }) + d.seed)
+    }
+}
+
+/// The electric shape of one beat, `p` from 0 to 1: P wave, QRS spike, T wave.
+pub fn beat(p: f64) -> f64 {
+    bump(p, 0.18, 0.028) * 0.14 - bump(p, 0.285, 0.009) * 0.16 + bump(p, 0.31, 0.011) - bump(p, 0.34, 0.012) * 0.28 + bump(p, 0.52, 0.045) * 0.26
+}
+
+priv fn bump(p: f64, at: f64, w: f64) -> f64 { let d = (p - at) / w; std.f64.exp(-d * d / 2.0) }
+
+/// Op 5: an open line: colour, alpha, width, count, then x y. The pen sweeps and wipes ahead of itself.
+pub fn trace(mut s: Stream, mut out: atrium.graph.Scene, ms: f64, w: f64, h: f64, bpm: f64, still: bool) {
+    out.ops.clear()
+    out.text.clear()
+    let n = vein.within64(w, 20.0, 600.0).to_u64()
+    if s.trace.len() != n { s.trace = Vec.filled(n, 0.0); s.head = 0.0; s.last = ms }
+    let dt = vein.within64((ms - s.last) / 1000.0, 0.0, 0.25)
+    s.last = ms
+    if still {
+        for i in 0..n { s.trace[i] = beat(std.f64.fract(i.to_f64() / 52.0)) }
+        s.head = 0.0
+    } else {
+        let px = 52.0 * dt * 1.1
+        let steps = std.f64.floor(s.head + px).to_u64() - std.f64.floor(s.head).to_u64()
+        for k in 0..steps {
+            let i = (std.f64.floor(s.head).to_u64() + 1 + k) % n
+            s.phase = std.f64.fract(s.phase + bpm / 60.0 / 57.2)
+            s.trace[i] = beat(s.phase)
+        }
+        s.head = std.f64.rem_euclid(s.head + px, n.to_f64())
+    }
+    let mid = h * 0.66
+    let amp = h * 0.56
+    let gap: u64 = if still { 0 } else { 14 }
+    let from = (s.head.to_u64() + gap) % n
+    // Two strokes: the part drawn on this sweep, and what is left of the last one.
+    let a = s.head.to_u64()
+    line(mut out, s.trace, 0, if still { n } else { a + 1 }, mid, amp, 1.0)
+    if !still && from > a { line(mut out, s.trace, from, n, mid, amp, 0.45) }
+}
+
+priv fn line(mut out: atrium.graph.Scene, t: Vec<f64>, from: u64, to: u64, mid: f64, amp: f64, alpha: f64) {
+    let e = std.num.min(to, t.len())
+    if e <= from + 1 { return }
+    f(mut out, 5.0)
+    f(mut out, 1.0)
+    f(mut out, alpha)
+    f(mut out, 1.4)
+    f(mut out, (e - from).to_f64())
+    for i in from..e { f(mut out, i.to_f64()); f(mut out, mid - t[i] * amp) }
+}
+
+test "a beat has one tall spike" {
+    let top: f64 = 0.0
+    let at: f64 = 0.0
+    for i in 0..1000u64 { let p = i.to_f64() / 1000.0; if beat(p) > top { top = beat(p); at = p } }
+    assert top > 0.8 && top < 1.1 && at > 0.29 && at < 0.33 && std.f64.abs(beat(0.0)) < 0.01 && std.f64.abs(beat(0.99)) < 0.01
+}
+
+test "streams stay on the page" {
+    let s = Stream.new()
+    let o = atrium.graph.Scene.new()
+    for i in 0..500u64 { drift(mut s, mut o, i.to_f64() * 40.0, 800.0, 600.0, 2.0, 1.0, []) }
+    for d in s.cells { assert d.y > -31.0 && d.y < 631.0 }
+    for i in 0..500u64 { trace(mut s, mut o, i.to_f64() * 33.0, 120.0, 24.0, 72.0, false) }
+    assert o.ops.len() > 0 && o.ops.len() % 4 == 0
+}

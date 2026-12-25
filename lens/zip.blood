@@ -1,0 +1,55 @@
+/// Files packed into one file, as PowerPoint keeps its slides. Only the list is read at first; each
+/// part is unpacked when it is asked for.
+namespace lens
+
+pub struct Part { name: str, at: u64, packed: u64, size: u64, how: u64 }
+
+fn low(d: [u8], at: u64, n: u64) -> u64 { let v: u64 = 0; for i in 0..n { let k = at + n - 1 - i; v = v * 256 + (if k < d.len() { d[k].to_u64() } else { 0 }) }; v }
+
+/// A file that is not looked into yet.
+fn File.raw(move data: Vec<u8>, path: str, size: u64) -> File {
+    File { data, path: path.clone(), size, near: [], moved: false, places: Map.new(), held: Map.new(), packs: Map.new(), trailer: [], pages: [], lock: .None, why: "", mended: false }
+}
+
+fn File.parts(mut f: File) -> Vec<Part> needs { std.sys.Fs } {
+    let out: Vec<Part> = []
+    let n = std.num.min(f.size, 66000)
+    let from = f.size - n
+    let tail = f.pull_any(from, n)
+    if tail.len() < 22 { return out }
+    let i = tail.len() - 22
+    while i > 0 && !starts(tail, i, b"PK\x05\x06") { i -= 1 }
+    if !starts(tail, i, b"PK\x05\x06") { return out }
+    let (len, at) = (low(tail, i + 12, 4), low(tail, i + 16, 4))
+    let dir = if at >= from && at + len <= from + tail.len() { tail.view_of()[at - from..at - from + len].to_vec() } else { f.pull_any(at, len) }
+    let p: u64 = 0
+    while starts(dir, p, b"PK\x01\x02") && out.len() < 60000 {
+        let (nl, xl, cl) = (low(dir, p + 28, 2), low(dir, p + 30, 2), low(dir, p + 32, 2))
+        if p + 46 + nl > dir.len() { break }
+        out.push(Part { name: text(dir.view_of()[p + 46..p + 46 + nl]), at: low(dir, p + 42, 4), packed: low(dir, p + 20, 4), size: low(dir, p + 24, 4), how: low(dir, p + 10, 2) })
+        p += 46 + nl + xl + cl
+    }
+    out
+}
+
+fn File.pull_any(mut f: File, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } {
+    if at >= f.size { return [] }
+    let end = std.num.min(at + n, f.size)
+    if f.path.is_empty() { f.data.view_of()[at..end].to_vec() } else { f.pull(at, end - at) }
+}
+
+/// The largest single part that will be unpacked.
+const PART_MOST: u64 = 300_000_000
+
+fn File.unpack_part(mut f: File, e: Part) -> Vec<u8> needs { std.sys.Fs } {
+    let h = f.piece(e.at, 30)
+    if h.len() < 30 || !starts(h, 0, b"PK\x03\x04") || e.size > PART_MOST { return [] }
+    let d = f.pull_any(e.at + 30 + low(h, 26, 2) + low(h, 28, 2), e.packed)
+    if e.how == 0 { return d }
+    if e.how != 8 { return [] }
+    let out: Vec<u8> = Vec.with_capacity(std.num.min(e.size, 50_000_000))
+    let o = std.compress.deflate.Options { max_out: PART_MOST, max_blocks: 4_000_000, size_hint: e.size }
+    // A damaged tail still leaves whatever came before it.
+    let _ = std.compress.deflate.inflate_prefix_into(d, o, 32768, mut out) catch { _ => return out }
+    out
+}

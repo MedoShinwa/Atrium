@@ -1,0 +1,278 @@
+/// The script: when the heart beats, what each beat shows, and where the camera is. The picture and
+/// the sound both read it, so they can't drift apart.
+namespace film
+
+pub const FEATURE: u8 = 0
+pub const ROW: u8 = 1
+pub const RUN: u8 = 2
+pub const MADE: u8 = 3
+pub const LOGO: u8 = 4
+
+pub const HIT: f32 = 5.4
+pub const FLAT: f32 = 36.9
+pub const BLACK: f32 = 40.2
+pub const TYPE: f32 = 40.9
+pub const ROLL: f32 = 42.35
+pub const LAND: f32 = 45.35
+pub const REST: f32 = 45.75
+pub const END: f32 = 50.0
+
+pub struct Beat { pub at: f32, pub kind: u8, pub word: str, pub under: str }
+
+pub fn beats() -> Vec<Beat> {
+    let v: Vec<Beat> = [
+        Beat { at: 8.2, kind: FEATURE, word: "NOT JUST NOTES", under: "PDFs, slides, handwriting, graphs and a chat, in one window" },
+        Beat { at: 10.7, kind: FEATURE, word: "LESS RAM", under: "30 MB with 500 notes and a chat open" },
+        Beat { at: 13.0, kind: FEATURE, word: "LESS CPU", under: "1.2 seconds of work to start, open a note and chat" },
+        Beat { at: 15.1, kind: FEATURE, word: "AI AGENTS INSIDE", under: "llama.cpp, Gemini and MCP work out of the box" },
+        Beat { at: 17.0, kind: FEATURE, word: "BUILT FOR TOUCH", under: "Finger, pen, mouse or keys" },
+    ]
+    let i: u64 = 0
+    for t in [18.9f32, 20.3, 21.6, 22.8, 23.8] { v.push(Beat { at: t, kind: ROW, word: "$i", under: "" }); i += 1 }
+    let t: f32 = 26.0
+    let gap: f32 = 0.66
+    for w in ["LINKS", "GRAPH", "CANVAS", "PDF", "SLIDES", "SEARCH", "MATH", "INK", "AGENTS", "MCP"] {
+        v.push(Beat { at: t, kind: RUN, word: w.clone(), under: "" })
+        t += gap
+        gap = hi(gap * 0.905, 0.29)
+    }
+    v.push(Beat { at: 31.4, kind: MADE, word: "MADE IN BLOOD", under: "" })
+    v.push(Beat { at: 34.6, kind: LOGO, word: "", under: "" })
+    v
+}
+
+/// The rows of the comparison: what was measured, there and here, and how it is written.
+pub struct Row { pub name: str, pub there: f32, pub here: f32, pub a: str, pub b: str }
+pub fn rows() -> Vec<Row> {
+    [
+        Row { name: "Memory", there: 494.0, here: 30.0, a: "494 MB", b: "30 MB" },
+        Row { name: "Processor time", there: 9.0, here: 1.2, a: "9.0 s", b: "1.2 s" },
+        Row { name: "At rest", there: 3.5, here: 1.4, a: "3.5% of a core", b: "1.4%" },
+        Row { name: "Processes", there: 18.0, here: 1.0, a: "18", b: "1" },
+        Row { name: "Installer", there: 250.0, here: 3.9, a: "250 MB", b: "4 MB" },
+    ]
+}
+
+/// The first knock and its echo, 0 to 1, `d` seconds after a beat.
+pub fn thump(d: f32) -> f32 {
+    if d < 0.0 || d > 3.0 { return 0.0 }
+    let a = sat(d / 0.045) * std.f32.exp(-d / 0.17)
+    let e = d - 0.27
+    let b = if e < 0.0 { 0.0 } else { sat(e / 0.05) * std.f32.exp(-e / 0.24) * 0.62 }
+    hi(a, 0.0) + b
+}
+
+/// Light of a beat that has something to show for `len` seconds.
+pub fn shine(d: f32, len: f32) -> f32 {
+    if d < 0.0 { return 0.0 }
+    let stay = soft(0.0, 0.07, d) * (1.0 - soft(len * 0.64, len * 1.02, d))
+    0.60 * stay + 0.62 * thump(d) * (1.0 - soft(len * 0.8, len * 1.1, d))
+}
+
+const D: f32 = 0.01745329
+
+/// Which way the camera looks from, in turns around the place it looks at.
+fn turn(t: f32) -> f32 {
+    D * track([(0.0, 168.0), (2.4, 96.0), (4.6, 20.0), (6.2, 4.0), (8.2, 2.0), (10.7, 30.0), (13.0, 62.0), (15.1, 95.0), (17.0, 126.0), (18.9, 150.0), (21.5, 161.0), (24.6, 169.0), (26.0, 166.0), (28.0, 159.0), (30.6, 166.0), (31.6, 172.0), (34.4, 158.0), (36.4, 144.0), (40.2, 158.0)], t)
+}
+
+const COURSE: f32 = 165.0
+
+/// How far along its course over the sea the camera is.
+fn course(t: f32) -> f32 {
+    track([(25.0, 0.0), (26.0, 5.0), (26.66, 9.6), (27.86, 19.6), (28.9, 29.6), (29.75, 39.6), (30.35, 47.0), (31.1, 52.5), (31.7, 53.4), (60.0, 53.4)], t)
+}
+
+/// A place on the course.
+fn mile(s: f32) -> V3 { let a = COURSE * D; v3(-std.f32.sin(a) * s, 0.0, -std.f32.cos(a) * s) }
+
+fn ring(x: f32, z: f32, age: f32, power: f32) -> Option<Ring> {
+    if age <= 0.0 || age > 4.5 { return .None }
+    let front = 2.7 * age
+    let reach = front + 0.9
+    let amp = power * std.f32.exp(-age * 0.75)
+    let back = 0.55 + 0.45 * age
+    let v: Vec<f32> = Vec.with_capacity(1024)
+    for i in 0..1024u32 {
+        let r = i.to_f32() / 1023.0 * reach
+        let e = r - front
+        let w = if e > 0.0 { bell(e / 0.32) } else { std.f32.exp(e / back) }
+        v.push(amp / (0.7 + 0.45 * r) * std.f32.sin(e * 7.5) * w * sat(r / 0.25))
+    }
+    .Some(Ring { x, z, reach, slope: v })
+}
+
+fn pose_of(at: V3, tilt: f32, lean_to: f32, spin: f32) -> Pose {
+    // Its long axis leans by `tilt` towards `lean_to`, then it turns around itself.
+    let (st, ct) = (std.f32.sin(tilt), std.f32.cos(tilt))
+    let y = v3(st * std.f32.sin(lean_to), ct, st * std.f32.cos(lean_to))
+    let a = v3(std.f32.cos(lean_to), 0.0, -std.f32.sin(lean_to))
+    let b = a.cross(y)
+    let (ss, cs) = (std.f32.sin(spin), std.f32.cos(spin))
+    Pose { at, x: a.scale(cs).plus(b, ss), y, z: b.scale(cs).plus(a, -ss) }
+}
+
+/// How high the needle's point is while it falls.
+fn fall(t: f32) -> f32 { let u = (t + 0.35) / (HIT + 0.35); 15.0 * (1.0 - std.f32.pow(sat(u), 2.3)) }
+
+/// Everything about one moment.
+pub fn shot(w: World, all: Vec<Beat>, t: f32) -> Shot {
+    let s = Shot { t, eye: NONE, right: NONE, up: NONE, ahead: NONE, wide: 0.42, chop: 0.05, sky: 0.0, line: 0.0, beats: [], flat: FLAT, wave: [], rings: [], lamps: [], words: [], boards: [], needle: .None, crown: -1.0, logo: .None, drain: 1.0, cling: 0.0, gleam: 1.0, key: NONE, rim: NONE }
+    s.beats = [b.at for b in all]
+    s.beats.push(1.3)
+    s.beats.push(3.5)
+    s.wave = wave(s.beats, t, FLAT)
+    // Light in the room.
+    s.sky = track([(0.0, 0.0), (1.6, 0.5), (5.0, 1.0), (8.0, 0.55), (18.0, 0.5), (19.4, 1.0), (25.6, 0.8), (30.4, 0.45), (31.0, 0.25), (31.6, 1.15), (34.2, 0.75), (35.4, 1.1), (38.0, 0.7), (40.0, 0.4)], t)
+    s.gleam = track([(0.0, 0.0), (0.5, 0.0), (1.8, 1.0), (7.0, 0.9), (30.4, 0.8), (31.0, 0.3), (31.6, 0.9), (34.4, 0.4), (35.2, 1.0), (40.0, 0.85)], t)
+    s.line = track([(0.0, 0.0), (18.4, 0.0), (19.2, 0.7), (25.5, 0.7), (26.2, 0.0), (31.2, 0.0), (31.8, 0.55), (34.2, 0.55), (35.4, 1.0), (40.0, 1.0)], t)
+    s.chop = track([(0.0, 0.05), (HIT, 0.055), (HIT + 0.3, 0.16), (8.4, 0.075), (25.0, 0.070), (26.4, 0.11), (31.0, 0.065), (34.6, 0.060), (35.2, 0.11), (37.5, 0.055), (40.0, 0.035)], t)
+    // The camera.
+    let az = turn(t)
+    let el = D * track([(0.0, 14.0), (2.2, -10.0), (4.2, 6.0), (5.4, 9.0), (6.4, 13.0), (8.1, 53.0), (13.0, 50.0), (17.4, 47.0), (18.9, 9.0), (24.6, 7.0), (25.5, 24.0), (26.4, 37.0), (30.0, 33.0), (31.2, 7.5), (34.4, 5.5), (35.6, 11.0), (37.4, 8.0), (40.2, 5.5)], t)
+    let dist = track([(0.0, 2.6), (1.6, 3.1), (3.4, 5.4), (5.2, 5.6), (6.4, 5.0), (8.2, 6.7), (10.7, 6.2), (17.2, 6.1), (18.7, 6.4), (24.6, 5.2), (26.0, 4.8), (30.2, 4.6), (31.3, 8.7), (34.3, 7.5), (35.8, 5.6), (40.2, 4.7)], t)
+    let mid = mile(course(t))
+    let y = track([(5.0, 0.80), (6.3, 0.75), (8.0, 0.0), (17.5, 0.0), (18.9, 1.62), (24.9, 1.66), (26.1, 0.0), (30.2, 0.0), (31.2, 0.72), (34.2, 0.72), (35.8, 1.02), (40.2, 1.10)], t)
+    if t < HIT { let k = softer(4.1, 5.4, t); y = mix(fall(t) + track([(0.0, 1.2), (1.8, 1.5), (3.4, 1.9)], t), 0.80, k) }
+    s.wide = track([(0.0, 0.37), (4.4, 0.43), (18.0, 0.42), (24.8, 0.42), (26.4, 0.56), (30.0, 0.62), (31.2, 0.44), (35.0, 0.40), (40.0, 0.37)], t)
+    let kick: f32 = 0.0
+    for b in all { let k: f32 = match b.kind { FEATURE => 0.09, ROW => 0.05, RUN => 0.05, MADE => 0.22, _ => 0.16 }; kick += k * thump(t - b.at) }
+    let shake = 0.05 * std.f32.exp(-hi(t - HIT, 0.0) * 2.6) * (if t >= HIT { 1.0 } else { 0.0 }) + kick * 0.05 + (if t > 25.6 && t < 31.0 { 0.010 } else { 0.0 })
+    dist -= kick
+    let own = v3(std.f32.sin(az) * std.f32.cos(el), std.f32.sin(el), std.f32.cos(az) * std.f32.cos(el))
+    let to = v3(mid.x, y, mid.z)
+    // A hand holds it: never quite still.
+    let drift = v3(std.f32.sin(t * 0.83) * 0.030 + std.f32.sin(t * 1.9 + 1.0) * 0.012, std.f32.sin(t * 0.67 + 2.0) * 0.026, std.f32.sin(t * 0.74 + 4.0) * 0.030)
+    let jolt = v3(std.f32.sin(t * 61.0), std.f32.sin(t * 53.0 + 1.0), std.f32.sin(t * 47.0 + 2.0)).scale(shake)
+    s.eye = to.plus(own, dist).add(drift).add(jolt)
+    if s.eye.y < 0.10 { s.eye = v3(s.eye.x, 0.10, s.eye.z) }
+    s.ahead = to.add(jolt.scale(0.6)).sub(s.eye).unit()
+    let roll = D * track([(0.0, -9.0), (2.4, 5.0), (4.8, 0.0), (8.2, -2.5), (13.0, 2.0), (18.0, 0.0), (25.8, 0.0), (27.0, -5.0), (28.4, 4.0), (30.0, -3.0), (31.2, 0.0), (40.0, 0.0)], t)
+    let r0 = s.ahead.cross(v3(0.0, 1.0, 0.0)).unit()
+    let u0 = r0.cross(s.ahead)
+    s.right = r0.scale(std.f32.cos(roll)).plus(u0, std.f32.sin(roll))
+    s.up = s.right.cross(s.ahead)
+    let (fr, fa) = (s.right_flat(), s.ahead_flat())
+    s.key = fr.scale(-0.62).plus(fa, -0.58).add(v3(0.0, 0.53, 0.0)).unit()
+    s.rim = fr.scale(0.80).plus(fa, 0.50).add(v3(0.0, 0.32, 0.0)).unit()
+    // What falls.
+    let sunk = t - HIT
+    if t < HIT + 1.4 {
+        let p = if t < HIT { fall(t) } else { -4.6 * (1.0 - std.f32.exp(-sunk * 1.9)) }
+        let tilt = D * track([(0.0, 58.0), (2.5, 34.0), (4.6, 9.0), (HIT, 3.0)], t)
+        let q = pose_of(v3(0.0, p + 1.9, 0.0), tilt, 0.9 + 0.35 * t, 2.1 + 0.95 * t)
+        q.at = q.at.plus(q.y, -1.9)
+        s.needle = .Some(q)
+    }
+    if sunk >= 0.0 && sunk < 2.6 { s.crown = sunk * 0.92 }
+    let slow = 0.10 * (thump(t - 1.3) + thump(t - 3.5))
+    let first = if sunk >= 0.0 { 1.5 * std.f32.exp(-sunk / 0.55) + 0.34 * std.f32.exp(-sunk / 2.0) } else { 0.10 * soft(0.5, 5.0, t) + slow }
+    if first > 0.003 { s.lamps.push(Lamp { x: 0.0, z: 0.0, power: first, wide: 1.5 }) }
+    if sunk > 0.0 { for q in [(0.0f32, 1.0f32), (0.55f32, 0.6f32), (1.75f32, 0.5f32)] { if ring(0.0, 0.0, sunk - q.0, q.1 * 0.75) is .Some(r) { s.rings.push(r) } } }
+    // What the heart shows.
+    let runs: u64 = 0
+    let nth: u64 = 0
+    let n = all.len()
+    for i in 0..n {
+        let b: view Beat = all[i]
+        let d = t - b.at
+        let len = if i + 1 < n { all[i + 1].at - b.at } else { 6.0 }
+        if b.kind == FEATURE || b.kind == RUN {
+            let k = nth
+            nth += 1
+            if d < -0.1 || d > len + 2.6 { continue }
+            let (c, a) = if b.kind == FEATURE { (NONE, turn(b.at + len * 0.42)) } else { (mile(course(b.at + 0.12)), COURSE * D) }
+            let glow = if b.kind == FEATURE { shine(d, len) } else { 1.15 * sat(d / 0.04) * std.f32.exp(-hi(d - 0.10, 0.0) / 0.20) }
+            if glow > 0.004 {
+                let along = v3(std.f32.cos(a), 0.0, -std.f32.sin(a))
+                let down = v3(std.f32.sin(a), 0.0, std.f32.cos(a))
+                let hw: f32 = if b.kind == FEATURE { 3.75 } else { 3.8 }
+                let pl: view Plate = w.words[k]
+                s.words.push(Slab { plate: k, at: c, along, down, face: v3(0.0, 1.0, 0.0), hw, hh: hw * pl.h.to_f32() / pl.w.to_f32(), power: glow, blur: 0.9 * (1.0 - soft(0.0, 0.30, d)) + 0.7 * soft(len * 0.7, len * 1.05, d) })
+                s.lamps.push(Lamp { x: c.x, z: c.z, power: glow * 0.27 + thump(d) * 0.36, wide: hw * 0.66 })
+            }
+            if ring(c.x, c.z, d, 0.34) is .Some(r) { s.rings.push(r) }
+            if ring(c.x, c.z, d - 0.27, 0.20) is .Some(r) { s.rings.push(r) }
+        } else if b.kind == ROW {
+            if d > 0.0 && d < 3.5 { s.lamps.push(Lamp { x: 0.0, z: 0.0, power: 0.62 * thump(d) + 0.10 * std.f32.exp(-d), wide: 2.8 }) }
+            if ring(0.0, 0.0, d, 0.26) is .Some(r) { s.rings.push(r) }
+        } else {
+            let c = mile(course(40.0))
+            let glow = if b.kind == MADE { (0.75 * thump(d) + 0.40 * soft(0.0, 0.2, d)) * (1.0 - soft(2.4, 3.3, d)) } else if d < 0.0 { 0.0 } else { 0.95 * thump(d) + 0.62 * soft(0.0, 0.5, d) * (1.0 - 0.70 * soft(2.2, 4.8, d)) }
+            if glow > 0.003 { s.lamps.push(Lamp { x: c.x, z: c.z, power: glow, wide: if b.kind == MADE { 3.4 } else { 2.0 } }) }
+            if ring(c.x, c.z, d, 0.42) is .Some(r) { s.rings.push(r) }
+            if ring(c.x, c.z, d - 0.27, 0.25) is .Some(r) { s.rings.push(r) }
+        }
+    }
+    // The board with the numbers rises, stands, and goes under again.
+    let up = softer(18.05, 19.15, t) * (1.0 - softer(25.1, 25.95, t))
+    if up > 0.0 {
+        let a = D * 160.0
+        let pl: view Plate = w.boards[0]
+        let hw: f32 = 3.05
+        let hh = hw * pl.h.to_f32() / pl.w.to_f32()
+        s.boards.push(Slab { plate: 0, at: v3(0.0, mix(-hh - 0.1, hh + 0.12, up), 0.0), along: v3(std.f32.cos(a), 0.0, -std.f32.sin(a)), down: v3(0.0, -1.0, 0.0), face: v3(std.f32.sin(a), 0.0, std.f32.cos(a)), hw, hh, power: 1.0, blur: 0.0, dark: 0.95 })
+    }
+    // Made in Blood.
+    let m = t - 31.4
+    if m > -0.05 && m < 3.4 {
+        let a = D * 165.0
+        let pl: view Plate = w.boards[1]
+        let hw: f32 = 4.7
+        let hh = hw * pl.h.to_f32() / pl.w.to_f32()
+        let rise = motion.ease_at(motion.Ease.snap(), sat(m / 0.9)) * (1.0 - softer(2.35, 3.2, m))
+        let c = mile(course(40.0))
+        s.boards.push(Slab { plate: 1, at: v3(c.x, mix(-hh - 0.1, hh * 0.98, rise), c.z), along: v3(std.f32.cos(a), 0.0, -std.f32.sin(a)), down: v3(0.0, -1.0, 0.0), face: v3(std.f32.sin(a), 0.0, std.f32.cos(a)), hw, hh, power: soft(0.0, 0.08, m) * (0.85 + 1.0 * thump(m)) * (1.0 - 0.7 * softer(2.3, 3.2, m)), blur: 0.0 })
+    }
+    // And the mark, out of the last beat.
+    let g = t - 34.6
+    if g > 0.0 {
+        let c = mile(course(40.0))
+        let u = motion.ease_at(motion.Ease.glide(), sat(g / 2.6)) * 0.86 + 0.14 * softer(0.0, 2.0, g)
+        let a = turn(t) + D * mix(-62.0, -13.0, softer(0.2, 3.6, g)) + D * 3.0 * std.f32.sin(g * 0.9)
+        let back = D * mix(16.0, 2.0, softer(0.4, 3.0, g))
+        let face = v3(std.f32.sin(a) * std.f32.cos(back), std.f32.sin(back), std.f32.cos(a) * std.f32.cos(back))
+        let x = v3(std.f32.cos(a), 0.0, -std.f32.sin(a))
+        s.logo = .Some(Pose { at: v3(c.x, mix(-1.25, 1.26, u) + 0.025 * std.f32.sin(g * 1.7), c.z), x, y: face.cross(x), z: face })
+        s.drain = soft(0.15, 3.1, g) * 0.6 + 0.4 * soft(0.6, 2.6, g)
+        s.cling = 0.34 * (1.0 - soft(1.3, 2.7, g)) + 0.02
+        if s.cling < 0.025 { s.cling = 0.0 }
+    }
+    s
+}
+
+/// All the drops of a moment, wherever they come from.
+pub fn drops(t: f32) -> Vec<Drop> {
+    let v = spray((t - HIT) * 0.92)
+    let g = t - 34.6
+    if g > 0.2 && g < 5.0 {
+        // They run off the mark's rim.
+        let c = mile(course(40.0))
+        let a = turn(t) - D * 20.0
+        for i in 0..70u32 {
+            let k = i * 5 + 4001
+            let from = 0.35 + 2.9 * dice(k) * dice(k + 1)
+            let b = g - from
+            if b < 0.0 { continue }
+            let q = (dice(k + 2) - 0.5) * 1.75
+            let u = motion.ease_at(motion.Ease.glide(), sat(from / 2.6)) * 0.86 + 0.14 * softer(0.0, 2.0, from)
+            let y = mix(-1.25, 1.26, u) - std.f32.sqrt(hi(0.86 - q * q * 0.8, 0.02)) - 2.4 * b * b
+            if y < 0.0 { continue }
+            let z = (dice(k + 3) - 0.5) * 0.24
+            v.push(Drop { at: v3(c.x + std.f32.cos(a) * q + std.f32.sin(a) * z, y, c.z - std.f32.sin(a) * q + std.f32.cos(a) * z), go: v3(0.0, -4.8 * b, 0.0), r: 0.010 + 0.018 * dice(k + 4) })
+        }
+        // And some are thrown when it breaks through.
+        let h = g - 0.30
+        if h > 0.0 && h < 1.9 { for i in 0..120u32 {
+            let k = i * 6 + 9001
+            let w = TAU * dice(k)
+            let up = 1.0 + 2.9 * dice(k + 1)
+            let out = 0.3 + 1.3 * dice(k + 2)
+            let y = up * h - 2.2 * h * h
+            if y < 0.0 { continue }
+            let q = 0.75 + out * h
+            v.push(Drop { at: v3(c.x + std.f32.sin(w) * q, y, c.z + std.f32.cos(w) * q * 0.8), go: v3(std.f32.sin(w) * out, up - 4.4 * h, std.f32.cos(w) * out), r: 0.006 + 0.030 * dice(k + 3) * dice(k + 4) })
+        } }
+    }
+    v
+}

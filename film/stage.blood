@@ -1,0 +1,330 @@
+/// Everything that can be seen, and the light it is seen in: a sea of blood without a shore, words
+/// lit from below, boards standing in it, and a sky with one line of light.
+namespace film
+
+/// What never changes from picture to picture.
+pub struct World {
+    /// Slopes of still water and slow clouds, each a tile that repeats: 512 by 512.
+    pub chop: Vec<(f32, f32)>
+    pub swirl: Vec<f32>
+    pub words: Vec<Plate>
+    /// Boards that stand up; the first is painted anew for each picture.
+    pub boards: Vec<Plate>
+    pub label: Plate
+    pub mark: Mark
+}
+
+/// A ring that runs outwards from where a heart beat, or something fell.
+pub struct Ring { pub x: f32, pub z: f32, pub reach: f32, pub slope: Vec<f32> }
+
+/// A light down in the blood.
+@derive(Copy)
+pub struct Lamp { pub x: f32, pub z: f32, pub power: f32, pub wide: f32 }
+
+/// A picture lying in the blood or standing in it: which plate, where its middle is, which way its
+/// lines and its page run, and how bright it is.
+@derive(Copy)
+pub struct Slab { pub plate: u64, pub at: V3, pub along: V3, pub down: V3, pub face: V3, pub hw: f32, pub hh: f32, pub power: f32, pub blur: f32, pub dark: f32 = 0.0 }
+
+/// Where a stiff thing is: its foot and its three axes.
+@derive(Copy)
+pub struct Pose { pub at: V3, pub x: V3, pub y: V3, pub z: V3 }
+
+@inline(always)
+pub fn Pose.within(p: Pose, v: V3) -> V3 { let d = v.sub(p.at); v3(d.dot(p.x), d.dot(p.y), d.dot(p.z)) }
+@inline(always)
+pub fn Pose.turn_in(p: Pose, d: V3) -> V3 { v3(d.dot(p.x), d.dot(p.y), d.dot(p.z)) }
+@inline(always)
+pub fn Pose.turn_out(p: Pose, d: V3) -> V3 { p.x.scale(d.x).plus(p.y, d.y).plus(p.z, d.z) }
+
+/// One moment.
+pub struct Shot {
+    pub t: f32
+    pub eye: V3
+    pub right: V3
+    pub up: V3
+    pub ahead: V3
+    pub wide: f32
+    pub chop: f32
+    pub sky: f32
+    pub line: f32
+    pub beats: Vec<f32>
+    pub flat: f32
+    pub wave: Vec<f32>
+    pub rings: Vec<Ring>
+    pub lamps: Vec<Lamp>
+    pub words: Vec<Slab>
+    pub boards: Vec<Slab>
+    pub needle: Option<Pose>
+    pub crown: f32
+    pub logo: Option<Pose>
+    pub drain: f32
+    pub cling: f32
+    pub gleam: f32
+    /// Where the two lamps hang: they go along with the camera, as a crew would carry them.
+    pub key: V3
+    pub rim: V3
+}
+
+/// What one line of sight found: its light, how far away, and how much of it is a word's own light.
+@derive(Copy)
+pub struct Seen { pub c: V3, pub far: f32, pub beam: f32 }
+
+pub const SIDE: u64 = 512
+
+/// Slope of the water between waves, at a place on the repeating tile.
+@inline @overflow(wrap)
+fn chop_at(w: World, x: f32, z: f32) -> (f32, f32) {
+    let (a, b) = (std.f32.floor(x), std.f32.floor(z))
+    let (fx, fz) = (x - a, z - b)
+    let xi = (a.to_i64() & 511).to_u64()
+    let zi = (b.to_i64() & 511).to_u64()
+    let xj = (xi + 1) & 511
+    let zj = (zi + 1) & 511
+    let (p, q, r, s) = (w.chop[zi * 512 + xi], w.chop[zi * 512 + xj], w.chop[zj * 512 + xi], w.chop[zj * 512 + xj])
+    (mix(mix(p.0, q.0, fx), mix(r.0, s.0, fx), fz), mix(mix(p.1, q.1, fx), mix(r.1, s.1, fx), fz))
+}
+
+@inline @overflow(wrap)
+pub fn swirl_at(w: World, x: f32, z: f32) -> f32 {
+    let (a, b) = (std.f32.floor(x), std.f32.floor(z))
+    let (fx, fz) = (x - a, z - b)
+    let xi = (a.to_i64() & 511).to_u64()
+    let zi = (b.to_i64() & 511).to_u64()
+    let xj = (xi + 1) & 511
+    let zj = (zi + 1) & 511
+    mix(mix(w.swirl[zi * 512 + xi], w.swirl[zi * 512 + xj], fx), mix(w.swirl[zj * 512 + xi], w.swirl[zj * 512 + xj], fx), fz)
+}
+
+/// A lamp with soft edges, seen in a mirror: where it hangs, which way it is long, half its width
+/// and half its length.
+@inline(always)
+fn box_light(d: V3, mid: V3, long: V3, hw: f32, hl: f32) -> f32 {
+    let f = d.dot(mid)
+    if f <= 0.05 { return 0.0 }
+    let b = d.dot(long) / f
+    let wide = long.cross(mid)
+    let a = d.dot(wide) / f
+    let (x, y) = (sat(1.0 - (a.abs() - hw * 0.5) / (hw * 0.5)), sat(1.0 - (b.abs() - hl * 0.6) / (hl * 0.4)))
+    x * x * (3.0 - 2.0 * x) * y * y * (3.0 - 2.0 * y)
+}
+
+@inline(always)
+fn upright(m: V3) -> V3 { v3(0.0, 1.0, 0.0).plus(m, -m.y).unit() }
+
+/// One heartbeat as a monitor draws it, by the time since it began.
+pub fn pulse_line(a: f32) -> f32 {
+    if a < -0.25 || a > 0.7 { return 0.0 }
+    0.12 * bell((a + 0.13) / 0.03) - 0.14 * bell((a + 0.026) / 0.012) + 1.0 * bell(a / 0.013) - 0.32 * bell((a - 0.03) / 0.014) + 0.2 * bell((a - 0.24) / 0.05)
+}
+
+/// The sky: nearly nothing, a low red dawn, two long lamps that only show in what shines, and the
+/// heart's own line around the horizon.
+pub fn sky(s: Shot, d: V3) -> V3 { air(s, d, true).add(trace(s, d)) }
+
+/// The same without the lamps when it is looked at straight.
+fn air(s: Shot, d: V3, lamps: bool) -> V3 {
+    let e = d.y.abs()
+    let dawn = std.f32.exp(-e * 9.0)
+    let c = v3(0.0026, 0.0003, 0.0006).plus(v3(0.105, 0.0050, 0.0060), dawn * dawn * dawn * s.sky).plus(v3(0.014, 0.0006, 0.0010), dawn * s.sky)
+    if lamps && d.y > 0.0 {
+        let a = box_light(d, s.key, upright(s.key), 0.13, 1.1)
+        let b = box_light(d, s.rim, upright(s.rim), 0.17, 1.3)
+        c = c.plus(v3(2.3, 1.35, 1.2), a * s.gleam).plus(v3(2.4, 0.22, 0.17), b * s.gleam)
+    }
+    c
+}
+
+/// The line of light around the horizon: what the heart did in the last seconds, running left.
+fn trace(s: Shot, d: V3) -> V3 {
+    if s.line <= 0.0 || d.y < -0.02 || d.y > 0.36 { return NONE }
+    let along = d.dot(s.right_flat())
+    let front = d.dot(s.ahead_flat())
+    if front <= 0.1 { return NONE }
+    let u = along / front
+    let v = d.y / front - 0.052
+    // The pen is a little right of the middle; what it wrote moves away from it to the left.
+    let pen: f32 = 0.92
+    let ago = (pen - u) / 0.62
+    if ago < 0.0 { return NONE }
+    let near: f32 = 1.0e9
+    let step: f32 = 0.0042
+    for k in 0..7u8 {
+        let du = (k.to_f32() - 3.0) * step
+        let h = line_at(s, ago - du / 0.62) * 0.15
+        let h2 = line_at(s, ago - (du + step) / 0.62) * 0.15
+        // How far the point is from this little piece of the line.
+        let (px, py) = (-du, v - h)
+        let (qx, qy) = (step, h2 - h)
+        let t = sat((px * qx + py * qy) / (qx * qx + qy * qy))
+        let (ex, ey) = (px - qx * t, py - qy * t)
+        near = lo(near, ex * ex + ey * ey)
+    }
+    let r = std.f32.sqrt(near)
+    let fade = std.f32.exp(-ago * 0.42) * s.line
+    let core = sat(1.0 - (r - 0.0009) / 0.0017)
+    let halo = 0.00001 / (near + 0.00003) + 0.12 * std.f32.exp(-r * 60.0)
+    let tip = std.f32.exp(-ago * 26.0)
+    v3(3.0, 0.62, 0.45).scale(core * fade * (1.0 + 2.5 * tip)).plus(v3(1.0, 0.06, 0.045), halo * fade * (1.0 + 2.0 * tip))
+}
+
+const WAVE: f32 = 600.0
+
+/// The line of the last seconds, 600 points for each, worked out once for each picture.
+pub fn wave(beats: Vec<f32>, t: f32, flat: f32) -> Vec<f32> {
+    let o: Vec<f32> = Vec.with_capacity(2304)
+    for i in 0..2304u32 {
+        let at = t + 0.1 - i.to_f32() / WAVE
+        let v: f32 = 0.0
+        if at <= flat { for b in beats { v += pulse_line(at - b) } }
+        o.push(v)
+    }
+    o
+}
+
+@inline(always)
+fn line_at(s: Shot, ago: f32) -> f32 {
+    let x = lo(hi((ago + 0.1) * WAVE, 0.0), 2302.0)
+    let i = x.to_u64()
+    mix(s.wave[i], s.wave[i + 1], x - i.to_f32())
+}
+
+@inline(always)
+pub fn Shot.right_flat(s: Shot) -> V3 { v3(s.right.x, 0.0, s.right.z).unit() }
+@inline(always)
+pub fn Shot.ahead_flat(s: Shot) -> V3 { v3(s.ahead.x, 0.0, s.ahead.z).unit() }
+
+/// How the surface leans at a place.
+pub fn lean(w: World, s: Shot, x: f32, z: f32, far: f32) -> (f32, f32) {
+    let t = s.t
+    let a = chop_at(w, x * 26.0 + t * 9.0, z * 26.0 + t * 6.0)
+    let b = chop_at(w, x * 61.0 - t * 14.0, z * 61.0 + t * 11.0)
+    let k = s.chop / (1.0 + far * far * 0.004)
+    let sx = (a.0 * 0.75 + b.0 * 0.4) * k
+    let sz = (a.1 * 0.75 + b.1 * 0.4) * k
+    for r in s.rings {
+        let (dx, dz) = (x - r.x, z - r.z)
+        let q = dx * dx + dz * dz
+        if q >= r.reach * r.reach || q < 0.0001 { continue }
+        let l = std.f32.sqrt(q)
+        let f = l / r.reach * 1023.0
+        let i = f.to_u64()
+        let v = mix(r.slope[i], r.slope[std.num.min(i + 1, 1023)], f - i.to_f32()) / l
+        sx += v * dx
+        sz += v * dz
+    }
+    (sx, sz)
+}
+
+/// Light that comes up out of the blood at a place just under its surface.
+fn depth(w: World, s: Shot, x: f32, z: f32) -> V3 {
+    let t = s.t
+    let m = swirl_at(w, x * 17.0 + t * 5.0, z * 17.0 - t * 4.0)
+    let m2 = swirl_at(w, x * 41.0 - t * 8.0 + m * 30.0, z * 41.0 + t * 5.0)
+    let k = hi(0.62 + 0.75 * m + 0.42 * m2, 0.08)
+    let e: f32 = 0.0
+    for l in s.lamps {
+        let (dx, dz) = (x - l.x, z - l.z)
+        let q = (dx * dx + dz * dz) / (l.wide * l.wide)
+        e += l.power * (1.15 * std.f32.exp(-q) + 0.34 / (1.0 + q * 0.7))
+    }
+    let v = e * k
+    // Deep red first; only where it is strong does it turn towards coral.
+    v3(0.0085 + 0.52 * v + 0.10 * v * v, 0.0008 + 0.012 * v + 0.030 * v * v, 0.0013 + 0.011 * v + 0.020 * v * v)
+}
+
+/// A picture that stands in the sea, seen from somewhere.
+fn board(w: World, b: Slab, o: V3, d: V3) -> (f32, V3, f32) {
+    let q = d.dot(b.face)
+    if q > -0.0005 { return (-1.0, NONE, 0.0) }
+    let far = b.at.sub(o).dot(b.face) / q
+    if far <= 0.0 { return (-1.0, NONE, 0.0) }
+    let p = o.plus(d, far).sub(b.at)
+    let u = p.dot(b.along) / b.hw
+    let v = p.dot(b.down) / b.hh
+    if u.abs() >= 1.0 || v.abs() >= 1.0 { return (-1.0, NONE, 0.0) }
+    let c = w.boards[b.plate].at(u * 0.5 + 0.5, v * 0.5 + 0.5).scale(b.power)
+    if b.dark <= 0.0 { return (far, c, 0.0) }
+    // A pane of dark glass with round corners and a thin lit edge.
+    let r: f32 = 0.16
+    let (x, y) = (hi(u.abs() * b.hw - b.hw + r + 0.02, 0.0), hi(v.abs() * b.hh - b.hh + r + 0.02, 0.0))
+    let e = std.f32.sqrt(x * x + y * y) - r
+    let m = soft(0.006, -0.006, e) * b.dark
+    let line = soft(0.011, 0.003, (e + 0.004).abs()) * (0.55 + 0.45 * swirl_at(w, p.x * 40.0 + 7.0, p.y * 40.0))
+    (far, c.scale(m / b.dark).plus(v3(1.05, 0.10, 0.08), line * b.power * 0.55), m)
+}
+
+/// What the surface shows where a line of sight meets it: the sky and what stands there mirrored,
+/// and through it whatever shines below.
+fn sea(w: World, s: Shot, o: V3, d: V3, far: f32) -> Seen {
+    let p = o.plus(d, far)
+    let (sx, sz) = lean(w, s, p.x, p.z, far)
+    let n = v3(-sx, 1.0, -sz).unit()
+    let c = hi(-d.dot(n), 0.02)
+    let f = 0.035 + 0.965 * powi5(1.0 - c)
+    let r = d.mirror(n)
+    if r.y < 0.005 { r = v3(r.x, 0.005, r.z).unit() }
+    let shine = air(s, r, false).add(trace(s, r))
+    // The lamps only glint on water; mirrored whole they would lie on it like foil.
+    let g1 = hi(r.dot(s.key), 0.0)
+    let g2 = hi(r.dot(s.rim), 0.0)
+    shine = shine.plus(v3(1.0, 0.20, 0.15), std.f32.pow(g1, 170.0) * 0.8 * s.gleam).plus(v3(1.0, 0.05, 0.05), std.f32.pow(g2, 60.0) * 0.4 * s.gleam)
+    for b in s.boards { let (g, q, m) = board(w, b, p, r); if g > 0.0 { shine = shine.scale(1.0 - m).add(q) } }
+    if s.logo is .Some(_) { let (g, q) = logo_ray(w, s, p, r, true); if g > 0.0 { shine = q } }
+    if s.needle is .Some(_) { let (g, q, a) = needle_ray(w, s, p, r, true); shine = shine.scale(1.0 - a).add(q) }
+    // Bent downwards, to what lies a little below.
+    let eta: f32 = 0.74
+    let k = 1.0 - eta * eta * (1.0 - c * c)
+    let g = d.scale(eta).plus(n, eta * c - std.f32.sqrt(k))
+    let q = p.plus(g, 0.42 / hi(-g.y, 0.2))
+    let glow = depth(w, s, q.x, q.z)
+    let beam: f32 = 0.0
+    for b in s.words {
+        let e = q.sub(b.at)
+        let u = e.dot(b.along) / b.hw
+        let v = e.dot(b.down) / b.hh
+        if u.abs() >= 1.0 || v.abs() >= 1.0 { continue }
+        let (u1, v1) = (u * 0.5 + 0.5, v * 0.5 + 0.5)
+        let pl: view Plate = w.words[b.plate]
+        let sharp = pl.at(u1, v1).mix(pl.haze[0].at(u1, v1), b.blur)
+        let near = pl.haze[0].at(u1, v1)
+        let mid = pl.haze[1].at(u1, v1)
+        let wide = pl.haze[2].at(u1, v1)
+        glow = glow.plus(sharp, b.power * 1.5)
+        glow = glow.plus(v3(near.x, near.y * 0.32, near.z * 0.26), b.power * 0.55)
+        glow = glow.plus(v3(mid.x, mid.y * 0.10, mid.z * 0.07), b.power * 1.1)
+        glow = glow.plus(v3(wide.x, wide.y * 0.045, wide.z * 0.04), b.power * 2.2)
+        beam += (sharp.x + near.x * 0.4) * b.power
+    }
+    let out = glow.scale(1.0 - f).plus(shine, f)
+    // Far away the sea melts into the dawn.
+    let fog = 1.0 - std.f32.exp(-std.f32.pow(far * 0.0105, 1.5))
+    Seen { c: out.mix(air(s, v3(d.x, 0.004, d.z).unit(), false), fog), far, beam: beam * (1.0 - fog) }
+}
+
+/// All a line of sight can see.
+pub fn look(w: World, s: Shot, o: V3, d: V3) -> Seen {
+    let far = if d.y < -0.00001 { -o.y / d.y } else { 1.0e6 }
+    if s.crown >= 0.0 { let q = crown_ray(w, s, o, d, far); if q.far > 0.0 { return over(w, s, o, d, q) } }
+    let seen = if far < 20000.0 { sea(w, s, o, d, far) } else { Seen { c: air(s, d, false).add(trace(s, d)), far: 1.0e6, beam: 0.0 } }
+    over(w, s, o, d, seen)
+}
+
+/// Puts what stands in front of the sea before it.
+fn over(w: World, s: Shot, o: V3, d: V3, back: Seen) -> Seen {
+    let seen = back
+    for b in s.boards { let (g, q, m) = board(w, b, o, d); if g > 0.0 && g < seen.far { seen.c = seen.c.scale(1.0 - m).add(q); seen.beam *= 1.0 - m } }
+    if s.logo is .Some(_) { let (g, q) = logo_ray(w, s, o, d, false); if g > 0.0 && g < seen.far { seen = Seen { c: q, far: g, beam: 0.0 } } }
+    if s.needle is .Some(_) { let (g, q, a) = needle_ray(w, s, o, d, false); if a > 0.0 && g < seen.far { seen = Seen { c: seen.c.scale(1.0 - a).add(q), far: if a > 0.5 { g } else { seen.far }, beam: seen.beam * (1.0 - a) } } }
+    seen
+}
+
+/// A surface wet with blood: what it mirrors, and the light that comes through where it is thin.
+pub fn wet(w: World, s: Shot, d: V3, n: V3, thin: f32) -> V3 {
+    let c = hi(-d.dot(n), 0.0)
+    let f = 0.04 + 0.96 * powi5(1.0 - c)
+    let lit = 0.35 + 0.65 * hi(n.dot(s.key), 0.0)
+    let e: f32 = 0.0
+    for l in s.lamps { e += l.power * 0.5 }
+    v3(0.115, 0.0034, 0.0046).scale(lit * s.gleam).plus(v3(0.62, 0.030, 0.022), thin * (0.05 + e)).plus(sky(s, d.mirror(n)), f + 0.05)
+}

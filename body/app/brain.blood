@@ -1,0 +1,234 @@
+/// The server that answers: which models it has, which are in memory, putting one in or taking one
+/// out, and how much the one that is chosen can keep in mind. All of it is asked of the server, so
+/// what was set on the computer with the model is what counts.
+namespace atrium.ai
+
+/// A question to a server whose answer is short.
+struct Small { fetch: u64, what: str, status: u64, got: Vec<u8> }
+
+fn model_pref(a: atrium.app.App) -> str { match kind_of(a) { .Claude => "ai_model", .Gemini => "ai_model_gemini", .Open => "ai_model_open" } }
+
+/// The model that answers.
+pub fn model(a: atrium.app.App) -> str { atrium.app.pref(a, model_pref(a)) }
+
+pub fn chosen(b: atrium.body.Body) -> Option<u64> { let m = model(b.app); b.ai.models.find_index { x => x.id == m } }
+
+/// What Claude can keep in mind; it doesn't tell.
+const CLAUDE_CTX: u64 = 200000
+
+/// Tokens the model that answers can keep in mind: what the server gives each conversation. 0 when
+/// it isn't known.
+pub fn memory(b: atrium.body.Body) -> u64 {
+    if is_claude(b.app) { return CLAUDE_CTX }
+    let m = model(b.app)
+    if is_gemini(b.app) { return if chosen(b) is .Some(i) && b.ai.models[i].ctx > 0 { b.ai.models[i].ctx } else { 1048576 } }
+    if b.ai.props.get_cloned_str(m) is .Some(p) { if p.ctx > 0 { return p.ctx } }
+    if chosen(b) is .Some(i) { if b.ai.models[i].ctx > 0 { return b.ai.models[i].ctx } }
+    if b.ai.props.get_cloned_str("") is .Some(p) { p.ctx } else { 0 }
+}
+
+fn trait_of(b: atrium.body.Body) -> Option<atrium.llama.Props> { if b.ai.props.get_cloned_str(model(b.app)) is .Some(p) { return .Some(p) }; if b.ai.router { .None } else { b.ai.props.get_cloned_str("") } }
+
+/// Whether the model that answers can look at pictures.
+pub fn sees(b: atrium.body.Body) -> bool {
+    if is_far(b.app) { return true }
+    match atrium.app.pref(b.app, "ai_sees") { "on" => return true, "off" => return false, _ => () }
+    if trait_of(b) is .Some(p) { if p.sees { return true } }
+    if chosen(b) is .Some(i) { b.ai.models[i].sees } else { false }
+}
+
+/// Whether it can be told how much to think.
+pub fn thinks(b: atrium.body.Body) -> bool { if is_claude(b.app) { return false }; if is_gemini(b.app) { return if chosen(b) is .Some(i) { b.ai.models[i].thinks } else { !model(b.app).starts_with("gemma") } }; if trait_of(b) is .Some(p) { p.thinks } else { b.ai.llama } }
+
+/// What the server uses where the person has set nothing.
+pub fn usual(b: atrium.body.Body, k: str) -> str { if trait_of(b) is .Some(p) { for q in p.params { if q.0 == k { return q.1.clone() } } }; "" }
+
+// ── Asking ──────────────────────────────────────────────────────────────────────────────────
+
+fn small(mut b: atrium.body.Body, what: str, method: str, link: str, say: str) {
+    let .Some(u) = atrium.http.url(link) else { b.ai.models_why = "\"$link\" isn't an address."; return }
+    let now = b.app.now
+    let h = heads(b)
+    let id = b.wire.fetch(now, method, u, h, std.slice.to_vec(std.bytes.of_str(say)), 32_000_000)
+    b.ai.small.push(Small { fetch: id, what: what.clone(), status: 0, got: [] })
+}
+
+fn asking(b: atrium.body.Body, what: str) -> bool { b.ai.small.find_index({ s => s.what == what }) is .Some(_) }
+
+/// Asks the server which models it has, once for each address.
+pub fn ask_models(mut b: atrium.body.Body) {
+    let to = base(b.app)
+    if to.is_empty() || !lacks(b).is_empty() { return }
+    let mark = "$to|${key(b, key_name(b.app)).len()}"
+    if b.ai.models_of == mark && (b.ai.models.len() > 0 || b.ai.small.len() > 0 || !b.ai.models_why.is_empty()) { return }
+    b.ai.models_of = mark
+    b.ai.models_why = ""
+    b.ai.props.clear()
+    list_models(mut b)
+    if !is_far(b.app) { small(mut b, "props:", "GET", "$to/props", ""); small(mut b, "tools", "GET", "$to/tools", "") }
+}
+
+fn list_models(mut b: atrium.body.Body) { if !asking(b, "models") { small(mut b, "models", "GET", "${base(b.app)}${match kind_of(b.app) { .Claude => "/v1/models?limit=100", .Gemini => "/v1beta/models?pageSize=1000", .Open => "/v1/models" }}", "") } }
+
+/// A model in memory tells more about itself than the list does.
+fn ask_props(mut b: atrium.body.Body) {
+    if !b.ai.router || is_far(b.app) { return }
+    let .Some(i) = chosen(b) else { return }
+    let id = b.ai.models[i].id.clone()
+    if !(b.ai.models[i].state is .Loaded) || b.ai.props.contains(id) || asking(b, "props:$id") { return }
+    small(mut b, "props:$id", "GET", "${base(b.app)}/props?model=${atrium.txt.percent(id)}&autoload=false", "")
+}
+
+/// Puts a model into the server's memory. The server uses the settings it has for it.
+pub fn load(mut b: atrium.body.Body, id: str) {
+    let .Some(i) = b.ai.models.find_index({ m => m.id == id }) else { return }
+    // Two wishes at once get in each other's way when the server has room for one model only.
+    if b.ai.models[i].state is .Loading | .Loaded || asking(b, "load:$id") { return }
+    b.ai.load_why = ""
+    b.ai.models[i].state = .Loading
+    b.ai.models[i].part = 0.0
+    let _ = b.ai.props.remove(id)
+    b.ai.loading = b.app.now
+    small(mut b, "load:$id", "POST", "${base(b.app)}/models/load", "{\"model\":${atrium.mcp.q(id)}}")
+    b.dirty = true
+}
+
+/// Takes one out again, which frees the memory of the graphics card.
+pub fn unload(mut b: atrium.body.Body, id: str) {
+    let _ = b.ai.props.remove(id)
+    small(mut b, "unload:$id", "POST", "${base(b.app)}/models/unload", "{\"model\":${atrium.mcp.q(id)}}")
+    b.dirty = true
+}
+
+pub fn choose(mut b: atrium.body.Body, id: str) {
+    atrium.app.set_pref(mut b.app, model_pref(b.app), id)
+    ask_props(mut b)
+    b.dirty = true
+}
+
+// ── Answers ─────────────────────────────────────────────────────────────────────────────────
+
+fn small_news(mut b: atrium.body.Body, i: u64, n: atrium.wire.News) {
+    match n {
+        .Head(h) => b.ai.small[i].status = h.status(),
+        .Bytes(x) => b.ai.small[i].got.push_bytes(x),
+        .Failed(why) => {
+            let s = b.ai.small[i].clone()
+            b.ai.small.retain { x => x.fetch != s.fetch }
+            b.dirty = true
+            if s.what == "models" { b.ai.models_why = why.clone(); b.ai.models_at = b.app.now }
+            if s.what.starts_with("load:") { failed_load(mut b, s.what[5..s.what.len()].clone(), why) }
+        },
+        .Done => {
+            let s = b.ai.small[i].clone()
+            b.ai.small.retain { x => x.fetch != s.fetch }
+            b.dirty = true
+            answered(mut b, s)
+        },
+    }
+}
+
+fn failed_load(mut b: atrium.body.Body, id: str, why: str) {
+    if b.ai.models.find_index({ m => m.id == id }) is .Some(i) { b.ai.models[i].state = .Failed }
+    b.ai.load_why = why.clone()
+    // A talk that waits for it says so itself.
+    if b.ai.chats.find_index({ c => c.busy is .Meeting }) is .None { atrium.app.drip(mut b.app, "${atrium.llama.name(id).0} couldn't be loaded. $why", true) }
+}
+
+fn answered(mut b: atrium.body.Body, s: Small) {
+    let kind = kind_of(b.app)
+    if s.what == "models" {
+        b.ai.models_at = b.app.now
+        if s.status != 200 { b.ai.models_why = atrium.talk.trouble(kind, s.status, s.got); return }
+        b.ai.models_why = ""
+        let (v, router) = if kind is .Gemini { (atrium.llama.gemini_models(s.got), false) } else { atrium.llama.models(s.got) }
+        for m in b.ai.models { if v.find_index({ x => x.id == m.id }) is .Some(k) { if v[k].state is .Loading { v[k].part = m.part } } }
+        // While room is being made for a model the server still calls it unloaded.
+        for i in 0..v.len() { if asking(b, "load:${v[i].id}") && v[i].state is .Unloaded { v[i].state = .Loading } }
+        b.ai.models = v.clone()
+        b.ai.router = router && !is_far(b.app)
+        if std.text.from_utf8_lossy(s.got[0..std.num.min(s.got.len(), 4000)]).contains("llamacpp") { b.ai.llama = true }
+        // The model that was chosen may belong to another server: one that is in memory comes first.
+        if !is_claude(b.app) && v.len() > 0 && chosen(b) is .None {
+            let k = v.find_index({ m => m.state is .Loaded && !m.hears }) ?? v.find_index({ m => m.state is .Loaded }) ?? 0
+            // Of Gemini's the quick ones cost nothing or little.
+            if kind is .Gemini { k = v.find_index({ m => m.id.contains("flash") && !m.id.contains("lite") && !m.id.contains("preview") }) ?? 0 }
+            let first = b.ai.models[k].id.clone()
+            atrium.app.set_pref(mut b.app, model_pref(b.app), first)
+        }
+        ask_props(mut b)
+    } else if s.what.starts_with("props:") {
+        if s.status != 200 { return }
+        let id = s.what[6..s.what.len()].clone()
+        let p = atrium.llama.props(s.got)
+        if p.ours { b.ai.llama = true }
+        if p.router { b.ai.router = true }
+        if !p.build.is_empty() { b.ai.build = p.build.clone() }
+        b.ai.props.insert(id, p)
+    } else if s.what == "tools" {
+        b.ai.house = []
+        if s.status == 200 { b.ai.house = house_tools(s.got) }
+    } else if s.what.starts_with("load:") {
+        if s.status != 200 { failed_load(mut b, s.what[5..s.what.len()].clone(), atrium.talk.trouble(kind, s.status, s.got)) }
+        b.ai.models_at = 0.0
+    } else if s.what.starts_with("unload:") {
+        if s.status != 200 { atrium.app.drip(mut b.app, atrium.talk.trouble(kind, s.status, s.got), true) }
+        b.ai.models_at = 0.0
+    } else if s.what.starts_with("title:") { if s.status == 200 { titled(mut b, s.what[6..s.what.len()].clone(), s.got) } }
+    else if s.what.starts_with("hear:") { written_down(mut b, s.what[5..s.what.len()].clone(), s.status, s.got) }
+}
+
+/// Tools llama-server brings itself, when it was started with them.
+fn house_tools(body: [u8]) -> Vec<atrium.mcp.Tool> {
+    let o: Vec<atrium.mcp.Tool> = []
+    for t in atrium.mcp.items(atrium.mcp.read(body) ?? std.json.Value.Null) {
+        let f = atrium.mcp.under(atrium.mcp.under(t, "definition"), "function")
+        let p = atrium.mcp.under(f, "parameters")
+        let n = atrium.mcp.text(f, "name")
+        if n.is_empty() { continue }
+        o.push(atrium.mcp.Tool { name: n, title: atrium.mcp.text(t, "display_name"), about: atrium.mcp.text(f, "description"), schema: if p.is_object() { std.json.encode(p) } else { "{\"type\":\"object\"}" }, writes: atrium.mcp.under(atrium.mcp.under(t, "permissions"), "write").as_bool() ?? false })
+    }
+    o
+}
+
+// ── Listening to what the server does ───────────────────────────────────────────────────────
+
+/// Keeps an ear on a server that loads and unloads models while a talk is in sight.
+fn follow_models(mut b: atrium.body.Body, seen: bool) {
+    let now = b.app.now
+    if !seen || is_far(b.app) || !b.ai.router {
+        if b.ai.feed != 0 { let f = b.ai.feed; b.wire.drop(f); b.ai.feed = 0 }
+        return
+    }
+    if b.ai.feed == 0 && now >= b.ai.feed_at {
+        let .Some(u) = atrium.http.url("${base(b.app)}/models/sse") else { return }
+        let h = heads(b)
+        b.ai.feed = b.wire.fetch(now, "GET", u, h, [], 1u64 << 40)
+        b.ai.ev = atrium.http.Events.new()
+        b.ai.feed_at = now + 4000.0
+        // What happened while nobody listened.
+        if now - b.ai.models_at > 1500.0 { list_models(mut b) }
+    }
+    // Servers that don't tell are asked while something is being loaded.
+    let busy = b.ai.models.find_index({ m => m.state is .Loading }) is .Some(_)
+    if busy && now - b.ai.models_at > 2500.0 && !asking(b, "models") { list_models(mut b) }
+    if busy { b.u.wake(600.0) }
+    if b.ai.feed == 0 { b.u.wake(std.f64.max(b.ai.feed_at - now, 50.0)) }
+}
+
+fn feed_news(mut b: atrium.body.Body, n: atrium.wire.News) {
+    match n {
+        .Head(h) => if h.status() != 200 { let f = b.ai.feed; b.wire.drop(f); b.ai.feed = 0; b.ai.feed_at = b.app.now + 60000.0 },
+        .Bytes(x) => for e in b.ai.ev.feed(x) {
+            let (t, id) = atrium.llama.told(mut b.ai.models, e.1)
+            match t {
+                .List => { b.ai.models_at = 0.0; list_models(mut b) },
+                .Ready => { let _ = b.ai.props.remove(id); ask_props(mut b) },
+                .Gone => { let _ = b.ai.props.remove(id) },
+                _ => (),
+            }
+            if !(t is .Nothing) { b.dirty = true }
+        },
+        .Done | .Failed(_) => { b.ai.feed = 0; b.ai.feed_at = std.f64.max(b.ai.feed_at, b.app.now + 1500.0) },
+    }
+}

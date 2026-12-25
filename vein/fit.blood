@@ -1,0 +1,76 @@
+/// Pictures made another size.
+namespace vein
+
+/// RGBA bytes to premultiplied pixels of another size: an average going down, a blend going up.
+@overflow(wrap)
+pub fn shrink(s: [u8], w: u64, h: u64, tw: u64, th: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(tw * th)
+    // Weights of 1/256 along each axis; rows are gathered once each.
+    let acc: Vec<u32> = Vec.filled(tw * 4, 0u32)
+    let row: Vec<u32> = Vec.filled(tw * 4, 0u32)
+    let up = tw > w || th > h
+    if up {
+        for y in 0..th {
+            let fy = std.num.min((y * 2 + 1) * h * 128 / th, (h * 256) - 1)
+            let fy2 = if fy >= 128 { fy - 128 } else { 0 }
+            let (y0, ky) = (fy2 / 256, (fy2 % 256).to_u32())
+            let y1 = std.num.min(y0 + 1, h - 1)
+            for x in 0..tw {
+                let fx = std.num.min((x * 2 + 1) * w * 128 / tw, (w * 256) - 1)
+                let fx2 = if fx >= 128 { fx - 128 } else { 0 }
+                let (x0, kx) = (fx2 / 256, (fx2 % 256).to_u32())
+                let x1 = std.num.min(x0 + 1, w - 1)
+                let c: [u32; 4] = [0, 0, 0, 0]
+                for q in 0..4u64 {
+                    let a = s[(y0 * w + x0) * 4 + q].to_u32() * (256 - kx) + s[(y0 * w + x1) * 4 + q].to_u32() * kx
+                    let b = s[(y1 * w + x0) * 4 + q].to_u32() * (256 - kx) + s[(y1 * w + x1) * 4 + q].to_u32() * kx
+                    c[q] = ((a >> 4) * (256 - ky) + (b >> 4) * ky) >> 12
+                }
+                out.push(ink(c[0], c[1], c[2], c[3]))
+            }
+        }
+        return out
+    }
+    for y in 0..th {
+        let y0 = y * h / th
+        let y1 = std.num.max((y + 1) * h / th, y0 + 1)
+        for q in 0..tw * 4 { acc[q] = 0 }
+        for yy in y0..y1 {
+            let base = yy * w * 4
+            for x in 0..tw {
+                let x0 = x * w / tw
+                let x1 = std.num.max((x + 1) * w / tw, x0 + 1)
+                let c: [u32; 4] = [0, 0, 0, 0]
+                for xx in x0..x1 { let p = base + xx * 4; let a = s[p + 3].to_u32(); c[0] += s[p].to_u32() * a; c[1] += s[p + 1].to_u32() * a; c[2] += s[p + 2].to_u32() * a; c[3] += a }
+                let n = (x1 - x0).to_u32()
+                for q in 0..3u64 { acc[x * 4 + q] += c[q] / 255 * 16 / n }
+                acc[x * 4 + 3] += c[3] * 16 / n
+            }
+        }
+        let n = (y1 - y0).to_u32() * 16
+        for x in 0..tw {
+            let a = std.num.min((acc[x * 4 + 3] + n / 2) / n, 255)
+            let r = std.num.min((acc[x * 4] + n / 2) / n, a)
+            let g = std.num.min((acc[x * 4 + 1] + n / 2) / n, a)
+            let b = std.num.min((acc[x * 4 + 2] + n / 2) / n, a)
+            out.push((a << 24) | (r << 16) | (g << 8) | b)
+        }
+    }
+    let _ = row
+    out
+}
+
+priv fn ink(r: u32, g: u32, b: u32, a: u32) -> u32 { if a >= 255 { 0xFF000000 | (r << 16) | (g << 8) | b } else { (a << 24) | ((r * a / 255) << 16) | ((g * a / 255) << 8) | (b * a / 255) } }
+
+test "shrinking keeps colours and premultiplies" {
+    let s: Vec<u8> = []
+    for y in 0..8u64 { for x in 0..8u64 { s.push(if x < 4 { 255u8 } else { 0u8 }); s.push(0u8); s.push(100u8); s.push(if y < 4 { 255u8 } else { 0u8 }) } }
+    let p = shrink(s, 8, 8, 2, 2)
+    assert p[0] == 0xFFFF0064 && p[1] == 0xFF000064 && p[2] == 0 && p[3] == 0
+    let q = shrink(s, 8, 8, 16, 16)
+    assert q.len() == 256 && q[0] == 0xFFFF0064
+}
+
+/// `v` kept between `lo` and `hi`; `lo` when the two have crossed, as they do in tiny windows.
+pub fn within32(v: f32, lo: f32, hi: f32) -> f32 { if v > lo && v < hi { v } else if v >= hi && hi > lo { hi } else { lo } }
+pub fn within64(v: f64, lo: f64, hi: f64) -> f64 { if v > lo && v < hi { v } else if v >= hi && hi > lo { hi } else { lo } }

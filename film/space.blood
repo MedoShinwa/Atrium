@@ -1,0 +1,85 @@
+/// Points, directions and colours, and the small sums everything here is made of.
+namespace film
+
+@derive(Eq, Copy)
+pub struct V3 { pub x: f32, pub y: f32, pub z: f32 }
+
+pub const NONE: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+pub const PI: f32 = 3.14159265
+pub const TAU: f32 = 6.2831853
+
+@inline(always)
+pub fn v3(x: f32, y: f32, z: f32) -> V3 { V3 { x, y, z } }
+@inline(always)
+pub fn grey(v: f32) -> V3 { V3 { x: v, y: v, z: v } }
+@inline(always)
+pub fn V3.add(a: V3, b: V3) -> V3 { V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+@inline(always)
+pub fn V3.sub(a: V3, b: V3) -> V3 { V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline(always)
+pub fn V3.mul(a: V3, b: V3) -> V3 { V3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z } }
+@inline(always)
+pub fn V3.scale(a: V3, k: f32) -> V3 { V3 { x: a.x * k, y: a.y * k, z: a.z * k } }
+/// a + b * k
+@inline(always)
+pub fn V3.plus(a: V3, b: V3, k: f32) -> V3 { V3 { x: a.x + b.x * k, y: a.y + b.y * k, z: a.z + b.z * k } }
+@inline(always)
+pub fn V3.dot(a: V3, b: V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline(always)
+pub fn V3.cross(a: V3, b: V3) -> V3 { V3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+@inline(always)
+pub fn V3.len(a: V3) -> f32 { std.f32.sqrt(a.dot(a)) }
+@inline(always)
+pub fn V3.unit(a: V3) -> V3 { let l = std.f32.sqrt(a.dot(a)); if l > 0.0 { a.scale(1.0 / l) } else { V3 { x: 0.0, y: 1.0, z: 0.0 } } }
+@inline(always)
+pub fn V3.mix(a: V3, b: V3, t: f32) -> V3 { V3 { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t } }
+@inline(always)
+pub fn V3.mirror(d: V3, n: V3) -> V3 { d.plus(n, -2.0 * d.dot(n)) }
+
+@inline(always)
+pub fn lo(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline(always)
+pub fn hi(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline(always)
+pub fn sat(v: f32) -> f32 { if v > 0.0 { if v < 1.0 { v } else { 1.0 } } else { 0.0 } }
+@inline(always)
+pub fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+/// 0 below a, 1 above b, and no corner between.
+@inline(always)
+pub fn soft(a: f32, b: f32, v: f32) -> f32 { let t = sat((v - a) / (b - a)); t * t * (3.0 - 2.0 * t) }
+/// Softer still: for cameras.
+@inline(always)
+pub fn softer(a: f32, b: f32, v: f32) -> f32 { let t = sat((v - a) / (b - a)); t * t * t * (t * (t * 6.0 - 15.0) + 10.0) }
+@inline(always)
+pub fn bell(v: f32) -> f32 { std.f32.exp(-v * v) }
+@inline(always)
+pub fn powi5(v: f32) -> f32 { let a = v * v; a * a * v }
+
+/// The same number for the same seed, 0 to 1.
+@overflow(wrap)
+pub fn dice(seed: u32) -> f32 {
+    let a = seed * 747796405u32 + 2891336453u32
+    let b = ((a >> ((a >> 28) + 4)) ^ a) * 277803737u32
+    ((b >> 22) ^ b).to_f32() / 4294967296.0
+}
+
+/// A curve through points in time that never jerks: (when, value), in order.
+pub fn track(keys: [(f32, f32)], t: f32) -> f32 {
+    let n = keys.len()
+    if t <= keys[0].0 { return keys[0].1 }
+    if t >= keys[n - 1].0 { return keys[n - 1].1 }
+    let i: u64 = 0
+    while t >= keys[i + 1].0 { i += 1 }
+    let (a, b) = (keys[i], keys[i + 1])
+    let h = b.0 - a.0
+    let s = (b.1 - a.1) / h
+    // Slopes as in a monotone curve: it never goes past a value it was given.
+    let ma = if i == 0 { 0.0f32 } else { gentle((a.1 - keys[i - 1].1) / (a.0 - keys[i - 1].0), s) }
+    let mb = if i + 2 >= n { 0.0f32 } else { gentle(s, (keys[i + 2].1 - b.1) / (keys[i + 2].0 - b.0)) }
+    let u = (t - a.0) / h
+    let u2 = u * u
+    let u3 = u2 * u
+    (2.0 * u3 - 3.0 * u2 + 1.0) * a.1 + (u3 - 2.0 * u2 + u) * h * ma + (3.0 * u2 - 2.0 * u3) * b.1 + (u3 - u2) * h * mb
+}
+
+priv fn gentle(a: f32, b: f32) -> f32 { if a * b <= 0.0 { 0.0 } else { 2.0 * a * b / (a + b) } }

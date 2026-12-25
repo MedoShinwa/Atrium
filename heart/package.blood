@@ -1,0 +1,10 @@
+/// `heart`: everything Atrium knows about notes, with no window, file or clock in sight.
+Package {
+    name: "heart"
+    caps: []
+    deps: [
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "syntax", source: .Blood }
+    ]
+}

@@ -1,0 +1,100 @@
+/// What the fall does to the sea: a crown that rises and folds, a column after it, and drops.
+namespace film
+
+/// Height of the water around the place where something fell, `a` seconds later.
+fn crown(x: f32, z: f32, a: f32) -> f32 {
+    let r = std.f32.sqrt(x * x + z * z)
+    let ring = 0.20 + 1.02 * (1.0 - std.f32.exp(-1.7 * a))
+    let h: f32 = 0.0
+    // The hollow the needle left, and the column that shoots up when it closes.
+    let hollow = 0.55 * std.f32.exp(-a * 3.2) * sat(a / 0.05)
+    let q = r / ring
+    h -= hollow * std.f32.exp(-q * q * q * q)
+    if a > 0.50 && a < 1.9 {
+        let u = (a - 0.50) / 1.4
+        let j = 1.45 * std.f32.sin(PI * std.f32.sqrt(u)) * (1.0 - 0.2 * u)
+        let k = r / (0.075 + 0.10 * u + 0.05 * (1.0 - sat(j)))
+        h += j * std.f32.exp(-std.f32.pow(k, 1.6)) + 0.18 * j * bell(r / 0.34)
+    }
+    let tall = 1.20 * a / 0.24 * std.f32.exp(1.0 - a / 0.24)
+    let e = r - ring
+    if tall > 0.004 && e.abs() < 0.8 {
+        let w = std.f32.atan2(x, z)
+        let l = 0.5 + 0.5 * std.f32.cos(w * 13.0 + 1.7 * std.f32.sin(w * 3.0 + 0.6))
+        let l2 = 0.5 + 0.5 * std.f32.cos(w * 5.0 + 2.0)
+        let edge = 0.60 + 0.34 * l * l * l + 0.14 * l2
+        // Steep on the inside, a long skirt outside, and it leans outwards as it grows.
+        let k = if e < 0.0 { e / (0.040 + 0.05 * a) } else { e / (0.085 + 0.24 * a) }
+        h += tall * edge * soft(0.8, 0.45, e.abs()) * std.f32.exp(-std.f32.pow(k.abs(), 1.35))
+    }
+    h
+}
+
+/// The line of sight through the place of the fall. Far 0 when it meets nothing but level sea.
+fn crown_ray(w: World, s: Shot, o: V3, d: V3, far: f32) -> Seen {
+    let none = Seen { c: NONE, far: 0.0, beam: 0.0 }
+    let (a, b) = pipe(o, d, 1.9, -0.6, 2.3)
+    if b <= a || b <= 0.0 { return none }
+    let t = hi(a, 0.0)
+    let hit = false
+    let was = t
+    for _ in 0..150u32 {
+        let p = o.plus(d, t)
+        let v = p.y - crown(p.x, p.z, s.crown)
+        if v < 0.0015 { hit = true; break }
+        was = t
+        t += lo(hi(v * 0.33, 0.004), 0.16)
+        if t > b { break }
+    }
+    if !hit { return none }
+    // Between the last point above and the first below.
+    let (u0, u1) = (was, t)
+    for _ in 0..5u8 { let m = (u0 + u1) * 0.5; let p = o.plus(d, m); if p.y < crown(p.x, p.z, s.crown) { u1 = m } else { u0 = m } }
+    let p = o.plus(d, u1)
+    let e: f32 = 0.006
+    let h = crown(p.x, p.z, s.crown)
+    let (gx, gz) = ((crown(p.x + e, p.z, s.crown) - crown(p.x - e, p.z, s.crown)) / (2.0 * e), (crown(p.x, p.z + e, s.crown) - crown(p.x, p.z - e, s.crown)) / (2.0 * e))
+    let steep = std.f32.sqrt(gx * gx + gz * gz)
+    let own = soft(0.02, 0.35, steep + h.abs() * 2.0) * soft(1.88, 1.6, std.f32.sqrt(p.x * p.x + p.z * p.z))
+    if own <= 0.0 { return none }
+    let (cx, cz) = lean(w, s, p.x, p.z, u1)
+    let n = v3(-gx - cx, 1.0, -gz - cz).unit()
+    let thin = sat(h * 0.9) * sat(steep * 0.25)
+    let c = wet(w, s, d, n, 0.05 + 0.75 * thin)
+    if own < 1.0 && far < 1.0e5 { let q = sea(w, s, o, d, far); return Seen { c: q.c.mix(c, own), far: u1, beam: q.beam * (1.0 - own) } }
+    Seen { c, far: u1, beam: 0.0 }
+}
+
+@derive(Copy)
+pub struct Drop { pub at: V3, pub go: V3, pub r: f32 }
+
+/// Every drop in the air, `a` seconds after the fall.
+pub fn spray(a: f32) -> Vec<Drop> {
+    let v: Vec<Drop> = []
+    if a < 0.0 || a > 3.4 { return v }
+    for i in 0..340u32 {
+        let k = i * 8 + 11
+        let from = 0.02 + 0.34 * dice(k) * dice(k + 6)
+        let b = a - from
+        if b < 0.0 { continue }
+        let w = TAU * (dice(k + 1) + 0.0)
+        let small = dice(k + 2)
+        let r = 0.007 + 0.040 * small * small * small
+        let out = (0.35 + 1.5 * dice(k + 3)) * (1.2 - 0.5 * small)
+        let up = 1.5 + 3.3 * dice(k + 4) * (1.15 - 0.4 * small)
+        let ring = 0.20 + 1.02 * (1.0 - std.f32.exp(-1.7 * from))
+        let g: f32 = 4.3
+        let y = 0.25 + up * b - 0.5 * g * b * b
+        if y < 0.0 { continue }
+        let q = ring + out * b
+        v.push(Drop { at: v3(std.f32.sin(w) * q, y, std.f32.cos(w) * q), go: v3(std.f32.sin(w) * out, up - g * b, std.f32.cos(w) * out), r })
+    }
+    // The bead on top of the column.
+    if a > 0.62 { for i in 0..4u32 {
+        let b = a - 0.62 - 0.07 * i.to_f32()
+        if b < 0.0 { continue }
+        let y = 0.75 + (4.0 - 0.75 * i.to_f32()) * b - 2.15 * b * b
+        if y > 0.0 { v.push(Drop { at: v3(0.02 * i.to_f32(), y, -0.015 * i.to_f32()), go: v3(0.0, 4.0 - 4.3 * b, 0.0), r: 0.075 - 0.012 * i.to_f32() }) }
+    } }
+    v
+}

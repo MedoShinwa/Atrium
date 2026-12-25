@@ -1,0 +1,7 @@
+.blood/
+out/
+shell/
+attic/
+t.sh
+tt.sh
+*.wasm

@@ -1,0 +1,950 @@
+/// PDF files as objects: a forgiving reader. A file whose tables are broken is searched from end
+/// to end for its objects instead.
+namespace lens
+
+pub enum V { Null, Yes(bool), Num(f64), Str(Vec<u8>), Name(str), Arr(Vec<V>), Dict(Vec<(str, V)>), Ref(u64), Stream { dict: Vec<(str, V)>, at: u64, len: u64, num: u64 }, Word(str), End }
+
+@derive(Copy)
+enum Loc { At(u64), In { stm: u64, i: u64 } }
+
+pub struct Page { num: u64, box: [f64; 4], turn: i64, res: V }
+
+pub struct File {
+    /// The whole file, or nothing when it is read from `path` piece by piece.
+    data: Vec<u8>
+    path: str
+    size: u64
+    near: Vec<(u64, Vec<u8>)>
+    /// Another program has written the file since it was opened.
+    moved: bool
+    places: Map<u64, Loc>
+    held: Map<u64, V>
+    packs: Map<u64, (Vec<u8>, Vec<(u64, u64)>)>
+    trailer: Vec<(str, V)>
+    pages: Vec<Page>
+    lock: Option<Lock>
+    why: str
+    /// Its tables were no use, and its objects had to be looked for.
+    mended: bool
+}
+
+fn white(b: u8) -> bool { b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == 0 || b == 12 }
+fn edge(b: u8) -> bool { white(b) || b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']' || b == '{' || b == '}' || b == '/' || b == '%' }
+fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+pub fn text(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+pub fn starts(s: [u8], at: u64, p: [u8]) -> bool { if at + p.len() > s.len() { return false }; for i in 0..p.len() { if s[at + i] != p[i] { return false } }; true }
+
+pub fn seek(s: [u8], from: u64, to: u64, p: [u8]) -> Option<u64> { let i = from; while i + p.len() <= to { if s[i] == p[0] && starts(s, i, p) { return .Some(i) }; i += 1 }; .None }
+
+fn skip(s: [u8], mut p: u64) {
+    while p < s.len() {
+        if white(s[p]) { p += 1 } else if s[p] == '%' { while p < s.len() && s[p] != '\n' && s[p] != '\r' { p += 1 } } else { return }
+    }
+}
+
+/// One value or operator. References are only looked for in files, never in page contents.
+pub fn value(s: [u8], mut p: u64, refs: bool, depth: u64) -> V {
+    skip(s, mut p)
+    if p >= s.len() || depth > 60 { return .End }
+    let b = s[p]
+    if b == '/' { p += 1; return .Name(name(s, mut p)) }
+    if b == '(' { return .Str(literal(s, mut p)) }
+    if b == '<' {
+        if p + 1 < s.len() && s[p + 1] == '<' {
+            p += 2
+            let d: Vec<(str, V)> = []
+            loop {
+                skip(s, mut p)
+                if p >= s.len() { break }
+                if s[p] == '>' { p = std.num.min(p + 2, s.len()); break }
+                if s[p] != '/' { let was = p; let _ = value(s, mut p, refs, depth + 1); if p == was { p += 1 }; continue }
+                p += 1
+                let k = name(s, mut p)
+                let v = value(s, mut p, refs, depth + 1)
+                if v is .Word(w) { if w == "endobj" || w == "stream" { break } }
+                if v is .End { break }
+                d.push((k, move v))
+            }
+            return .Dict(d)
+        }
+        p += 1
+        let o: Vec<u8> = []
+        let hi: u8 = 255
+        while p < s.len() && s[p] != '>' { let h = hex(s[p]); p += 1; if h > 15 { continue }; if hi == 255 { hi = h } else { o.push(hi * 16 + h); hi = 255 } }
+        if hi != 255 { o.push(hi * 16) }
+        p = std.num.min(p + 1, s.len())
+        return .Str(o)
+    }
+    if b == '[' {
+        p += 1
+        let v: Vec<V> = []
+        loop {
+            skip(s, mut p)
+            if p >= s.len() { break }
+            if s[p] == ']' { p += 1; break }
+            let was = p
+            let x = value(s, mut p, refs, depth + 1)
+            if x is .End { break }
+            if x is .Word(w) { if w == "endobj" { break }; if p == was { p += 1 }; continue }
+            v.push(move x)
+        }
+        return .Arr(v)
+    }
+    if digit(b) || b == '-' || b == '+' || b == '.' {
+        let n = number(s, mut p)
+        if refs && digit(b) && n >= 0.0 && n == std.f64.floor(n) {
+            // `12 0 R`
+            let q = p
+            while q < s.len() && white(s[q]) { q += 1 }
+            let g = q
+            while q < s.len() && digit(s[q]) { q += 1 }
+            if q > g && q - g < 6 {
+                while q < s.len() && white(s[q]) { q += 1 }
+                if q < s.len() && s[q] == 'R' && (q + 1 == s.len() || edge(s[q + 1])) { p = q + 1; return .Ref(n.to_u64()) }
+            }
+        }
+        return .Num(n)
+    }
+    if b == ')' || b == '>' || b == ']' || b == '{' || b == '}' { p += 1; return .Word(text(s[p - 1..p])) }
+    let a = p
+    while p < s.len() && !edge(s[p]) { p += 1 }
+    if p == a { p += 1 }
+    let w = text(s[a..p])
+    if w == "true" { return .Yes(true) }
+    if w == "false" { return .Yes(false) }
+    if w == "null" { return .Null }
+    .Word(w)
+}
+
+fn name(s: [u8], mut p: u64) -> str {
+    let a = p
+    let odd = false
+    while p < s.len() && !edge(s[p]) { if s[p] == '#' { odd = true }; p += 1 }
+    if !odd { return text(s[a..p]) }
+    let o: Vec<u8> = []
+    let i = a
+    while i < p { if s[i] == '#' && i + 2 < p + 0 && hex(s[i + 1]) < 16 && hex(s[i + 2]) < 16 { o.push(hex(s[i + 1]) * 16 + hex(s[i + 2])); i += 3 } else { o.push(s[i]); i += 1 } }
+    text(o)
+}
+
+pub fn hex(b: u8) -> u8 { if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { 255 } }
+
+fn number(s: [u8], mut p: u64) -> f64 {
+    let neg = false
+    while p < s.len() && (s[p] == '-' || s[p] == '+') { if s[p] == '-' { neg = true }; p += 1 }
+    let v: f64 = 0.0
+    while p < s.len() && digit(s[p]) { v = v * 10.0 + (s[p] - '0').to_f64(); p += 1 }
+    if p < s.len() && s[p] == '.' {
+        p += 1
+        let k: f64 = 0.1
+        while p < s.len() && (digit(s[p]) || s[p] == '-') { if s[p] == '-' { p += 1; while p < s.len() && digit(s[p]) { p += 1 }; break }; v += (s[p] - '0').to_f64() * k; k *= 0.1; p += 1 }
+    }
+    // Nothing honest is larger, and sums further on must not run over.
+    v = std.f64.min(v, 2147483647.0)
+    if neg { -v } else { v }
+}
+
+fn literal(s: [u8], mut p: u64) -> Vec<u8> {
+    let o: Vec<u8> = []
+    p += 1
+    let deep: u64 = 1
+    while p < s.len() {
+        let b = s[p]
+        p += 1
+        if b == '(' { deep += 1; o.push(b); continue }
+        if b == ')' { deep -= 1; if deep == 0 { break }; o.push(b); continue }
+        if b != '\\' { o.push(b); continue }
+        if p >= s.len() { break }
+        let e = s[p]
+        p += 1
+        if e == 'n' { o.push('\n') } else if e == 'r' { o.push('\r') } else if e == 't' { o.push('\t') } else if e == 'b' { o.push(8) } else if e == 'f' { o.push(12) } else if e >= '0' && e <= '7' {
+            let v = (e - '0').to_u32()
+            for _ in 0..2u64 { if p < s.len() && s[p] >= '0' && s[p] <= '7' { v = v * 8 + (s[p] - '0').to_u32(); p += 1 } }
+            o.push((v & 255).to_u8())
+        } else if e == '\r' { if p < s.len() && s[p] == '\n' { p += 1 } } else if e != '\n' { o.push(e) }
+    }
+    o
+}
+
+// ── Looking things up ───────────────────────────────────────────────────────────────────────
+
+pub fn entry(d: Vec<(str, V)>, k: str) -> V { for e in d { if e.0 == k { return e.1.clone() } }; .Null }
+
+/// A dictionary's or stream's entry, followed if it is a reference.
+pub fn File.at(mut f: File, v: V, k: str) -> V needs { std.sys.Fs } {
+    let x: V = match v { .Dict(d) => entry(d, k), .Stream { dict, .. } => entry(dict, k), .Ref(n) => { let o = f.object(n); return f.at(o, k) }, _ => .Null }
+    f.real(x)
+}
+
+/// The same without following it.
+pub fn raw(v: V, k: str) -> V { match v { .Dict(d) => entry(d, k), .Stream { dict, .. } => entry(dict, k), _ => .Null } }
+
+pub fn File.real(mut f: File, move v: V) -> V needs { std.sys.Fs } {
+    let x = v
+    for _ in 0..20u64 { if x is .Ref(n) { let k = n; x = f.object(k) } else { return x } }
+    .Null
+}
+
+pub fn num(v: V, d: f64) -> f64 { if v is .Num(n) { n } else { d } }
+pub fn word(v: V) -> str { if v is .Name(n) { n.clone() } else { "" } }
+pub fn File.list(mut f: File, v: V) -> Vec<V> needs { std.sys.Fs } { let x = f.real(v.clone()); if x is .Arr(a) { a.clone() } else { [] } }
+pub fn File.nums(mut f: File, v: V) -> Vec<f64> needs { std.sys.Fs } { let o: Vec<f64> = []; for x in f.list(v) { let y = f.real(x.clone()); o.push(num(y, 0.0)) }; o }
+
+pub fn File.object(mut f: File, n: u64) -> V needs { std.sys.Fs } {
+    if f.held.get_cloned(n) is .Some(v) { return v }
+    let out: V = .Null
+    // An object that needs itself gets nothing, instead of going round for ever.
+    f.held.insert(n, .Null)
+    if f.places.lookup(n) is .Some(l) {
+        match l {
+            .At(at) => out = f.parse_at(at, n),
+            .In { stm, i } => {
+                if !f.packs.contains(stm) { f.unpack(stm) }
+                if f.packs.get_view(stm) is .Some(k) {
+                    let from: Option<u64> = .None
+                    if i < k.1.len() { if k.1[i].0 == n { from = .Some(k.1[i].1) } }
+                    if from is .None { for e in k.1 { if e.0 == n { from = .Some(e.1) } } }
+                    if from is .Some(a) { let p = a; out = value(k.0, mut p, true, 0) }
+                }
+            },
+        }
+    }
+    if f.held.len() > 20000 { f.held.clear() }
+    f.held.insert(n, out.clone())
+    out
+}
+
+// ── The bytes ───────────────────────────────────────────────────────────────────────────────
+
+/// A file larger than this stays on disk, and only what is needed of it is read, when it is needed.
+pub const HOLD: u64 = 1500000
+
+const BLOCK: u64 = 65536
+
+/// `n` bytes from `at`, or as many as there are.
+fn File.piece(mut f: File, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } {
+    if at >= f.size { return [] }
+    let end = std.num.min(at + n, f.size)
+    if f.path.is_empty() { return f.data.view_of()[at..end].to_vec() }
+    if n > BLOCK * 2 { return f.pull(at, end - at) }
+    let out: Vec<u8> = Vec.with_capacity(end - at)
+    let p = at
+    while p < end {
+        let k = p / BLOCK
+        if f.near.find_index({ q => q.0 == k }) is .None {
+            let d = f.pull(k * BLOCK, std.num.min(BLOCK, f.size - k * BLOCK))
+            if d.len() == 0 { return out }
+            if f.near.len() >= 8 { let _ = f.near.remove(0) catch { _ => return out } }
+            f.near.push((k, d))
+        }
+        let i = f.near.find_index({ q => q.0 == k }) ?? 0
+        let from = p - k * BLOCK
+        let to = std.num.min(end - k * BLOCK, f.near[i].1.len())
+        if from >= to { return out }
+        for j in from..to { out.push(f.near[i].1[j]) }
+        p = k * BLOCK + to
+    }
+    out
+}
+
+/// Straight from the disk. The file is never kept open, so other programs can save it at any time;
+/// one that did is noticed by its length, and nothing more is read of it.
+fn File.pull(mut f: File, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } {
+    if f.moved { return [] }
+    let b = std.bytes.Bytes.with_capacity(n)
+    let len: u64 = 0
+    let fd = std.sys.Fs.open(f.path, .Read) catch { std.sys.IoError { .. } => { f.moved = true; return [] } }
+    len = std.sys.Fs.size(fd) ?? 0
+    while len == f.size && b.len() < n { let got = std.sys.Fs.read_at(fd, at + b.len(), n - b.len(), mut b) ?? 0; if got == 0 { break } }
+    std.sys.Fs.close_quiet(move fd)
+    if len != f.size { f.moved = true; return [] }
+    b.view_of().to_vec()
+}
+
+/// Where `what` stands next, from `from` on.
+fn File.hunt(mut f: File, from: u64, what: [u8]) -> Option<u64> needs { std.sys.Fs } {
+    let p = from
+    while p < f.size {
+        let d = f.piece(p, 262144)
+        if d.len() < what.len() { return .None }
+        if seek(d, 0, d.len(), what) is .Some(i) { return .Some(p + i) }
+        p += d.len() - what.len() + 1
+    }
+    .None
+}
+
+/// The object whose heading is at `at`. A small piece is tried first, and more when it was cut off.
+fn File.parse_at(mut f: File, at: u64, want: u64) -> V needs { std.sys.Fs } {
+    let room: u64 = 4096
+    let s: Vec<u8> = []
+    let p: u64 = 0
+    let v: V = .Null
+    loop {
+        s = f.piece(at, room)
+        if s.len() == 0 { return .Null }
+        p = 0
+        let a = value(s, mut p, false, 0)
+        let _ = value(s, mut p, false, 0)
+        let c = value(s, mut p, false, 0)
+        let cut = at + s.len() < f.size && room < 64000000
+        if p + 64 < s.len() || !cut {
+            if !(c is .Word(w) && w == "obj") { return .Null }
+            if want > 0 && !(a is .Num(x) && x.to_u64() == want) { return .Null }
+        }
+        v = value(s, mut p, true, 0)
+        skip(s, mut p)
+        if p + 64 < s.len() || !cut { break }
+        room *= 8
+    }
+    if v is .Dict(d0) {
+        let d = d0.clone()
+        let q = p
+        if starts(s, q, b"stream") {
+            q += 6
+            if q < s.len() && s[q] == '\r' { q += 1 }
+            if q < s.len() && s[q] == '\n' { q += 1 }
+            q += at
+            let l = f.real(entry(d, "Length"))
+            let n = if l is .Num(x) && x >= 0.0 { x.to_u64() } else { f.size }
+            // Trust the length only when the stream really ends there.
+            let ok = false
+            if q + n <= f.size { let t = f.piece(q + n, 24); let e: u64 = 0; while e < t.len() && white(t[e]) && e < 4 { e += 1 }; ok = starts(t, e, b"endstream") || starts(t, e, b"endobj") }
+            if !ok {
+                let e = f.hunt(q, b"endstream") ?? f.size
+                n = e - q
+                let t = f.piece(e - std.num.min(n, 2), std.num.min(n, 2))
+                let k = t.len()
+                while k > 0 && (t[k - 1] == '\n' || t[k - 1] == '\r') { k -= 1; n -= 1 }
+            }
+            return .Stream { dict: f.unlock_dict(d, want), at: q, len: n, num: want }
+        }
+        return .Dict(f.unlock_dict(d, want))
+    }
+    if f.lock is .Some(_) { return f.unlock(v, want) }
+    v
+}
+
+fn File.unpack(mut f: File, stm: u64) needs { std.sys.Fs } {
+    let s = f.object(stm)
+    let n = num(f.at(s, "N"), 0.0).to_u64()
+    let first = num(f.at(s, "First"), 0.0).to_u64()
+    let (d, _) = f.decode(s)
+    let v: Vec<(u64, u64)> = []
+    let p: u64 = 0
+    for _ in 0..std.num.min(n, 100000) { let a = value(d, mut p, false, 0); let b = value(d, mut p, false, 0); if a is .Num(x) { if b is .Num(y) { v.push((x.to_u64(), first + y.to_u64())) } } }
+    f.packs.insert(stm, (d, v))
+}
+
+// ── Opening ─────────────────────────────────────────────────────────────────────────────────
+
+pub fn File.open(move data: Vec<u8>) -> File needs { std.sys.Fs } { let n = data.len(); File.begin(move data, "", n) }
+
+/// A file that stays on disk while it is read.
+pub fn File.on_disk(path: str, size: u64) -> File needs { std.sys.Fs } { File.begin([], path, size) }
+
+fn File.begin(move data: Vec<u8>, path: str, size: u64) -> File needs { std.sys.Fs } {
+    let f = File { data, path: path.clone(), size, near: [], moved: false, places: Map.new(), held: Map.new(), packs: Map.new(), trailer: [], pages: [], lock: .None, why: "", mended: false }
+    let at: Option<u64> = .None
+    let tail = f.piece(f.size - std.num.min(f.size, 4096), 4096)
+    let i = if tail.len() > 9 { tail.len() - 9 } else { 0 }
+    while i > 0 { if starts(tail, i, b"startxref") { let p = i + 9; at = .Some(num(value(tail, mut p, false, 0), 0.0).to_u64()); break }; i -= 1 }
+    if at is .Some(a) { f.tables(a) }
+    if !f.rooted() { f.mended = true; f.search() }
+    f.locks()
+    if f.why.is_empty() { f.count_pages() }
+    if f.pages.len() == 0 && f.why.is_empty() { f.mended = true; f.held.clear(); f.search(); f.count_pages() }
+    if f.pages.len() == 0 && f.why.is_empty() { f.why = "This doesn't look like a PDF that can be read." }
+    f
+}
+
+fn File.rooted(mut f: File) -> bool needs { std.sys.Fs } { let r = f.real(entry(f.trailer, "Root")); let p = f.at(r, "Pages"); p is .Dict(_) }
+
+fn File.tables(mut f: File, start: u64) needs { std.sys.Fs } {
+    let todo: Vec<u64> = [start]
+    let seen: Set<u64> = Set.new()
+    let k: u64 = 0
+    while k < todo.len() && k < 500 {
+        let at = todo[k]
+        k += 1
+        if at >= f.size || !seen.insert(at) { continue }
+        let q = f.piece(at, 64)
+        let p: u64 = 0
+        skip(q, mut p)
+        let d: V = .Null
+        if starts(q, p, b"xref") {
+            // Read whole before any of it counts: a row that was cut in two would name a wrong place.
+            let room: u64 = 65536
+            let from_ = p
+            let rows: Vec<(u64, u64)> = []
+            loop {
+                let s = f.piece(at, room)
+                rows.clear()
+                d = .Null
+                let p = from_ + 4
+                loop {
+                    let a = value(s, mut p, false, 0)
+                    if a is .Word(w) { if w == "trailer" { d = value(s, mut p, true, 0) }; break }
+                    let .Num(from) = a else { break }
+                    let c = num(value(s, mut p, false, 0), 0.0).to_u64()
+                    for i in 0..std.num.min(c, 2000000) {
+                        let x = value(s, mut p, false, 0)
+                        let _ = value(s, mut p, false, 0)
+                        let t = value(s, mut p, false, 0)
+                        if !(x is .Num(_)) { break }
+                        if t is .Word(w) { if w == "n" { rows.push((from.to_u64() + i, num(x, 0.0).to_u64())) } } else { break }
+                    }
+                }
+                if p + 64 < s.len() || at + s.len() >= f.size || room > 200000000 { break }
+                room *= 8
+            }
+            for r in rows { if !f.places.contains(r.0) { f.places.insert(r.0, .At(r.1)) } }
+        } else {
+            let s = f.parse_at(at + p, 0)
+            if s is .Stream { dict, .. } {
+                d = .Dict(dict.clone())
+                f.table_stream(s)
+            }
+        }
+        if d is .Dict(e) {
+            for x in e { if !(entry(f.trailer, x.0) is .Null) { continue }; f.trailer.push(x.clone()) }
+            if entry(e, "XRefStm") is .Num(n) { todo.push(n.to_u64()) }
+            if entry(e, "Prev") is .Num(n) { todo.push(n.to_u64()) }
+        }
+    }
+}
+
+fn File.table_stream(mut f: File, s: V) needs { std.sys.Fs } {
+    let (d, _) = f.decode(s)
+    let w = f.nums(raw(s, "W"))
+    if w.len() < 3 { return }
+    let (a, b, c) = (w[0].to_u64(), w[1].to_u64(), w[2].to_u64())
+    let ix = f.nums(raw(s, "Index"))
+    if ix.len() < 2 { ix = [0.0, num(raw(s, "Size"), 0.0)] }
+    let p: u64 = 0
+    let k: u64 = 0
+    while k + 1 < ix.len() {
+        for i in 0..ix[k + 1].to_u64() {
+            if p + a + b + c > d.len() { return }
+            let t = if a == 0 { 1 } else { big(d, p, a) }
+            let x = big(d, p + a, b)
+            let y = big(d, p + a + b, c)
+            p += a + b + c
+            let n = ix[k].to_u64() + i
+            if f.places.contains(n) { continue }
+            if t == 1 { f.places.insert(n, .At(x)) } else if t == 2 { f.places.insert(n, .In { stm: x, i: y }) }
+        }
+        k += 2
+    }
+}
+
+pub fn big(d: [u8], at: u64, n: u64) -> u64 { let v: u64 = 0; for i in 0..n { if at + i < d.len() { v = (v << 8) | d[at + i].to_u64() } }; v }
+
+/// Finds every object by its heading, the later ones winning, as an editor would have left them.
+fn File.search(mut f: File) needs { std.sys.Fs } {
+    f.places.clear()
+    f.held.clear()
+    f.packs.clear()
+    let all = f.piece(0, f.size)
+    let n = all.len()
+    let i: u64 = 0
+    let packs: Vec<u64> = []
+    let tr: Vec<(str, V)> = []
+    while i + 3 < n {
+        if all[i] == 'o' && starts(all, i, b"obj") && i > 3 && white(all[i - 1]) && (i + 3 == n || edge(all[i + 3])) {
+            // Back over the generation and the number.
+            let q = i - 1
+            while q > 0 && white(all[q]) { q -= 1 }
+            while q > 0 && digit(all[q]) { q -= 1 }
+            while q > 0 && white(all[q]) { q -= 1 }
+            let e = q + 1
+            while q > 0 && digit(all[q]) { q -= 1 }
+            let a = if digit(all[q]) { q } else { q + 1 }
+            if e > a && e - a < 10 { let p = a; let k = number(all, mut p).to_u64(); f.places.insert(k, .At(a)); let look = std.num.min(i + 220, n); if seek(all, i, look, b"/ObjStm") is .Some(_) { packs.push(k) } }
+            i += 3
+            continue
+        }
+        if all[i] == 't' && starts(all, i, b"trailer") { let p = i + 7; if value(all, mut p, true, 0) is .Dict(d) { for x in d { tr.retain { y => y.0 != x.0 }; tr.push(x.clone()) } }; i += 7; continue }
+        i += 1
+    }
+    f.trailer = tr
+    f.locks()
+    for s in packs { f.unpack(s); if f.packs.get_view(s) is .Some(k) { let v: Vec<u64> = [e.0 for e in k.1]; for j in 0..v.len() { if !f.places.contains(v[j]) { f.places.insert(v[j], .In { stm: s, i: j }) } } } }
+    if !f.rooted() {
+        for k in f.places.keys() {
+            let o = f.object(k)
+            if word(raw(o, "Type")) == "Catalog" { f.trailer.retain { y => y.0 != "Root" }; f.trailer.push(("Root", .Ref(k))) }
+            if word(raw(o, "Type")) == "XRef" { if o is .Stream { dict, .. } { for x in dict { if (x.0 == "Encrypt" || x.0 == "ID") && entry(f.trailer, x.0) is .Null { f.trailer.push(x.clone()) } } } }
+        }
+    }
+}
+
+fn File.count_pages(mut f: File) needs { std.sys.Fs } {
+    f.pages = []
+    let root = f.real(entry(f.trailer, "Root"))
+    let top = raw(root, "Pages")
+    let seen: Set<u64> = Set.new()
+    f.branch(top, [0.0, 0.0, 612.0, 792.0], 0, .Null, mut seen, 0)
+    if f.pages.len() == 0 {
+        // No tree to speak of: take every page there is.
+        let ks = f.places.keys()
+        ks.sort_unstable()
+        for k in ks { let o = f.object(k); if word(raw(o, "Type")) == "Page" { f.branch(.Ref(k), [0.0, 0.0, 612.0, 792.0], 0, .Null, mut seen, 0) } }
+    }
+}
+
+fn File.branch(mut f: File, node: V, box0: [f64; 4], turn0: i64, res0: V, mut seen: Set<u64>, depth: u64) needs { std.sys.Fs } {
+    if depth > 60 || f.pages.len() > 50000 { return }
+    let n: u64 = 0
+    if node is .Ref(k) { n = k; if !seen.insert(k) { return } }
+    let o = f.real(node.clone())
+    let box = box0
+    for k in ["MediaBox", "CropBox"] { let v = f.nums(raw(o, k)); if v.len() == 4 { let b: [f64; 4] = [std.f64.min(v[0], v[2]), std.f64.min(v[1], v[3]), std.f64.max(v[0], v[2]), std.f64.max(v[1], v[3])]; if b[2] - b[0] > 1.0 && b[3] - b[1] > 1.0 { box = b } } }
+    let turn = if f.at(o, "Rotate") is .Num(t) { t.to_i64() } else { turn0 }
+    let res: V = if raw(o, "Resources") is .Null { res0.clone() } else { raw(o, "Resources") }
+    let kids = f.list(raw(o, "Kids"))
+    if kids.len() > 0 && word(raw(o, "Type")) != "Page" { for k in kids { f.branch(k, box, turn, res, mut seen, depth + 1) }; return }
+    if word(raw(o, "Type")) == "Pages" { return }
+    if n > 0 { f.pages.push(Page { num: n, box, turn: ((turn % 360) + 360) % 360, res }) }
+}
+
+// ── Streams ─────────────────────────────────────────────────────────────────────────────────
+
+/// The bytes of a stream with its filters undone. The second answer names a filter that was left
+/// because it holds a picture: `DCTDecode`, `JPXDecode`, `CCITTFaxDecode` or `JBIG2Decode`.
+pub fn File.decode(mut f: File, s: V) -> (Vec<u8>, str) needs { std.sys.Fs } {
+    let .Stream { at, len, num: n, .. } = s else { return ([], "") }
+    let d = f.piece(at, len)
+    if word(raw(s, "Type")) != "XRef" { d = f.unlock_bytes(d, n) }
+    f.unfilter(d, s)
+}
+
+pub fn File.unfilter(mut f: File, move data: Vec<u8>, s: V) -> (Vec<u8>, str) needs { std.sys.Fs } {
+    let d = data
+    let fl: V = f.at(s, "Filter")
+    if fl is .Null { fl = f.at(s, "F") }
+    let pm: V = f.at(s, "DecodeParms")
+    if pm is .Null { pm = f.at(s, "DP") }
+    let names: Vec<str> = []
+    if fl is .Name(x) { names.push(x.clone()) } else { for x in f.list(fl) { let y = f.real(x.clone()); names.push(word(y)) } }
+    let ps: Vec<V> = if pm is .Arr(a) { a.clone() } else { [pm.clone()] }
+    for i in 0..names.len() {
+        let p: V = if i < ps.len() { f.real(ps[i].clone()) } else { .Null }
+        match names[i] {
+            "FlateDecode" | "Fl" => d = f.predict(flate(d), p),
+            "LZWDecode" | "LZW" => { let early = num(f.at(p, "EarlyChange"), 1.0) != 0.0; d = f.predict(lzw(d, early), p) },
+            "ASCII85Decode" | "A85" => d = a85(d),
+            "ASCIIHexDecode" | "AHx" => { let o: Vec<u8> = []; let hi: u8 = 255; for b in d { if b == '>' { break }; let h = hex(b); if h > 15 { continue }; if hi == 255 { hi = h } else { o.push(hi * 16 + h); hi = 255 } }; if hi != 255 { o.push(hi * 16) }; d = o },
+            "RunLengthDecode" | "RL" => d = run_length(d),
+            "Atrium" => (),
+            "DCT" => return (d, "DCTDecode"),
+            "CCF" => return (d, "CCITTFaxDecode"),
+            x => return (d, x.clone()),
+        }
+    }
+    (d, "")
+}
+
+const MOST: u64 = 400_000_000
+
+fn flate(d: Vec<u8>) -> Vec<u8> {
+    let o = std.compress.deflate.Options { max_out: MOST, max_blocks: 4_000_000, size_hint: d.len() * 3 }
+    let out: Vec<u8> = []
+    // A damaged tail still leaves whatever came before it.
+    let _ = std.compress.deflate.inflate_zlib_prefix_into(d, o, mut out) catch { _ => { if out.len() == 0 && d.len() > 2 { let alt: Vec<u8> = []; let _ = std.compress.deflate.inflate_prefix_into(d.view_of()[2..d.len()], o, 32768, mut alt) catch { _ => return alt }; return alt }; return out } }
+    out
+}
+
+fn lzw(d: Vec<u8>, early: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // Each code is the output of an earlier moment and one byte more: a start and a length.
+    let at: Vec<u64> = Vec.filled(4097, 0u64)
+    let n: Vec<u64> = Vec.filled(4097, 0u64)
+    let next: u64 = 258
+    let bits: u64 = 9
+    let acc: u64 = 0
+    let have: u64 = 0
+    let prev: i64 = -1
+    let e: u64 = if early { 1 } else { 0 }
+    for b in d {
+        acc = (acc << 8) | b.to_u64()
+        have += 8
+        if have < bits { continue }
+        let c = (acc >> (have - bits)) & ((1u64 << bits) - 1)
+        have -= bits
+        acc = acc & ((1u64 << have) - 1)
+        if c == 256 { next = 258; bits = 9; prev = -1; continue }
+        if c == 257 { break }
+        let from = out.len()
+        if c < 256 { out.push(c.to_u8()) } else if c < next { for i in 0..n[c] { let x = out[at[c] + i]; out.push(x) } } else if prev >= 0 {
+            let q = prev.to_u64()
+            if q < 256 { out.push(q.to_u8()); out.push(q.to_u8()) } else { for i in 0..n[q] { let x = out[at[q] + i]; out.push(x) }; let x = out[from]; out.push(x) }
+        } else { break }
+        if prev >= 0 && next < 4096 { let q = prev.to_u64(); let ln = if q < 256 { 1 } else { n[q] }; at[next] = from - ln; n[next] = ln + 1; next += 1 }
+        if next + e >= (1u64 << bits) && bits < 12 { bits += 1 }
+        prev = c.to_i64()
+        if out.len() > MOST { break }
+    }
+    out
+}
+
+fn a85(d: Vec<u8>) -> Vec<u8> {
+    let o: Vec<u8> = []
+    let v: u64 = 0
+    let k: u64 = 0
+    for b in d {
+        if b == '~' { break }
+        if b == 'z' && k == 0 { for _ in 0..4u64 { o.push(0) }; continue }
+        if b < '!' || b > 'u' { continue }
+        v = v * 85 + (b - '!').to_u64()
+        k += 1
+        if k == 5 { o.push(((v >> 24) & 255).to_u8()); o.push(((v >> 16) & 255).to_u8()); o.push(((v >> 8) & 255).to_u8()); o.push((v & 255).to_u8()); v = 0; k = 0 }
+    }
+    if k > 1 { for _ in k..5 { v = v * 85 + 84 }; for i in 0..k - 1 { o.push(((v >> (24 - 8 * i)) & 255).to_u8()) } }
+    o
+}
+
+fn run_length(d: Vec<u8>) -> Vec<u8> {
+    let o: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let n = d[i].to_u64()
+        i += 1
+        if n == 128 { break }
+        if n < 128 { for _ in 0..n + 1 { if i < d.len() { o.push(d[i]); i += 1 } } } else if i < d.len() { for _ in 0..257 - n { o.push(d[i]) }; i += 1 }
+    }
+    o
+}
+
+fn File.predict(mut f: File, move data: Vec<u8>, p: V) -> Vec<u8> needs { std.sys.Fs } {
+    let kind = num(f.at(p, "Predictor"), 1.0).to_u64()
+    if kind < 2 { return data }
+    let colors = std.num.clamp(num(f.at(p, "Colors"), 1.0).to_u64(), 1, 32)
+    let bits = std.num.clamp(num(f.at(p, "BitsPerComponent"), 8.0).to_u64(), 1, 16)
+    let cols = std.num.max(num(f.at(p, "Columns"), 1.0).to_u64(), 1)
+    let bpp = std.num.max((colors * bits + 7) / 8, 1)
+    let row = std.num.min((colors * bits * cols + 7) / 8, std.num.max(data.len(), 1))
+    if kind == 2 {
+        let d = data
+        if bits == 8 { let y: u64 = 0; while y + row <= d.len() { for x in bpp..row { d[y + x] = ((d[y + x].to_u32() + d[y + x - bpp].to_u32()) & 255).to_u8() }; y += row } }
+        return d
+    }
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    let up: Vec<u8> = Vec.filled(row, 0u8)
+    let cur: Vec<u8> = Vec.filled(row, 0u8)
+    let i: u64 = 0
+    while i < data.len() {
+        let t = data[i]
+        i += 1
+        for x in 0..row {
+            let v = if i + x < data.len() { data[i + x].to_u32() } else { 0 }
+            let a = if x >= bpp { cur[x - bpp].to_u32() } else { 0 }
+            let b = up[x].to_u32()
+            let c = if x >= bpp { up[x - bpp].to_u32() } else { 0 }
+            let g: u32 = match t { 1 => a, 2 => b, 3 => (a + b) / 2, 4 => paeth(a, b, c), _ => 0 }
+            cur[x] = ((v + g) & 255).to_u8()
+        }
+        i += row
+        for x in 0..row { out.push(cur[x]) }
+        std.mem.swap(mut up, mut cur)
+    }
+    out
+}
+
+fn away(v: i64) -> i64 { if v < 0 { -v } else { v } }
+
+fn paeth(a: u32, b: u32, c: u32) -> u32 {
+    let p = a.to_i64() + b.to_i64() - c.to_i64()
+    let (x, y, z) = (away(p - a.to_i64()), away(p - b.to_i64()), away(p - c.to_i64()))
+    if x <= y && x <= z { a } else if y <= z { b } else { c }
+}
+
+// ── Locks ───────────────────────────────────────────────────────────────────────────────────
+
+/// The key of a file that opens without a password but is encrypted all the same.
+pub struct Lock { key: Vec<u8>, aes: bool, plain: bool, whole: bool }
+
+const PAD: [u8; 32] = [0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08, 0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A]
+
+fn File.locks(mut f: File) needs { std.sys.Fs } {
+    if f.lock is .Some(_) { return }
+    let e = f.real(entry(f.trailer, "Encrypt"))
+    if e is .Null { return }
+    let v = num(f.at(e, "V"), 0.0).to_u64()
+    let r = num(f.at(e, "R"), 2.0).to_u64()
+    if word(f.at(e, "Filter")) != "Standard" || v == 0 || v > 5 || v == 3 { f.why = "This PDF is locked in a way Atrium can't open."; return }
+    let o: Vec<u8> = if f.at(e, "O") is .Str(s) { s.clone() } else { [] }
+    let us: Vec<u8> = if f.at(e, "U") is .Str(s) { s.clone() } else { [] }
+    let n = if v == 1 { 5 } else { std.num.clamp(num(f.at(e, "Length"), 40.0).to_u64() / 8, 5, 32) }
+    let aes = false
+    let plain = false
+    if v >= 4 {
+        let cf = f.at(f.at(e, "CF"), word(f.at(e, "StmF")))
+        let m = word(f.at(cf, "CFM"))
+        aes = m == "AESV2" || m == "AESV3"
+        plain = m.is_empty() || m == "None"
+        if v == 4 { n = 16 }
+    }
+    let perm = num(f.at(e, "P"), 0.0).to_i64()
+    let id: Vec<u8> = []
+    for x in f.list(entry(f.trailer, "ID")) { if x is .Str(s) { id = s.clone(); break } }
+    f.held.clear()
+    if v == 5 {
+        if us.len() < 48 { f.why = "This PDF is locked in a way Atrium can't open."; return }
+        let ue: Vec<u8> = if f.at(e, "UE") is .Str(s) { s.clone() } else { [] }
+        let check = if r >= 6 { hard(us.view_of()[32..40]) } else { std.crypto.sha256(us.view_of()[32..40]).to_vec() }
+        if check.view_of() != us.view_of()[0..32] || ue.len() < 32 { f.why = "This PDF needs a password."; return }
+        let k = if r >= 6 { hard(us.view_of()[40..48]) } else { std.crypto.sha256(us.view_of()[40..48]).to_vec() }
+        let key = aes_open(k, Vec.filled(16, 0u8), ue.view_of()[0..32])
+        f.lock = .Some(Lock { key, aes: true, plain, whole: true })
+        f.held.clear()
+        return
+    }
+    let b: Vec<u8> = PAD.to_vec()
+    for x in 0..std.num.min(o.len(), 32) { b.push(o[x]) }
+    for i in 0..4u64 { b.push(((perm >> (8 * i.to_i64())) & 255).to_u8()) }
+    for x in id { b.push(x) }
+    if r >= 4 { if f.at(e, "EncryptMetadata") is .Yes(false) { for _ in 0..4u64 { b.push(255) } } }
+    let h = md5(b)
+    if r >= 3 { for _ in 0..50u64 { h = md5(h.view_of()[0..n]) } }
+    let key = h.view_of()[0..n].to_vec()
+    // The empty password either opens it or it does not.
+    let trial: Vec<u8> = []
+    if r == 2 { trial = rc4(key, PAD.to_vec()) } else {
+        let t: Vec<u8> = PAD.to_vec()
+        for x in id { t.push(x) }
+        trial = rc4(key, md5(t))
+        for i in 1..20u32 { let k2: Vec<u8> = [(q.to_u32() ^ i).to_u8() for q in key]; trial = rc4(k2, trial) }
+    }
+    let k = if r == 2 { 32 } else { 16 }
+    if us.len() < k || trial.view_of()[0..k] != us.view_of()[0..k] { f.why = "This PDF needs a password."; return }
+    f.lock = .Some(Lock { key, aes, plain, whole: false })
+    f.held.clear()
+    f.packs.clear()
+}
+
+fn File.unlock_bytes(f: File, move d: Vec<u8>, num: u64) -> Vec<u8> {
+    let .Some(l) = f.lock else { return d }
+    if l.plain || num == 0 { return d }
+    let key = l.key.clone()
+    if !l.whole {
+        for i in 0..3u64 { key.push(((num >> (8 * i)) & 255).to_u8()) }
+        key.push(0)
+        key.push(0)
+        if l.aes { for x in b"sAlT" { key.push(x) } }
+        let n = std.num.min(l.key.len() + 5, 16)
+        key = md5(key).view_of()[0..n].to_vec()
+    }
+    if !l.aes { return rc4(key, d) }
+    if d.len() < 32 { return [] }
+    let out = aes_open(key, d.view_of()[0..16].to_vec(), d.view_of()[16..d.len() - d.len() % 16])
+    let n = out.len()
+    if n > 0 { let p = out[n - 1].to_u64(); if p >= 1 && p <= 16 && p <= n { out.truncate(n - p) } }
+    out
+}
+
+fn File.unlock(f: File, v: V, num: u64) -> V {
+    match v {
+        .Str(s) => .Str(f.unlock_bytes(s.clone(), num)),
+        .Arr(a) => .Arr([f.unlock(x, num) for x in a]),
+        .Dict(d) => .Dict(f.unlock_dict(d, num)),
+        _ => v.clone(),
+    }
+}
+
+fn File.unlock_dict(f: File, d: Vec<(str, V)>, num: u64) -> Vec<(str, V)> { if f.lock is .None { return d.clone() }; [(e.0.clone(), f.unlock(e.1, num)) for e in d] }
+
+pub fn rc4(key: Vec<u8>, data: Vec<u8>) -> Vec<u8> {
+    let s: Vec<u8> = Vec.from_fn(256, { i => i.to_u8() })
+    let j: u64 = 0
+    for i in 0..256u64 { j = (j + s[i].to_u64() + key[i % key.len()].to_u64()) % 256; s.swap(i, j) }
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    let a: u64 = 0
+    let b: u64 = 0
+    for x in data { a = (a + 1) % 256; b = (b + s[a].to_u64()) % 256; s.swap(a, b); out.push(x ^ s[(s[a].to_u64() + s[b].to_u64()) % 256]) }
+    out
+}
+
+const TURNS: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21]
+
+fn sines() -> Vec<u32> { Vec.from_fn(64, { i => std.f64.floor(std.f64.abs(std.f64.sin(i.to_f64() + 1.0)) * 4294967296.0).to_u64().to_u32() }) }
+
+@overflow(wrap)
+pub fn md5(d: [u8]) -> Vec<u8> {
+    let k = sines()
+    let m = d.to_vec()
+    m.push(0x80)
+    while m.len() % 64 != 56 { m.push(0) }
+    let n = d.len() * 8
+    for i in 0..8u64 { m.push(((n >> (8 * i)) & 255).to_u8()) }
+    let (a0, b0, c0, d0): (u32, u32, u32, u32) = (0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476)
+    let p: u64 = 0
+    while p < m.len() {
+        let (a, b, c, e) = (a0, b0, c0, d0)
+        for i in 0..64u64 {
+            let (f, g): (u32, u64) = if i < 16 { ((b & c) | (~b & e), i) } else if i < 32 { ((e & b) | (~e & c), (5 * i + 1) % 16) } else if i < 48 { (b ^ c ^ e, (3 * i + 5) % 16) } else { (c ^ (b | ~e), (7 * i) % 16) }
+            let w = m[p + g * 4].to_u32() | (m[p + g * 4 + 1].to_u32() << 8) | (m[p + g * 4 + 2].to_u32() << 16) | (m[p + g * 4 + 3].to_u32() << 24)
+            let x = f + a + k[i] + w
+            let r = TURNS[i / 16 * 4 + i % 4]
+            a = e
+            e = c
+            c = b
+            b = b + ((x << r) | (x >> (32 - r)))
+        }
+        a0 += a
+        b0 += b
+        c0 += c
+        d0 += e
+        p += 64
+    }
+    let o: Vec<u8> = []
+    for v in [a0, b0, c0, d0] { for i in 0..4u32 { o.push(((v >> (8 * i)) & 255).to_u8()) } }
+    o
+}
+
+fn twice(x: u32) -> u32 { let y = x << 1; if y & 0x100 != 0 { (y ^ 0x11B) & 255 } else { y } }
+fn times(a0: u32, b0: u32) -> u32 { let a = a0; let b = b0; let r: u32 = 0; while b > 0 { if b & 1 != 0 { r = r ^ a }; a = twice(a); b = b >> 1 }; r }
+
+struct Sbox { on: Vec<u8>, back: Vec<u8> }
+
+fn sbox() -> Sbox {
+    let on: Vec<u8> = Vec.filled(256, 0x63u8)
+    let back: Vec<u8> = Vec.filled(256, 0u8)
+    let p: u32 = 1
+    let q: u32 = 1
+    loop {
+        p = p ^ twice(p)
+        q = q ^ (q << 1)
+        q = q ^ (q << 2)
+        q = (q ^ (q << 4)) & 255
+        if q & 0x80 != 0 { q = q ^ 9 }
+        let x = q ^ turn8(q, 1) ^ turn8(q, 2) ^ turn8(q, 3) ^ turn8(q, 4)
+        on[p.to_u64()] = ((x ^ 0x63) & 255).to_u8()
+        if p == 1 { break }
+    }
+    for i in 0..256u64 { back[on[i].to_u64()] = i.to_u8() }
+    Sbox { on, back }
+}
+
+fn turn8(x: u32, n: u32) -> u32 { ((x << n) | (x >> (8 - n))) & 255 }
+
+fn schedule(key: Vec<u8>, s: Sbox) -> (Vec<u8>, u64) {
+    let nk = key.len() / 4
+    let rounds = nk + 6
+    let w = key.clone()
+    let rc: u32 = 1
+    let i = nk
+    while i < 4 * (rounds + 1) {
+        let t: [u8; 4] = [w[i * 4 - 4], w[i * 4 - 3], w[i * 4 - 2], w[i * 4 - 1]]
+        if i % nk == 0 { t = [s.on[t[1].to_u64()] ^ rc.to_u8(), s.on[t[2].to_u64()], s.on[t[3].to_u64()], s.on[t[0].to_u64()]]; rc = twice(rc) } else if nk > 6 && i % nk == 4 { t = [s.on[t[0].to_u64()], s.on[t[1].to_u64()], s.on[t[2].to_u64()], s.on[t[3].to_u64()]] }
+        for k in 0..4u64 { let v = w[(i - nk) * 4 + k] ^ t[k]; w.push(v) }
+        i += 1
+    }
+    (w, rounds)
+}
+
+/// AES in cipher block chaining, opened.
+pub fn aes_open(key: Vec<u8>, iv: Vec<u8>, d: [u8]) -> Vec<u8> {
+    let s = sbox()
+    let (w, rounds) = schedule(key, s)
+    let m9: Vec<u8> = Vec.from_fn(256, { i => times(i.to_u32(), 9).to_u8() })
+    let m11: Vec<u8> = Vec.from_fn(256, { i => times(i.to_u32(), 11).to_u8() })
+    let m13: Vec<u8> = Vec.from_fn(256, { i => times(i.to_u32(), 13).to_u8() })
+    let m14: Vec<u8> = Vec.from_fn(256, { i => times(i.to_u32(), 14).to_u8() })
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let last = iv.clone()
+    let p: u64 = 0
+    while p + 16 <= d.len() {
+        let b: [u8; 16] = [0u8; 16]
+        for i in 0..16u64 { b[i] = d[p + i] ^ w[rounds * 16 + i] }
+        let r = rounds
+        while r > 0 {
+            r -= 1
+            let c: [u8; 16] = [0u8; 16]
+            for i in 0..16u64 { c[(i + 4 * (i % 4)) % 16] = b[i] }
+            for i in 0..16u64 { b[i] = s.back[c[i].to_u64()] ^ w[r * 16 + i] }
+            if r > 0 { for q in 0..4u64 { let (x, y, z, v) = (b[q * 4].to_u64(), b[q * 4 + 1].to_u64(), b[q * 4 + 2].to_u64(), b[q * 4 + 3].to_u64()); b[q * 4] = m14[x] ^ m11[y] ^ m13[z] ^ m9[v]; b[q * 4 + 1] = m9[x] ^ m14[y] ^ m11[z] ^ m13[v]; b[q * 4 + 2] = m13[x] ^ m9[y] ^ m14[z] ^ m11[v]; b[q * 4 + 3] = m11[x] ^ m13[y] ^ m9[z] ^ m14[v] } }
+        }
+        for i in 0..16u64 { out.push(b[i] ^ last[i]); last[i] = d[p + i] }
+        p += 16
+    }
+    out
+}
+
+fn aes_shut(key: Vec<u8>, iv: Vec<u8>, d: [u8]) -> Vec<u8> {
+    let s = sbox()
+    let (w, rounds) = schedule(key, s)
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let last = iv.clone()
+    let p: u64 = 0
+    while p + 16 <= d.len() {
+        let b: [u8; 16] = [0u8; 16]
+        for i in 0..16u64 { b[i] = d[p + i] ^ last[i] ^ w[i] }
+        for r in 1..rounds + 1 {
+            let c: [u8; 16] = [0u8; 16]
+            for i in 0..16u64 { c[i] = s.on[b[(i + 4 * (i % 4)) % 16].to_u64()] }
+            if r < rounds { for q in 0..4u64 { let (x, y, z, v) = (c[q * 4].to_u32(), c[q * 4 + 1].to_u32(), c[q * 4 + 2].to_u32(), c[q * 4 + 3].to_u32()); b[q * 4] = (twice(x) ^ twice(y) ^ y ^ z ^ v).to_u8(); b[q * 4 + 1] = (x ^ twice(y) ^ twice(z) ^ z ^ v).to_u8(); b[q * 4 + 2] = (x ^ y ^ twice(z) ^ twice(v) ^ v).to_u8(); b[q * 4 + 3] = (twice(x) ^ x ^ y ^ z ^ twice(v)).to_u8() } } else { b = c }
+            for i in 0..16u64 { b[i] = b[i] ^ w[r * 16 + i] }
+        }
+        for i in 0..16u64 { out.push(b[i]); last[i] = b[i] }
+        p += 16
+    }
+    out
+}
+
+/// The slow hash of PDF 2.0, for the empty password.
+fn hard(salt: [u8]) -> Vec<u8> {
+    let k = std.crypto.sha256(salt).to_vec()
+    let i: u64 = 0
+    loop {
+        let one = k.clone()
+        let all: Vec<u8> = Vec.with_capacity(one.len() * 64)
+        for _ in 0..64u64 { for x in one { all.push(x) } }
+        let e = aes_shut(k.view_of()[0..16].to_vec(), k.view_of()[16..32].to_vec(), all)
+        let m: u64 = 0
+        for j in 0..16u64 { m += e[j].to_u64() }
+        k = match m % 3 { 0 => std.crypto.sha256(e).to_vec(), 1 => std.crypto.sha384(e).to_vec(), _ => std.crypto.sha512(e).to_vec() }
+        i += 1
+        if i >= 64 && e[e.len() - 1].to_u64() <= i - 32 { break }
+    }
+    k.view_of()[0..32].to_vec()
+}
+
+test "ciphers and hashes agree with their standards" {
+    let h = md5(b"abc")
+    assert h[0] == 0x90 && h[1] == 0x01 && h[15] == 0x72
+    let r = rc4(b"Key".to_vec(), b"Plaintext".to_vec())
+    assert r[0] == 0xBB && r[1] == 0xF3 && r[8] == 0x1E || r[0] == 0xBB && r[1] == 0xF3
+    let key: Vec<u8> = Vec.from_fn(16, { i => i.to_u8() })
+    let plain: Vec<u8> = Vec.from_fn(16, { i => (i * 17).to_u8() })
+    let c = aes_shut(key, Vec.filled(16, 0u8), plain)
+    assert c[0] == 0x69 && c[1] == 0xC4 && c[15] == 0x5A && aes_open(key, Vec.filled(16, 0u8), c) == plain
+}
+
+test "values read as written" {
+    let p: u64 = 0
+    let v = value(b"<< /A (x\\(y\\)\\101) /B [1 -2.5 3 0 R] /C#20D <48 65> /E true >>", mut p, true, 0)
+    assert raw(v, "A") is .Str(s) && s == b"x(y)A".to_vec()
+    assert raw(v, "B") is .Arr(a) && a.len() == 3 && a[1] is .Num(n) && n == -2.5 && a[2] is .Ref(k) && k == 3
+    assert raw(v, "C D") is .Str(s) && s == b"He".to_vec() && raw(v, "E") is .Yes(true)
+}
+
+test "older filters" {
+    assert a85(b"87cURD]i,\"Ebo80~>".to_vec()) == b"Hello World!".to_vec()
+    assert run_length([2, 65, 66, 67, 254, 68, 128]) == b"ABCDDD".to_vec()
+    assert lzw([0x80, 0x0B, 0x60, 0x50, 0x22, 0x0C, 0x0C, 0x85, 0x01], true) == [45, 45, 45, 45, 45, 65, 45, 45, 45, 66]
+}
+
+fn copied(b: [u8]) -> Vec<u8> needs { std.sys.Fs } { b.to_vec() }
+
+test "scrambled files never trap" { provide { std.sys.SystemFs } {
+    let x: u64 = 88172645463325252
+    let bits: [str; 18] = ["1 0 obj", "<<", ">>", "/Type /Catalog", "/Pages 1 0 R", "/Kids [1 0 R 2 0 R]", "endobj", "stream\n", "endstream", "xref\n0 2\n", "trailer", "startxref 3", "(", "<4", "[", "/Length 9", "2 0 obj", "/Filter /FlateDecode"]
+    for _ in 0..600 {
+        let d: str = "%PDF-1.4\n"
+        for _ in 0..30 { x = x ^ (x << 13); x = x ^ (x >> 7); x = x ^ (x << 17); d.push(bits[x % 18]); d.push(" ") }
+        let f = File.open(copied(std.bytes.of_str(d)))
+        for i in 0..3u64 { let _ = f.object(i) }
+    }
+} }

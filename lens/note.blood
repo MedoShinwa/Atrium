@@ -1,0 +1,196 @@
+/// Notes laid over a page that came without a drawing of their own: pen strokes, shapes, arrows,
+/// typed words. They are written out as page code, and drawn like everything else.
+namespace lens
+
+/// Where the face for typed notes is kept among a book's own. No file has an object of this number.
+const TYPED: u64 = 0xFFFFFFFFFF
+
+fn f2(v: f64) -> str { let x = vein.within64(v, -1.0e7, 1.0e7); std.text.fmt_f64_fixed(x, 2) }
+
+fn ink_of(c: Vec<f64>, line: bool) -> str {
+    if c.len() == 1 { return "${f2(c[0])} ${if line { "G" } else { "g" }}\n" }
+    if c.len() == 3 { return "${f2(c[0])} ${f2(c[1])} ${f2(c[2])} ${if line { "RG" } else { "rg" }}\n" }
+    if c.len() == 4 { return "${f2(c[0])} ${f2(c[1])} ${f2(c[2])} ${f2(c[3])} ${if line { "K" } else { "k" }}\n" }
+    ""
+}
+
+fn along(v: Vec<f64>, close: bool) -> str {
+    let o: str = ""
+    let i: u64 = 0
+    while i + 1 < v.len() && i < 200000 { o.push("${f2(v[i])} ${f2(v[i + 1])} ${if i == 0 { "m" } else { "l" }}\n"); i += 2 }
+    // One touch of the pen is a dot.
+    if v.len() == 2 || v.len() == 3 { o.push("${f2(v[0] + 0.01)} ${f2(v[1])} l\n") }
+    if close && o.len() > 0 { o.push("h\n") }
+    o
+}
+
+fn oval(x0: f64, y0: f64, x1: f64, y1: f64) -> str {
+    let (cx, cy, rx, ry) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0, (x1 - x0) / 2.0, (y1 - y0) / 2.0)
+    let (kx, ky) = (rx * 0.5523, ry * 0.5523)
+    "${f2(x1)} ${f2(cy)} m\n${f2(x1)} ${f2(cy + ky)} ${f2(cx + kx)} ${f2(y1)} ${f2(cx)} ${f2(y1)} c\n${f2(cx - kx)} ${f2(y1)} ${f2(x0)} ${f2(cy + ky)} ${f2(x0)} ${f2(cy)} c\n${f2(x0)} ${f2(cy - ky)} ${f2(cx - kx)} ${f2(y0)} ${f2(cx)} ${f2(y0)} c\n${f2(cx + kx)} ${f2(y0)} ${f2(x1)} ${f2(cy - ky)} ${f2(x1)} ${f2(cy)} c\nh\n"
+}
+
+/// An arrow head at (x, y), looking away from (fx, fy).
+fn head(kind: str, x: f64, y: f64, fx: f64, fy: f64, w: f64) -> str {
+    if !(kind == "OpenArrow" || kind == "ClosedArrow") { return "" }
+    let d = std.f64.sqrt((x - fx) * (x - fx) + (y - fy) * (y - fy))
+    if d < 0.01 { return "" }
+    let (ux, uy) = ((fx - x) / d, (fy - y) / d)
+    let n = std.f64.max(w * 4.0, 6.0)
+    let (ax, ay) = (x + (ux * 0.866 - uy * 0.5) * n, y + (uy * 0.866 + ux * 0.5) * n)
+    let (bx, by) = (x + (ux * 0.866 + uy * 0.5) * n, y + (uy * 0.866 - ux * 0.5) * n)
+    "${f2(ax)} ${f2(ay)} m ${f2(x)} ${f2(y)} l ${f2(bx)} ${f2(by)} l ${if kind == "ClosedArrow" { "b" } else { "S" }}\n"
+}
+
+/// The words of a note in the one-byte letters of the typed face.
+fn typed(s: Vec<u8>) -> Vec<u8> {
+    let o: Vec<u8> = []
+    if s.len() > 1 && s[0] == 0xFE && s[1] == 0xFF {
+        let i: u64 = 2
+        while i + 1 < s.len() { let c = s[i].to_u64() * 256 + s[i + 1].to_u64(); i += 2; o.push(match c { 0x2018 => 145, 0x2019 => 146, 0x201C => 147, 0x201D => 148, 0x2022 => 149, 0x2013 => 150, 0x2014 => 151, 0x2026 => 133, 0x20AC => 128, _ => if c < 256 { c.to_u8() } else { '?' } }) }
+        return o
+    }
+    if s.len() > 2 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF {
+        for c in text(s.view_of()[3..s.len()]).chars() { let n: u32 = c; o.push(if n < 256 { n.to_u8() } else { '?' }) }
+        return o
+    }
+    s.clone()
+}
+
+/// Breaks typed words into lines that fit `w` thousandths of the size.
+fn broken(t: Type, s: Vec<u8>, w: f64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let cur: Vec<u8> = []
+    let (x, gap, at_gap): (f64, u64, f64) = (0.0, 0, 0.0)
+    let i: u64 = 0
+    while i < s.len() && out.len() < 400 {
+        let c = s[i]
+        i += 1
+        if c == '\r' || c == '\n' {
+            if c == '\r' && i < s.len() && s[i] == '\n' { i += 1 }
+            out.push(std.mem.replace(mut cur, Vec.new<u8>()))
+            x = 0.0; gap = 0; at_gap = 0.0
+            continue
+        }
+        let a = t.width(c.to_u64(), c.to_u64())
+        cur.push(c)
+        x += a
+        if c == ' ' { gap = cur.len(); at_gap = x; continue }
+        if x > w && cur.len() > 1 {
+            let k = if gap > 0 { gap } else { cur.len() - 1 }
+            let rest = cur.view_of()[k..cur.len()].to_vec()
+            cur.truncate(k)
+            out.push(std.mem.replace(mut cur, rest))
+            x = if gap > 0 { x - at_gap } else { a }
+            gap = 0
+            at_gap = 0.0
+        }
+    }
+    if cur.len() > 0 { out.push(cur) }
+    out
+}
+
+/// What an annotation most likely looks like, for one that doesn't say.
+fn Book.guess(mut b: Book, mut t: vein.Fonts, a: V, kind: str, r: Vec<f64>) needs { std.sys.Fs } {
+    let o = b.file.real(a.clone())
+    let c = b.file.nums(raw(o, "C"))
+    let inside = b.file.nums(raw(o, "IC"))
+    let bs = b.file.at(o, "BS")
+    let e = b.file.list(raw(o, "Border"))
+    let w = vein.within64(num(b.file.at(bs, "W"), if e.len() >= 3 { num(e[2], 1.0) } else { 1.0 }), 0.0, 100.0)
+    let (x0, y0, x1, y1) = (std.f64.min(r[0], r[2]), std.f64.min(r[1], r[3]), std.f64.max(r[0], r[2]), std.f64.max(r[1], r[3]))
+    let seen = vein.within64(num(b.file.at(o, "CA"), 1.0), 0.0, 1.0)
+    b.g.fa = seen
+    b.g.sa = seen
+    let dash: str = ""
+    if word(b.file.at(bs, "S")) == "D" { let d = b.file.nums(raw(bs, "D")); if d.len() == 0 { d = [3.0] }; let v: Vec<str> = [f2(std.f64.max(x, 0.1)) for x in d]; dash = "[${std.text.join(v, " ")}] 0 d 0 J\n" }
+    let pen = "1 J 1 j ${f2(w)} w\n$dash${if c.len() == 0 { "0 G\n" } else { ink_of(c, true) }}${ink_of(inside, false)}"
+    let filled = inside.len() > 0
+    let how = if filled && w > 0.0 { "B\n" } else if filled { "f\n" } else if w > 0.0 { "S\n" } else { "n\n" }
+    let code: str = ""
+    match kind {
+        "Ink" => {
+            code = pen
+            for s in b.file.list(raw(o, "InkList")) { let v = b.file.nums(s); if v.len() >= 2 { code.push(along(v, false)); code.push("S\n") } }
+        },
+        "Square" => code = "$pen${f2(x0 + w / 2.0)} ${f2(y0 + w / 2.0)} ${f2(std.f64.max(x1 - x0 - w, 0.1))} ${f2(std.f64.max(y1 - y0 - w, 0.1))} re $how",
+        "Circle" => code = "$pen${oval(x0 + w / 2.0, y0 + w / 2.0, x1 - w / 2.0, y1 - w / 2.0)}$how",
+        "Line" => {
+            let l = b.file.nums(raw(o, "L"))
+            if l.len() < 4 { return }
+            let ends: Vec<str> = []
+            for x in b.file.list(raw(o, "LE")) { let y = b.file.real(x.clone()); ends.push(word(y)) }
+            code = "$pen${f2(l[0])} ${f2(l[1])} m ${f2(l[2])} ${f2(l[3])} l S\n"
+            if ends.len() > 0 { code.push(head(ends[0], l[0], l[1], l[2], l[3], w)) }
+            if ends.len() > 1 { code.push(head(ends[1], l[2], l[3], l[0], l[1], w)) }
+        },
+        "PolyLine" | "Polygon" => {
+            let v = b.file.nums(raw(o, "Vertices"))
+            if v.len() < 4 { return }
+            code = "$pen${along(v, kind == "Polygon")}${if kind == "Polygon" { how.clone() } else { "S\n" }}"
+        },
+        "Squiggly" => {
+            let q = b.file.nums(raw(o, "QuadPoints"))
+            let i: u64 = 0
+            code = "0.8 w ${if c.len() == 0 { "1 0 0 RG\n" } else { ink_of(c, true) }}"
+            while i + 7 < q.len() {
+                let (qx, qe, qy) = (std.f64.min(q[i], q[i + 4]), std.f64.max(q[i + 2], q[i + 6]), std.f64.min(q[i + 5], q[i + 7]))
+                let v: Vec<f64> = []
+                let up = false
+                while qx < qe && v.len() < 4000 { v.push(qx); v.push(qy + (if up { 2.0 } else { 0.5 })); up = !up; qx += 2.0 }
+                if v.len() >= 4 { code.push(along(v, false)); code.push("S\n") }
+                i += 8
+            }
+        },
+        "Text" => {
+            // The sheet of a pinned note, in the corner it is pinned to.
+            let (x, y) = (x0, y1 - 16.0)
+            code = "${if c.len() == 0 { "1 0.85 0.3 rg\n" } else { ink_of(c, false) }}0.25 G 0.7 w ${f2(x + 1.0)} ${f2(y + 1.0)} 14 14 re B\n"
+            for i in 0..3u64 { let l = y + 11.5 - i.to_f64() * 3.5; code.push("${f2(x + 4.0)} ${f2(l)} m ${f2(x + 12.0)} ${f2(l)} l S\n") }
+        },
+        "FreeText" => {
+            if b.known.lookup(TYPED) is .None {
+                let d: V = .Dict([("Type", V.Name("Font")), ("Subtype", V.Name("Type1")), ("BaseFont", V.Name("Helvetica")), ("Encoding", V.Name("WinAnsiEncoding"))])
+                let y = load_type(mut b.file, d, b.agl)
+                b.types.push(y)
+                b.known.insert(TYPED, b.types.len())
+            }
+            let said: Vec<u8> = if b.file.at(o, "Contents") is .Str(s) { typed(s) } else { [] }
+            // Colour and size stand in a scrap of page code.
+            let da: Vec<u8> = if b.file.at(o, "DA") is .Str(s) { s.clone() } else { [] }
+            let size: f64 = 12.0
+            let tint: str = "0 g\n"
+            let st: Vec<f64> = []
+            let p: u64 = 0
+            for _ in 0..200u64 {
+                let v = value(da, mut p, false, 0)
+                if v is .End { break }
+                if v is .Num(n) { st.push(n) } else if v is .Word(k) {
+                    if k == "Tf" && st.len() > 0 { size = st[st.len() - 1] } else if k == "g" || k == "rg" || k == "k" { let q = ink_of(st, false); if !q.is_empty() { tint = q } }
+                    st.clear()
+                }
+            }
+            if size < 1.0 || size > 400.0 { size = 12.0 }
+            let edge_: f64 = if bs is .Null && e.len() < 3 { 0.0 } else { w }
+            if c.len() > 0 { code.push("${ink_of(c, false)}${f2(x0)} ${f2(y0)} ${f2(x1 - x0)} ${f2(y1 - y0)} re f\n") }
+            if edge_ > 0.0 { code.push("0 G ${f2(edge_)} w ${f2(x0 + edge_ / 2.0)} ${f2(y0 + edge_ / 2.0)} ${f2(std.f64.max(x1 - x0 - edge_, 0.1))} ${f2(std.f64.max(y1 - y0 - edge_, 0.1))} re S\n") }
+            let room = std.f64.max(x1 - x0 - 4.0 - edge_ * 2.0, size)
+            let side = num(b.file.at(o, "Q"), 0.0)
+            let k = (b.known.lookup(TYPED) ?? 1) - 1
+            let ls = broken(b.types[k], said, room / size * 1000.0)
+            code.push("BT\n/Ty ${f2(size)} Tf\n$tint")
+            for i in 0..ls.len() {
+                let n: f64 = 0.0
+                for x in ls[i] { n += b.types[k].width(x.to_u64(), x.to_u64()) }
+                let off = if side == 1.0 { (room - n * size / 1000.0) / 2.0 } else if side == 2.0 { room - n * size / 1000.0 } else { 0.0 }
+                let h: str = ""
+                for x in ls[i] { for d in [x >> 4, x & 15] { let y: [u8; 1] = [HEX[d.to_u64()]]; h.push(text(y)) } }
+                code.push("1 0 0 1 ${f2(x0 + 2.0 + edge_ + off)} ${f2(y1 - edge_ - 2.0 - size * (0.93 + 1.15 * i.to_f64()))} Tm <$h> Tj\n")
+            }
+            code.push("ET\n")
+        },
+        _ => return,
+    }
+    let res: V = .Dict([("Font", V.Dict([("Ty", V.Ref(TYPED))]))])
+    b.play(mut t, std.bytes.of_str(code), res, 1)
+}

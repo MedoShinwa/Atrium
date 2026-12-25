@@ -1,0 +1,723 @@
+/// Charts, drawn from the numbers a presentation keeps beside each of them.
+namespace lens
+
+const NAN: f64 = 0.0 / 0.0
+
+/// Text and numbers kept from the sheet a chart was made of. Gaps are not-a-number.
+fn Book.cached(b: Book, a: At) -> (Vec<str>, Vec<f64>) {
+    let (s, v): (Vec<str>, Vec<f64>) = ([], [])
+    if !a.some() { return (s, v) }
+    let c = NONE
+    for w in ["numRef/numCache", "strRef/strCache", "numLit", "strLit", "multiLvlStrRef/multiLvlStrCache/lvl"] { let q = b.d.sub(a, w); if q.some() { c = q; break } }
+    if !c.some() { let q = b.d.kid(a, "v"); if q.some() { s.push(b.d.text(q)); v.push(std.num.parse_f64(b.d.text(q)) ?? NAN) }; return (s, v) }
+    let n = vein.within64(b.d.num(b.d.kid(c, "ptCount"), "val", 0.0), 0.0, 20000.0).to_u64()
+    if n == 0 { n = vein.within64(b.d.num(b.d.sub(a, "multiLvlStrRef/multiLvlStrCache/ptCount"), "val", 0.0), 0.0, 20000.0).to_u64() }
+    for _ in 0..n { s.push(""); v.push(NAN) }
+    let form = b.d.text(b.d.kid(c, "formatCode"))
+    let date = (form.contains("yy") || form.contains("mmm")) && !form.contains("#")
+    for p in b.d.kids(c) {
+        if !b.d.is(p, "pt") { continue }
+        let i = b.d.num(p, "idx", 0.0).to_u64()
+        if i >= n { continue }
+        let w = b.d.text(b.d.kid(p, "v"))
+        v[i] = std.num.parse_f64(w) ?? NAN
+        s[i] = if date && v[i] == v[i] { day_of(v[i], form) } else if v[i] == v[i] && form.contains("%") { "${brief(v[i] * 100.0)}%" } else { w }
+    }
+    (s, v)
+}
+
+/// A day counted from 1900, as a date.
+fn day_of(n: f64, form: str) -> str {
+    let z = std.f64.floor(n).to_i64() - 25569 + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    if form.contains("mmm") { let k: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]; let w = k[(m - 1).to_u64()].clone(); return if form.contains("d") { "$d-$w${if form.contains("yy") { "-${y % 100}" } else { "" }}" } else { "$w-${y % 100}" } }
+    if !form.contains("m") { "$y" } else { "$m/$d/$y" }
+}
+
+/// A number without a tail of digits nobody asked for.
+fn brief(v: f64) -> str {
+    let a = std.f64.abs(v)
+    let s = std.text.fmt_f64_fixed(v, if a >= 1000.0 || a == std.f64.floor(a) { 0 } else if a >= 1.0 { 2 } else { 4 })
+    if !s.contains(".") { return s }
+    let b: [u8] = s
+    let n = s.len()
+    while n > 0 && b[n - 1] == '0' { n -= 1 }
+    if n > 0 && b[n - 1] == '.' { n -= 1 }
+    s[0..n].clone()
+}
+
+// ── Reading a chart ─────────────────────────────────────────────────────────────────────────
+
+/// One row of numbers. `group` is the part of the chart it is drawn in.
+struct Ser { at: At, name: str, cats: Vec<str>, xs: Vec<f64>, vals: Vec<f64>, idx: u64, group: u64 }
+
+/// Bars, lines and so on that share their axes. `pile`: 0 beside each other, 1 on top, 2 in hundredths.
+@derive(Copy)
+struct Group { at: At, kind: u8, pile: u8, flat: bool, cat: At, val: At, second: bool }
+
+const BARS: u8 = 1
+const LINES: u8 = 2
+const AREAS: u8 = 3
+const PIE: u8 = 4
+const RING: u8 = 5
+const DOTS: u8 = 6
+const WEB: u8 = 7
+
+/// A scale from `lo` to `hi` in steps.
+@derive(Copy)
+struct Scale { lo: f64, hi: f64, step: f64, back: bool, log: bool }
+
+fn Scale.of(s: Scale, v: f64) -> f64 {
+    let t = if s.log { (std.f64.ln(std.f64.max(v, 1.0e-300)) - std.f64.ln(std.f64.max(s.lo, 1.0e-300))) / std.f64.max(std.f64.ln(std.f64.max(s.hi, 1.0e-300)) - std.f64.ln(std.f64.max(s.lo, 1.0e-300)), 1.0e-9) } else { (v - s.lo) / std.f64.max(s.hi - s.lo, 1.0e-300) }
+    if s.back { 1.0 - t } else { t }
+}
+
+/// A round step that cuts `span` into about `n`.
+fn round_step(span: f64, n: f64) -> f64 {
+    let raw = span / n
+    if !(raw > 0.0) { return 1.0 }
+    let p = std.f64.pow(10.0, std.f64.floor(std.f64.log10(raw)))
+    let k = raw / p
+    p * (if k <= 1.1 { 1.0 } else if k <= 2.2 { 2.0 } else if k <= 5.5 { 5.0 } else { 10.0 })
+}
+
+fn Book.scale(b: Book, ax: At, lo0: f64, hi0: f64, zero: bool, room: f64) -> Scale {
+    let s = b.d.kid(ax, "scaling")
+    let (lo, hi) = (lo0, hi0)
+    if !(hi >= lo) { lo = 0.0; hi = 1.0 }
+    if hi == lo { if hi == 0.0 { hi = 1.0 } else if hi > 0.0 { lo = 0.0 } else { hi = 0.0 } }
+    if zero { lo = std.f64.min(lo, 0.0); hi = std.f64.max(hi, 0.0) } else if lo > 0.0 && (hi - lo) / hi > 0.1667 { lo = 0.0 } else if hi < 0.0 && (hi - lo) / -lo > 0.1667 { hi = 0.0 }
+    let (a, z) = (b.d.num(b.d.kid(s, "min"), "val", NAN), b.d.num(b.d.kid(s, "max"), "val", NAN))
+    let step = b.d.num(b.d.kid(ax, "majorUnit"), "val", NAN)
+    if !(step > 0.0) { step = round_step((if z == z { z } else { hi }) - (if a == a { a } else { lo }), std.f64.max(std.f64.min(room / 36.0, 7.0), 2.0)) }
+    let e = step * 1.0e-6
+    if a == a { lo = a } else if lo != 0.0 { lo = std.f64.floor((lo - (hi - lo) * 0.05) / step + e) * step }
+    if z == z { hi = z } else if hi != 0.0 { hi = std.f64.ceil((hi + (hi - lo) * 0.05) / step - e) * step }
+    if hi <= lo { hi = lo + 1.0 }
+    if (hi - lo) / step > 200.0 { step = (hi - lo) / 10.0 }
+    Scale { lo, hi, step, back: b.d.attr(b.d.kid(s, "orientation"), "val") == "maxMin", log: b.d.kid(s, "logBase").some() && lo > 0.0 }
+}
+
+/// A number the way a format code asks for it, as far as charts need that.
+fn shaped(v: f64, code: str) -> str {
+    if code.is_empty() || code == "General" { return brief(v) }
+    let q: Vec<str> = [x.clone() for x in code.split(";")]
+    let c = q[0].clone()
+    if c.contains("yy") || c.contains("mmm") { return day_of(v, c) }
+    let part = c.contains("%")
+    let n = if part { v * 100.0 } else { v }
+    let dot = std.text.find(c, ".") catch { _ => c.len() }
+    let d: u64 = 0
+    let b: [u8] = c
+    for i in dot + 1..c.len() { if b[i] == '0' || b[i] == '#' { d += 1 } else { break } }
+    let s = std.text.fmt_f64_fixed(std.f64.abs(n), std.num.min(d, 6))
+    if c.contains(",") {
+        let e = std.text.find(s, ".") catch { _ => s.len() }
+        let o: str = ""
+        let y: [u8] = s
+        for i in 0..e { if i > 0 && (e - i) % 3 == 0 { o.push(",") }; o.push(text(y[i..i + 1])) }
+        o.push(s[e..s.len()])
+        s = o
+    }
+    let head: str = if c.contains("$") { "$" } else if c.contains("\u{20AC}") { "\u{20AC}" } else if c.contains("\u{A3}") { "\u{A3}" } else { "" }
+    "${if n < 0.0 { "-" } else { "" }}$head$s${if part { "%" } else { "" }}"
+}
+
+/// The look of text in a part of a chart: what the part says over what the whole chart says.
+fn Book.chart_look(mut b: Book, root: At, a: At, size: f64) -> Look {
+    let l = Look.new(size, 0xFF000000)
+    for x in b.d.map { if x.0 == "tx1" { for y in b.d.inks { if y.0 == x.1 { l.ink = y.1 } } } }
+    l.latin = b.d.name("+mn-lt")
+    l.ea = b.d.name("+mn-ea")
+    l.cs = b.d.name("+mn-cs")
+    for q in [b.d.sub(root, "txPr/p/pPr/defRPr"), b.d.sub(a, "txPr/p/pPr/defRPr"), b.d.sub(a, "tx/rich/p/pPr/defRPr")] { if q.some() { b.look_on(mut l, q, 0xFF000000) } }
+    l
+}
+
+/// Words at a point: `side` 0 starts there, 1 is centred on it, 2 ends there. `y` is the middle of the
+/// line. Answers how wide they are.
+fn Book.label(mut b: Book, mut t: vein.Fonts, s: str, l: Look, side: u8, x: f64, y: f64, m: [f64; 6]) -> f64 needs { std.sys.Fs } {
+    let p = Par { text: "", spans: [], set: Manner.new(), mark: "", sty: vein.Sty.new(0, 1.0, 0), size: 0.0 }
+    p.set.align = side
+    b.say(mut t, mut p, s, l)
+    let f = Frame { x, y: y - 500.0, w: 0.0, h: 1000.0, anchor: 1, wrap: false, cols: 1, gutter: 0.0, fit: false, scale: 1.0, less: 0.0, mid: false }
+    let _ = b.prose(mut t, [p], f, m)
+    0.0
+}
+
+/// Centred words broken into lines no wider than `w`. Answers how tall they are.
+fn Book.block(mut b: Book, mut t: vein.Fonts, s: str, l: Look, x: f64, y: f64, w: f64, m: [f64; 6]) -> f64 needs { std.sys.Fs } {
+    let p = Par { text: "", spans: [], set: Manner.new(), mark: "", sty: vein.Sty.new(0, 1.0, 0), size: 0.0 }
+    p.set.align = 1
+    b.say(mut t, mut p, s, l)
+    b.prose(mut t, [p], Frame { x, y, w, h: 1000.0, anchor: 0, wrap: true, cols: 1, gutter: 0.0, fit: false, scale: 1.0, less: 0.0, mid: false }, m)
+}
+
+/// How many lines words take at a width, and whether each of them fits.
+fn Book.lines_of(mut b: Book, mut t: vein.Fonts, s: str, l: Look, w: f64) -> (u64, bool) {
+    let (n, x, ok): (u64, f64, bool) = (1, 0.0, true)
+    for q in s.split(" ") { let k = b.wide_of(mut t, q, l); if k > w { ok = false }; if x + k > w && x > 0.0 { n += 1; x = 0.0 }; x += k + l.size * 0.25 }
+    (n, ok)
+}
+
+fn Book.wide_of(mut b: Book, mut t: vein.Fonts, s: str, l: Look) -> f64 { let f = t.guest(b.d.names[l.latin].clone(), l.bold, l.slant); t.width(f, l.size.to_f32(), s).to_f64() }
+
+fn Book.series_fill(mut b: Book, a: At, i: u64, box: [f64; 4], m: [f64; 6]) -> Fil {
+    if b.wash(b.d.kid(a, "spPr"), 0xFF000000, box, m) is .Some(f) { return f }
+    Fil { kind: 1, ink: b.series_ink(i), paint: 0, at: a }
+}
+
+/// The colours charts give their rows when nobody chose any.
+fn Book.series_ink(b: Book, i: u64) -> u32 {
+    let (mode, of) = b.d.hues
+    if mode == 1 { let v = (0x50 + 0x90 * std.num.min(i, of) / std.num.max(of, 1)).to_u32(); return 0xFF000000 | (v << 16) | (v << 8) | v }
+    let n = if mode > 1 { "accent${mode - 1}" } else { "accent${i % 6 + 1}" }
+    let c: u32 = 0xFF4472C4
+    for x in b.d.map { if x.0 == n { for y in b.d.inks { if y.0 == x.1 { c = y.1 } } } }
+    if mode > 1 { let v = (i.to_f64() + 0.5) / std.num.max(of, 1).to_f64(); return if of < 2 { c } else if v < 0.5 { vein.mix(c, 0xFF000000, ((0.5 - v) * 230.0).to_u32()) } else { vein.mix(c, 0xFFFFFFFF, ((v - 0.5) * 300.0).to_u32()) } }
+    let turn = i / 6
+    if turn == 0 { c } else if turn % 2 == 1 { vein.mix(c, 0xFF000000, 100) } else { vein.mix(c, 0xFFFFFFFF, 100) }
+}
+
+fn Book.series_line(mut b: Book, a: At, i: u64, w: f64, m: [f64; 6]) -> Option<Rim> {
+    let l = b.d.sub(a, "spPr/ln")
+    let own = b.d.kid(l, "noFill").some()
+    if own { return .None }
+    let r = b.rim(if l.some() { [l] } else { [] }, 0xFF000000, [0.0, 0.0, 100.0, 100.0], m) ?? Rim { fil: Fil { kind: 1, ink: b.series_ink(i), paint: 0, at: a }, w: if l.some() { b.d.num(l, "w", w * 12700.0) / 12700.0 } else { w }, cap: 1, join: 1, dash: 0, head: [0, 1, 1], tail: [0, 1, 1] }
+    .Some(r)
+}
+
+/// What a value is labelled with, or nothing.
+fn Book.caption(b: Book, g: At, s: Ser, i: u64, total: f64) -> str {
+    let o: str = ""
+    for a in [b.d.kid(g, "dLbls"), b.d.kid(s.at, "dLbls")] {
+        if !a.some() { continue }
+        o = ""
+        if b.d.yes(b.d.kid(a, "delete"), "val", false) { continue }
+        let one = a
+        let gone = false
+        for d in b.d.kids(a) { if b.d.is(d, "dLbl") && b.d.num(b.d.kid(d, "idx"), "val", -1.0) == i.to_f64() { one = d; if b.d.yes(b.d.kid(d, "delete"), "val", false) { gone = true } } }
+        if gone { continue }
+        let rich = b.d.sub(one, "tx/rich")
+        if one.n != a.n && rich.some() { for p in b.d.kids(rich) { if b.d.is(p, "p") { if !o.is_empty() { o.push("\n") }; o.push(b.line_of(p, 0)) } }; continue }
+        let code = b.d.attr(b.d.kid(a, "numFmt"), "formatCode")
+        if code.is_empty() { code = b.d.text(b.d.sub(s.at, "val/numRef/numCache/formatCode")) }
+        let sep = b.d.text(b.d.kid(one, "separator"))
+        if sep.is_empty() { sep = "; " }
+        if b.d.yes(b.d.kid(one, "showSerName"), "val", false) { o.push(s.name) }
+        if b.d.yes(b.d.kid(one, "showCatName"), "val", false) && i < s.cats.len() { if !o.is_empty() { o.push(sep) }; o.push(s.cats[i]) }
+        if b.d.yes(b.d.kid(one, "showVal"), "val", false) && i < s.vals.len() { if s.vals[i] == s.vals[i] { if !o.is_empty() { o.push(sep) }; o.push(shaped(s.vals[i], code)) } }
+        if b.d.yes(b.d.kid(one, "showPercent"), "val", false) && total > 0.0 && i < s.vals.len() { if !o.is_empty() { o.push(sep) }; o.push("${std.text.fmt_f64_fixed(s.vals[i] / total * 100.0, 0)}%") }
+    }
+    o
+}
+
+// ── Drawing ─────────────────────────────────────────────────────────────────────────────────
+
+/// A chart may bring colours of its own, from where it was made.
+fn Book.chart(mut b: Book, mut t: vein.Fonts, c: u64, s: Seat) needs { std.sys.Fs } {
+    let inks = [(x.0.clone(), x.1) for x in b.d.inks]
+    if b.kin(c, "themeOverride") is .Some(o) {
+        let own: Vec<(str, u32)> = []
+        for k in b.d.kids(b.d.kid(b.d.root(o), "clrScheme")) { own.push((b.d.tag(k), b.d.ink_in(k, 0xFF000000) ?? 0xFF000000)) }
+        if own.len() >= 12 { b.d.inks = own }
+    }
+    b.draw_chart(mut t, c, s)
+    b.d.inks = inks
+    b.d.hues = (0, 1)
+}
+
+fn Book.draw_chart(mut b: Book, mut t: vein.Fonts, c: u64, s: Seat) needs { std.sys.Fs } {
+    let root = b.d.root(c)
+    let ch = b.d.kid(root, "chart")
+    let m = s.m
+    let whole: [f64; 4] = [0.0, 0.0, s.w, s.h]
+    let pa = b.d.kid(ch, "plotArea")
+    if !pa.some() || s.w <= 0.0 { return }
+    if !b.quiet {
+        if b.wash(b.d.kid(root, "spPr"), 0xFFFFFFFF, whole, m) is .Some(f) { b.pour_in(mut t, f, oblong(0.0, 0.0, s.w, s.h), whole, m, 1) }
+        if b.d.sub(root, "spPr/ln").some() { if b.rim([b.d.sub(root, "spPr/ln")], 0xFF000000, whole, m) is .Some(r) { b.draw_line(mut t, oblong(0.0, 0.0, s.w, s.h), r, m) } }
+    }
+    // What is in it.
+    let groups: Vec<Group> = []
+    let sers: Vec<Ser> = []
+    let axes: Vec<At> = [k for k in b.d.kids(pa) if b.d.is(k, "catAx") || b.d.is(k, "valAx") || b.d.is(k, "dateAx")]
+    for k in b.d.kids(pa) {
+        let kind: u8 = match b.d.tag(k) { "barChart" | "bar3DChart" => BARS, "lineChart" | "line3DChart" | "stockChart" => LINES, "areaChart" | "area3DChart" => AREAS, "pieChart" | "pie3DChart" | "ofPieChart" => PIE, "doughnutChart" => RING, "scatterChart" | "bubbleChart" => DOTS, "radarChart" => WEB, _ => 0 }
+        if kind == 0 { continue }
+        let g = Group { at: k, kind, pile: match b.d.attr(b.d.kid(k, "grouping"), "val") { "stacked" => 1, "percentStacked" => 2, _ => 0 }, flat: b.d.attr(b.d.kid(k, "barDir"), "val") == "bar", cat: NONE, val: NONE, second: false }
+        let seen: u64 = 0
+        for q in b.d.kids(k) {
+            if !b.d.is(q, "axId") { continue }
+            for a in axes { if b.d.attr(b.d.kid(a, "axId"), "val") == b.d.attr(q, "val") { if seen == 0 { g.cat = a } else { g.val = a } } }
+            seen += 1
+        }
+        if g.val.some() { for o in groups { if o.val.some() && o.val.n != g.val.n { g.second = true } } }
+        for q in b.d.kids(k) {
+            if !b.d.is(q, "ser") { continue }
+            let (nm, _) = b.cached(b.d.kid(q, "tx"))
+            let xy = b.d.kid(q, "yVal").some()
+            let (cats, xs) = b.cached(b.d.kid(q, if xy { "xVal" } else { "cat" }))
+            let (_, vals) = b.cached(b.d.kid(q, if xy { "yVal" } else { "val" }))
+            // Dots placed by names instead of numbers stand one after another.
+            if xy { for i in 0..std.num.min(xs.len(), vals.len()) { if xs[i] != xs[i] && vals[i] == vals[i] { xs = []; break } } }
+            let idx = b.d.num(b.d.kid(q, "idx"), "val", sers.len().to_f64()).to_u64()
+            sers.push(Ser { at: q, name: if nm.len() > 0 { nm[0].clone() } else { "Series ${idx + 1}" }, cats, xs, vals, idx, group: groups.len() })
+        }
+        groups.push(g)
+    }
+    if sers.len() == 0 { return }
+    let style = b.d.num(b.d.kid(root, "style"), "val", 2.0).to_u64()
+    if style >= 1 && style <= 48 && style % 8 != 2 { b.d.hues = (if style % 8 == 1 { 1 } else { (style + 7) % 8 }, if sers.len() == 1 && (groups[0].kind == PIE || groups[0].kind == RING) { sers[0].vals.len() } else { sers.len() }) }
+    let (x0, y0, x1, y1): (f64, f64, f64, f64) = (6.0, 6.0, s.w - 6.0, s.h - 6.0)
+    let round = groups[0].kind == PIE || groups[0].kind == RING
+    // The title.
+    let tt = b.d.kid(ch, "title")
+    if tt.some() && !b.d.yes(b.d.kid(ch, "autoTitleDeleted"), "val", false) {
+        let l = b.chart_look(root, tt, 14.4)
+        l.bold = b.d.yes(b.d.sub(tt, "tx/rich/p/pPr/defRPr"), "b", b.d.yes(b.d.sub(root, "txPr/p/pPr/defRPr"), "b", true))
+        let lines: Vec<str> = []
+        for p in b.d.kids(b.d.sub(tt, "tx/rich")) { if b.d.is(p, "p") { let r = b.d.sub(p, "r/rPr"); if r.some() { b.look_on(mut l, r, 0xFF000000) }; lines.push(b.line_of(p, 0)) } }
+        if lines.len() == 0 { let (v, _) = b.cached(b.d.kid(tt, "tx")); if v.len() > 0 { lines.push(v[0].clone()) } else { lines.push(if sers.len() == 1 { sers[0].name.clone() } else { "Chart Title" }) } }
+        for w in lines { if !w.is_empty() { y0 += b.block(mut t, w, l, s.w * 0.05, y0, s.w * 0.9, m) } }
+        if lines.len() > 0 { y0 += 4.0 }
+    }
+    // The key to its colours.
+    let lg = b.d.kid(ch, "legend")
+    if lg.some() {
+        let l = b.chart_look(root, lg, 10.0)
+        let items: Vec<(str, Fil, bool)> = []
+        let gone: Vec<u64> = []
+        for e in b.d.kids(lg) { if b.d.is(e, "legendEntry") && b.d.yes(b.d.kid(e, "delete"), "val", false) { gone.push(b.d.num(b.d.kid(e, "idx"), "val", 0.0).to_u64()) } }
+        if round || (sers.len() == 1 && b.d.yes(b.d.kid(groups[0].at, "varyColors"), "val", false) && groups[0].kind == BARS) {
+            for i in 0..sers[0].vals.len() { if gone.contains(i) { continue }; let f = b.slice_fill(sers[0].at, i, whole, m); items.push((if i < sers[0].cats.len() { sers[0].cats[i].clone() } else { "${i + 1}" }, f, false)) }
+        } else {
+            for i in 0..sers.len() {
+                if gone.contains(i) { continue }
+                let k = groups[sers[i].group].kind
+                let thin = k == LINES || k == DOTS || k == WEB
+                let f = if thin { let r = b.series_line(sers[i].at, sers[i].idx, 2.25, m); if r is .Some(q) { q.fil } else { let mk = b.d.kid(sers[i].at, "marker"); b.series_fill(mk, sers[i].idx, whole, m) } } else { b.series_fill(sers[i].at, sers[i].idx, whole, m) }
+                items.push((sers[i].name.clone(), f, thin))
+            }
+        }
+        let pos = b.d.attr(b.d.kid(lg, "legendPos"), "val")
+        let over = b.d.yes(b.d.kid(lg, "overlay"), "val", false)
+        let lh = l.size * 1.35
+        let ws: Vec<f64> = []
+        let most: f64 = 0.0
+        let all: f64 = 0.0
+        for it in items { let w = b.wide_of(mut t, it.0, l) + l.size * 1.9; ws.push(w); most = std.f64.max(most, w); all += w }
+        if items.len() > 0 {
+            if pos == "t" || pos == "b" {
+                // As many to a row as fit.
+                let rows: Vec<(u64, u64, f64)> = []
+                let (from, w): (u64, f64) = (0, 0.0)
+                for i in 0..items.len() { if w + ws[i] > x1 - x0 && i > from { rows.push((from, i, w)); from = i; w = 0.0 }; w += ws[i] }
+                rows.push((from, items.len(), w))
+                let tall = lh * rows.len().to_f64()
+                let y = if pos == "t" { y0 } else { y1 - tall }
+                for r in rows { let x = (x0 + x1 - r.2) / 2.0; for i in r.0..r.1 { b.key(mut t, items[i].0, items[i].1, items[i].2, l, x, y + lh / 2.0, m); x += ws[i] }; y += lh }
+                if !over { if pos == "t" { y0 += tall + 6.0 } else { y1 -= tall + 6.0 } }
+            } else {
+                most = std.f64.min(most, (x1 - x0) * 0.5)
+                let tall = lh * items.len().to_f64()
+                let x = if pos == "l" { x0 } else { x1 - most }
+                let y = std.f64.max(if pos == "tr" { y0 } else { (y0 + y1 - tall) / 2.0 }, y0)
+                for i in 0..items.len() { if y + lh > s.h { break }; b.key(mut t, items[i].0, items[i].1, items[i].2, l, x, y + lh / 2.0, m); y += lh }
+                if !over { if pos == "l" { x0 += most + 6.0 } else { x1 -= most + 6.0 } }
+            }
+        }
+    }
+    if x1 - x0 < 10.0 || y1 - y0 < 10.0 { return }
+    // A place someone gave the plot by hand.
+    let ml = b.d.sub(pa, "layout/manualLayout")
+    let inner = b.d.attr(b.d.kid(ml, "layoutTarget"), "val") == "inner"
+    let hand = ml.some() && b.d.kid(ml, "w").some() && b.d.kid(ml, "h").some()
+    let box: [f64; 4] = [x0, y0, x1, y1]
+    if hand { let (px, py) = (b.d.num(b.d.kid(ml, "x"), "val", 0.0) * s.w, b.d.num(b.d.kid(ml, "y"), "val", 0.0) * s.h); box = [px, py, std.f64.min(px + b.d.num(b.d.kid(ml, "w"), "val", 1.0) * s.w, s.w), std.f64.min(py + b.d.num(b.d.kid(ml, "h"), "val", 1.0) * s.h, s.h)] }
+    if round { b.pies(mut t, root, groups, sers, box, m) } else if groups[0].kind == WEB { b.web(mut t, root, groups[0], sers, box, m) } else { b.plot(mut t, root, pa, groups, sers, box, hand && inner, m) }
+}
+
+/// One entry of the key: a square or a line, and its name.
+fn Book.key(mut b: Book, mut t: vein.Fonts, s: str, f: Fil, thin: bool, l: Look, x: f64, y: f64, m: [f64; 6]) needs { std.sys.Fs } {
+    let k = l.size * 0.55
+    if !b.quiet { let o = if thin { oblong(x, y - 1.1, l.size * 1.2, 2.2) } else { oblong(x + l.size * 0.3, y - k / 2.0, k, k) }; b.pour_in(mut t, f, o, [x, y - k / 2.0, k, k], m, 1) }
+    let _ = b.label(mut t, s, l, 0, x + l.size * 1.4, y, m)
+}
+
+/// The colour of one slice, or of one bar where bars differ.
+fn Book.slice_fill(mut b: Book, a: At, i: u64, box: [f64; 4], m: [f64; 6]) -> Fil {
+    for p in b.d.kids(a) { if b.d.is(p, "dPt") && b.d.num(b.d.kid(p, "idx"), "val", -1.0) == i.to_f64() { if b.wash(b.d.kid(p, "spPr"), 0xFF000000, box, m) is .Some(f) { return f } } }
+    Fil { kind: 1, ink: b.series_ink(i), paint: 0, at: a }
+}
+
+fn Book.pies(mut b: Book, mut t: vein.Fonts, root: At, groups: Vec<Group>, sers: Vec<Ser>, box: [f64; 4], m: [f64; 6]) needs { std.sys.Fs } {
+    let g = groups[0]
+    let labelled = false
+    for i in 0..std.num.min(sers[0].vals.len(), 400) { if !b.caption(g.at, sers[0], i, 1.0).is_empty() { labelled = true } }
+    let r = std.f64.min(box[2] - box[0], box[3] - box[1]) / 2.0 * (if labelled && g.kind == PIE { 0.84 } else { 0.96 })
+    let (cx, cy) = ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
+    let hole = if g.kind == RING { r * vein.within64(b.d.num(b.d.kid(g.at, "holeSize"), "val", 50.0) / 100.0, 0.1, 0.9) } else { 0.0 }
+    let n = if g.kind == RING { sers.len() } else { 1 }
+    let from = b.d.num(b.d.kid(g.at, "firstSliceAng"), "val", 0.0)
+    let look = b.chart_look(root, b.d.kid(sers[0].at, "dLbls"), 10.0)
+    for k in 0..n {
+        let s = sers[k]
+        let total: f64 = 0.0
+        for v in s.vals { if v == v { total += std.f64.abs(v) } }
+        if total <= 0.0 { continue }
+        let (ro, ri) = (hole + (r - hole) * (k + 1).to_f64() / n.to_f64(), if g.kind == RING { hole + (r - hole) * k.to_f64() / n.to_f64() } else { 0.0 })
+        let a = from * 60000.0 - 5400000.0
+        let edge = b.d.sub(s.at, "spPr/ln")
+        for i in 0..s.vals.len() {
+            let v = if s.vals[i] == s.vals[i] { std.f64.abs(s.vals[i]) } else { 0.0 }
+            if v <= 0.0 { continue }
+            let by = v / total * TURN
+            let mid = rad(a + by / 2.0)
+            let out: f64 = b.d.num(b.d.kid(s.at, "explosion"), "val", 0.0)
+            let ln = edge
+            for p in b.d.kids(s.at) { if b.d.is(p, "dPt") && b.d.num(b.d.kid(p, "idx"), "val", -1.0) == i.to_f64() { out = b.d.num(b.d.kid(p, "explosion"), "val", out); let q = b.d.sub(p, "spPr/ln"); if q.some() { ln = q } } }
+            let (ox, oy) = (cx + std.f64.cos(mid) * ro * out / 100.0 * 0.5, cy + std.f64.sin(mid) * ro * out / 100.0 * 0.5)
+            if !b.quiet {
+                let p = Shape.new()
+                let (x, y) = (ox + ro * std.f64.cos(rad(a)), oy + ro * std.f64.sin(rad(a)))
+                p.go(x, y)
+                p.arc(mut x, mut y, ro, ro, a, by)
+                if ri > 0.0 { x = ox + ri * std.f64.cos(rad(a + by)); y = oy + ri * std.f64.sin(rad(a + by)); p.line(x, y); p.arc(mut x, mut y, ri, ri, a + by, -by) } else if by < TURN * 0.9999 { p.line(ox, oy) }
+                p.close()
+                let bx: [f64; 4] = [ox - ro, oy - ro, ro * 2.0, ro * 2.0]
+                let f = b.slice_fill(s.at, i, bx, m)
+                let q = Shape { ops: p.ops.clone(), pts: p.pts.clone() }
+                b.pour_in(mut t, f, q, bx, m, 1)
+                if ln.some() { if b.rim([ln], 0xFF000000, bx, m) is .Some(e) { b.draw_line(mut t, p, e, m) } }
+            }
+            let w = b.caption(g.at, s, i, total)
+            if !w.is_empty() {
+                let place = b.d.attr(b.d.kid(b.d.kid(s.at, "dLbls"), "dLblPos"), "val")
+                let far = place == "outEnd" || (place != "ctr" && place != "inEnd" && g.kind == PIE && (by < TURN * 0.06 || b.wide_of(mut t, w, look) > ro * 0.75))
+                let d = if g.kind == RING { (ro + ri) / 2.0 } else if far { ro + look.size * 0.9 } else if place == "inEnd" { ro * 0.8 } else { ro * 0.62 }
+                let side: u8 = if !far || std.f64.abs(std.f64.cos(mid)) < 0.25 { 1 } else if std.f64.cos(mid) > 0.0 { 0 } else { 2 }
+                let _ = b.label(mut t, w, look, side, ox + d * std.f64.cos(mid), oy + d * std.f64.sin(mid), m)
+            }
+            a += by
+        }
+    }
+}
+
+/// The lowest and highest that a group reaches, piled up or not.
+fn reach_in(g: Group, i: u64, sers: Vec<Ser>) -> (f64, f64) {
+    let (lo, hi): (f64, f64) = (1.0e300, -1.0e300)
+    if g.pile == 0 { for s in sers { if s.group == i { for v in s.vals { if v == v { lo = std.f64.min(lo, v); hi = std.f64.max(hi, v) } } } }; return (lo, hi) }
+    let n: u64 = 0
+    for s in sers { if s.group == i { n = std.num.max(n, s.vals.len()) } }
+    for k in 0..n {
+        let (up, dn): (f64, f64) = (0.0, 0.0)
+        for s in sers { if s.group == i && k < s.vals.len() { let v = s.vals[k]; if v > 0.0 { up += v } else if v < 0.0 { dn += v } } }
+        if g.pile == 2 { let a = up - dn; if a > 0.0 { up = up / a; dn = dn / a } }
+        lo = std.f64.min(lo, dn)
+        hi = std.f64.max(hi, up)
+    }
+    (lo, hi)
+}
+
+/// Charts with an upright and a level axis.
+fn Book.plot(mut b: Book, mut t: vein.Fonts, root: At, pa: At, groups: Vec<Group>, sers: Vec<Ser>, box: [f64; 4], exact: bool, m: [f64; 6]) needs { std.sys.Fs } {
+    let flat = groups[0].kind == BARS && groups[0].flat
+    let dots = groups[0].kind == DOTS
+    let (ca, va) = (groups[0].cat, groups[0].val)
+    let vb = NONE
+    for g in groups { if g.second { vb = g.val } }
+    // The scales.
+    let scales: Vec<Scale> = []
+    for side in [va, vb] {
+        let (lo, hi, zero): (f64, f64, bool) = (1.0e300, -1.0e300, false)
+        let part = false
+        for i in 0..groups.len() { if groups[i].second != (side.n == vb.n && vb.some() && side.n != va.n) { continue }; let q = reach_in(groups[i], i, sers); lo = std.f64.min(lo, q.0); hi = std.f64.max(hi, q.1); if groups[i].kind == BARS || groups[i].kind == AREAS { zero = true }; if groups[i].pile == 2 { part = true } }
+        let q = b.scale(side, lo, hi, zero, if flat { (box[2] - box[0]) * 0.6 } else { box[3] - box[1] })
+        if part { if b.d.num(b.d.sub(side, "scaling/max"), "val", NAN) != b.d.num(b.d.sub(side, "scaling/max"), "val", NAN) { q.hi = std.f64.min(q.hi, 1.0) } }
+        scales.push(q)
+    }
+    let n: u64 = 1
+    let cats: Vec<str> = []
+    for s in sers { n = std.num.max(n, s.vals.len()); if cats.len() < s.cats.len() { cats = s.cats.clone() } }
+    let xsc = scales[0]
+    if dots { let (lo, hi): (f64, f64) = (1.0e300, -1.0e300); for s in sers { for i in 0..s.vals.len() { let v = if i < s.xs.len() { s.xs[i] } else { (i + 1).to_f64() }; if v == v { lo = std.f64.min(lo, v); hi = std.f64.max(hi, v) } } }; xsc = b.scale(ca, lo, hi, false, box[2] - box[0]) }
+    let (cl, vl, wl) = (b.chart_look(root, ca, 10.0), b.chart_look(root, va, 10.0), b.chart_look(root, vb, 10.0))
+    let hide_c = b.d.yes(b.d.kid(ca, "delete"), "val", false) || b.d.attr(b.d.kid(ca, "tickLblPos"), "val") == "none"
+    let hide_v = b.d.yes(b.d.kid(va, "delete"), "val", false) || b.d.attr(b.d.kid(va, "tickLblPos"), "val") == "none"
+    let part = groups[0].pile == 2
+    let code_v = b.d.attr(b.d.kid(va, "numFmt"), "formatCode")
+    if part && !code_v.contains("%") { code_v = "0%" } else if b.d.yes(b.d.kid(va, "numFmt"), "sourceLinked", false) || code_v.is_empty() { let w = b.d.text(b.d.sub(sers[0].at, if dots { "yVal/numRef/numCache/formatCode" } else { "val/numRef/numCache/formatCode" })); if !w.is_empty() && !part { code_v = w } }
+    let code_w = b.d.attr(b.d.kid(vb, "numFmt"), "formatCode")
+    let code_c = b.d.attr(b.d.kid(ca, "numFmt"), "formatCode")
+    // Room for the numbers and names beside the axes.
+    let vals = b.ticks(scales[0], code_v)
+    let wals: Vec<(f64, str)> = if vb.some() { b.ticks(scales[1], code_w) } else { [] }
+    let xals: Vec<(f64, str)> = if dots { b.ticks(xsc, code_c) } else { [] }
+    let (vw, ww, cw): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for q in vals { vw = std.f64.max(vw, b.wide_of(mut t, q.1, vl)) }
+    for q in wals { ww = std.f64.max(ww, b.wide_of(mut t, q.1, wl)) }
+    for q in cats { cw = std.f64.max(cw, b.wide_of(mut t, q, cl)) }
+    let (x0, y0, x1, y1) = (box[0], box[1], box[2], box[3])
+    let (ct, vt) = (b.d.kid(ca, "title"), b.d.kid(va, "title"))
+    let slant = false
+    if !exact {
+        if flat {
+            if vt.some() { y1 -= vl.size * 1.6 }
+            if ct.some() { x0 += cl.size * 1.6 }
+            if !hide_v { y1 -= vl.size * 1.5 }
+            if !hide_c { x0 += std.f64.min(cw, (box[2] - box[0]) * 0.4) + 6.0 }
+            x1 -= vl.size
+            y0 += 2.0
+        } else {
+            if vt.some() { x0 += vl.size * 1.6 }
+            if ct.some() { y1 -= cl.size * 1.6 }
+            if !hide_v { x0 += vw + 6.0 }
+            if vb.some() && !b.d.yes(b.d.kid(vb, "delete"), "val", false) { x1 -= ww + 6.0 }
+            y0 += vl.size * 0.6
+            if !hide_c {
+                let band = (x1 - x0) / std.f64.max(n.to_f64(), 1.0)
+                let most: u64 = 1
+                if !dots && cw > band { for q in cats { let r = b.lines_of(mut t, q, cl, band * 0.96); most = std.num.max(most, r.0); if !r.1 || r.0 > 4 { slant = true } } }
+                y1 -= if slant { std.f64.min(cw * 0.72, (y1 - y0) * 0.4) + cl.size } else { cl.size * (0.4 + 1.2 * most.to_f64()) }
+            }
+        }
+    } else if !hide_c && !flat && !dots { let band = (x1 - x0) / std.f64.max(n.to_f64(), 1.0); if cw > band { for q in cats { let r = b.lines_of(mut t, q, cl, band * 0.96); if !r.1 || r.0 > 4 { slant = true } } } }
+    let (w, h) = (x1 - x0, y1 - y0)
+    if w < 4.0 || h < 4.0 { return }
+    let area: [f64; 4] = [x0, y0, w, h]
+    let grid = Rim { fil: Fil { kind: 1, ink: 0xFFBFBFBF, paint: 0, at: NONE }, w: 0.75, cap: 0, join: 1, dash: 0, head: [0, 1, 1], tail: [0, 1, 1] }
+    let band = (if flat { h } else { w }) / n.to_f64()
+    let cback = b.d.attr(b.d.sub(ca, "scaling/orientation"), "val") == "maxMin"
+    if !b.quiet {
+        if b.wash(b.d.kid(pa, "spPr"), 0xFFFFFFFF, area, m) is .Some(f) { b.pour_in(mut t, f, oblong(x0, y0, w, h), area, m, 1) }
+        for q in [(va, scales[0], flat), (ca, xsc, !flat)] {
+            let gl = b.d.kid(q.0, "majorGridlines")
+            if !gl.some() { continue }
+            let r = grid
+            let ln = b.d.sub(gl, "spPr/ln")
+            if ln.some() { r = b.rim([ln], 0xFF000000, area, m) ?? continue }
+            if q.0.n == ca.n && !dots { for i in 0..n + 1 { let v = i.to_f64() * band; let l = Shape.new(); if flat { l.go(x0, y0 + v); l.line(x1, y0 + v) } else { l.go(x0 + v, y0); l.line(x0 + v, y1) }; b.draw_line(mut t, l, r, m) }; continue }
+            for v in b.ticks(q.1, "") { let k = q.1.of(v.0); let l = Shape.new(); if q.2 { l.go(x0 + w * k, y0); l.line(x0 + w * k, y1) } else { l.go(x0, y1 - h * k); l.line(x1, y1 - h * k) }; b.draw_line(mut t, l, r, m) }
+        }
+    }
+    // Where the value axis is crossed.
+    // Bars, areas, lines and dots, in the order they are listed.
+    for gi in 0..groups.len() {
+        let g = groups[gi]
+        let sc = if g.second { scales[1] } else { scales[0] }
+        let zero = vein.within64(sc.of(if sc.lo > 0.0 { sc.lo } else if sc.hi < 0.0 { sc.hi } else { 0.0 }), 0.0, 1.0)
+        let mine: Vec<u64> = [i for i in 0..sers.len() if sers[i].group == gi]
+        let (up, dn): (Vec<f64>, Vec<f64>) = (Vec.filled(n, 0.0), Vec.filled(n, 0.0))
+        let sum: Vec<f64> = Vec.filled(n, 0.0)
+        for i in mine { for k in 0..sers[i].vals.len() { if sers[i].vals[k] == sers[i].vals[k] { sum[k] += std.f64.abs(sers[i].vals[k]) } } }
+        let gap = b.d.num(b.d.kid(g.at, "gapWidth"), "val", 150.0) / 100.0
+        let lap = b.d.num(b.d.kid(g.at, "overlap"), "val", if g.pile > 0 { 100.0 } else { 0.0 }) / 100.0
+        let across = if g.pile > 0 { 1.0 } else { std.num.max(mine.len(), 1).to_f64() }
+        let bw = band / (across - (across - 1.0) * lap + gap)
+        let vary = sers.len() == 1 && b.d.yes(b.d.kid(g.at, "varyColors"), "val", false)
+        let last: Vec<f64> = []
+        for j in 0..mine.len() {
+            let s = sers[mine[j]]
+            let look = b.chart_look(root, b.d.kid(s.at, "dLbls"), 10.0)
+            let pts: Vec<(f64, f64, u64)> = []
+            let foot: Vec<f64> = []
+            for k in 0..n {
+                let v = if k < s.vals.len() { s.vals[k] } else { NAN }
+                let base: f64 = 0.0
+                if g.pile > 0 {
+                    if v != v { v = 0.0 }
+                    if g.pile == 2 { v = if sum[k] > 0.0 { v / sum[k] } else { 0.0 } }
+                    if v >= 0.0 { base = up[k]; up[k] += v; v = up[k] } else { base = dn[k]; dn[k] += v; v = dn[k] }
+                }
+                if v != v { continue }
+                let kk = if cback { n - 1 - k } else { k }
+                let e = vein.within64(sc.of(v), -0.02, 1.02)
+                let f = if g.pile > 0 && base != 0.0 { vein.within64(sc.of(base), 0.0, 1.0) } else { zero }
+                if g.kind == BARS {
+                    let c0 = kk.to_f64() * band + bw * gap / 2.0 + (if g.pile > 0 { 0.0 } else { j.to_f64() * bw * (1.0 - lap) })
+                    e = vein.within64(e, 0.0, 1.0)
+                    let (lo, hi) = (std.f64.min(e, f), std.f64.max(e, f))
+                    let r: [f64; 4] = if flat { [x0 + w * lo, y1 - c0 - bw, w * (hi - lo), bw] } else { [x0 + c0, y1 - h * hi, bw, h * (hi - lo)] }
+                    if !b.quiet && r[2] > 0.0 && r[3] > 0.0 {
+                        let q = if vary { b.slice_fill(s.at, k, r, m) } else { let z = b.series_fill(s.at, s.idx, r, m); for p in b.d.kids(s.at) { if b.d.is(p, "dPt") && b.d.num(b.d.kid(p, "idx"), "val", -1.0) == k.to_f64() { if b.wash(b.d.kid(p, "spPr"), 0xFF000000, r, m) is .Some(y) { z = y } } }; z }
+                        b.pour_in(mut t, q, oblong(r[0], r[1], r[2], r[3]), r, m, 1)
+                        let ln = b.d.sub(s.at, "spPr/ln")
+                        if ln.some() { if b.rim([ln], 0xFF000000, r, m) is .Some(y) { b.draw_line(mut t, oblong(r[0], r[1], r[2], r[3]), y, m) } }
+                    }
+                    let cap = b.caption(g.at, s, k, sum[k])
+                    if !cap.is_empty() {
+                        let place = b.d.attr(b.d.kid(b.d.kid(s.at, "dLbls"), "dLblPos"), "val")
+                        let mid = place == "ctr" || (place.is_empty() && g.pile > 0)
+                        let neg = v < 0.0
+                        if flat { let (x, side): (f64, u8) = if mid { (r[0] + r[2] / 2.0, 1) } else if place == "inEnd" { (if neg { r[0] + 3.0 } else { r[0] + r[2] - 3.0 }, if neg { 0 } else { 2 }) } else if place == "inBase" { (r[0] + 3.0, 0) } else { (if neg { r[0] - 3.0 } else { r[0] + r[2] + 3.0 }, if neg { 2 } else { 0 }) }; let _ = b.label(mut t, cap, look, side, x, r[1] + r[3] / 2.0, m) } else { let y = if mid { r[1] + r[3] / 2.0 } else if place == "inEnd" { if neg { r[1] + r[3] - look.size * 0.7 } else { r[1] + look.size * 0.7 } } else if place == "inBase" { r[1] + r[3] - look.size * 0.7 } else if neg { r[1] + r[3] + look.size * 0.7 } else { r[1] - look.size * 0.7 }; let _ = b.label(mut t, cap, look, 1, r[0] + r[2] / 2.0, y, m) }
+                    }
+                } else {
+                    let edge = g.kind == AREAS && b.d.attr(b.d.kid(va, "crossBetween"), "val") != "between"
+                    let x = if g.kind == DOTS { x0 + w * xsc.of(if k < s.xs.len() { if s.xs[k] == s.xs[k] { s.xs[k] } else { (k + 1).to_f64() } } else { (k + 1).to_f64() }) } else if edge && n > 1 { x0 + w * kk.to_f64() / (n - 1).to_f64() } else { x0 + (kk.to_f64() + 0.5) * band }
+                    pts.push((x, y1 - h * e, k))
+                    foot.push(y1 - h * f)
+                }
+            }
+            if g.kind == BARS || pts.len() == 0 { continue }
+            if g.kind == AREAS && !b.quiet {
+                let p = Shape.new()
+                p.go(pts[0].0, pts[0].1)
+                for q in pts { p.line(q.0, q.1) }
+                for i in 0..pts.len() { let z = pts.len() - 1 - i; p.line(pts[z].0, if g.pile > 0 { foot[z] } else { y1 - h * zero }) }
+                p.close()
+                let q = b.series_fill(s.at, s.idx, area, m)
+                b.pour_in(mut t, q, p, area, m, 1)
+            }
+            if (g.kind == LINES || g.kind == DOTS) && !b.quiet {
+                let bare = g.kind == DOTS && b.d.attr(b.d.kid(g.at, "scatterStyle"), "val") == "lineMarker" && !b.d.sub(s.at, "spPr/ln").some() && false
+                if !bare && !b.d.is(g.at, "bubbleChart") { if b.series_line(s.at, s.idx, 2.25, m) is .Some(r) {
+                    let p = Shape.new()
+                    let smooth = b.d.yes(b.d.kid(s.at, "smooth"), "val", false) && pts.len() > 2
+                    let before: u64 = 0
+                    for i in 0..pts.len() {
+                        if i == 0 || (pts[i].2 != before + 1 && g.kind == LINES) { p.go(pts[i].0, pts[i].1) } else if smooth {
+                            let (a, c) = (pts[i - 1], pts[i])
+                            let z = if i > 1 { pts[i - 2] } else { a }
+                            let d = if i + 1 < pts.len() { pts[i + 1] } else { c }
+                            p.curve(a.0 + (c.0 - z.0) / 6.0, a.1 + (c.1 - z.1) / 6.0, c.0 - (d.0 - a.0) / 6.0, c.1 - (d.1 - a.1) / 6.0, c.0, c.1)
+                        } else { p.line(pts[i].0, pts[i].1) }
+                        before = pts[i].2
+                    }
+                    b.draw_line(mut t, p, r, m)
+                } }
+            }
+            let mk = b.d.kid(s.at, "marker")
+            let sym = b.d.attr(b.d.kid(mk, "symbol"), "val")
+            let auto = b.d.yes(b.d.kid(g.at, "marker"), "val", false) || g.kind == DOTS
+            let sizes: Vec<f64> = if b.d.is(g.at, "bubbleChart") { let (_, z) = b.cached(b.d.kid(s.at, "bubbleSize")); z } else { [] }
+            let big: f64 = 0.0
+            for z in sizes { if z == z { big = std.f64.max(big, z) } }
+            for q in pts {
+                if (g.kind == LINES || g.kind == DOTS) && !b.quiet && sym != "none" && (!sym.is_empty() || auto) {
+                    let z = b.d.num(b.d.kid(mk, "size"), "val", 5.0) / 2.0 + 0.5
+                    if big > 0.0 && q.2 < sizes.len() { z = std.f64.min(w, h) * 0.125 * std.f64.sqrt(std.f64.max(sizes[q.2], 0.0) / big) }
+                    let kind = if sym.is_empty() || sym == "auto" { if big > 0.0 { "circle" } else { match s.idx % 5 { 0 => "diamond", 1 => "square", 2 => "triangle", 3 => "x", _ => "circle" } } } else { sym.clone() }
+                    let f = b.series_fill(if big > 0.0 { s.at } else { mk }, s.idx, [q.0 - z, q.1 - z, 2.0 * z, 2.0 * z], m)
+                    b.mark(mut t, kind, q.0, q.1, z, f, m)
+                }
+                let cap = b.caption(g.at, s, q.2, sum[q.2])
+                if !cap.is_empty() { let _ = b.label(mut t, cap, look, 1, q.0, if g.kind == AREAS { (q.1 + y1) / 2.0 } else if b.d.attr(b.d.kid(b.d.kid(s.at, "dLbls"), "dLblPos"), "val") == "b" { q.1 + look.size } else { q.1 - look.size }, m) }
+            }
+            let _ = last
+        }
+    }
+    // The axes over them.
+    let z = vein.within64(scales[0].of(if scales[0].lo > 0.0 { scales[0].lo } else if scales[0].hi < 0.0 { scales[0].hi } else { 0.0 }), 0.0, 1.0)
+    let low_ = b.d.attr(b.d.kid(ca, "tickLblPos"), "val") == "low"
+    if !b.quiet {
+        for q in [(ca, 0u8), (va, 1u8), (vb, 2u8)] {
+            if !q.0.some() || b.d.yes(b.d.kid(q.0, "delete"), "val", false) { continue }
+            let ln = b.d.sub(q.0, "spPr/ln")
+            let r = grid
+            r.fil.ink = 0xFF868686
+            if ln.some() { r = b.rim([ln], 0xFF000000, area, m) ?? continue }
+            let l = Shape.new()
+            if (q.1 == 0) != flat { l.go(x0, if flat { y1 } else { y1 - h * (if dots { 0.0 } else { z }) }); l.line(x1, if flat { y1 } else { y1 - h * (if dots { 0.0 } else { z }) }) } else { let x = if q.1 == 2 { x1 } else if flat { x0 + w * z } else { x0 }; l.go(x, y0); l.line(x, y1) }
+            b.draw_line(mut t, l, r, m)
+        }
+    }
+    if !hide_v { for q in vals { let k = scales[0].of(q.0); if k < -0.001 || k > 1.001 { continue }; let _ = if flat { b.label(mut t, q.1, vl, 1, x0 + w * k, y1 + vl.size * 0.85, m) } else { b.label(mut t, q.1, vl, 2, x0 - 5.0, y1 - h * k, m) } } }
+    if vb.some() && !b.d.yes(b.d.kid(vb, "delete"), "val", false) { for q in wals { let _ = b.label(mut t, q.1, wl, 0, x1 + 5.0, y1 - h * scales[1].of(q.0), m) } }
+    if dots && !hide_c { for q in xals { let k = xsc.of(q.0); if k >= -0.001 && k <= 1.001 { let _ = b.label(mut t, q.1, cl, 1, x0 + w * k, y1 + cl.size * 0.85, m) } } }
+    if !dots && !hide_c {
+        let foot = if flat { x0 + w * (if low_ { 0.0 } else { z }) } else { y1 - h * (if low_ { 0.0 } else { z }) }
+        let every: u64 = std.num.max(b.d.num(b.d.kid(ca, "tickLblSkip"), "val", 0.0).to_u64(), std.num.max(std.f64.ceil(cl.size * (if slant || flat { 1.15 } else { 1.0 }) / std.f64.max(if slant || flat { band } else { band * 1000.0 }, 0.01)).to_u64(), 1))
+        for i in 0..cats.len() {
+            if i % every != 0 || cats[i].is_empty() { continue }
+            let c = ((if cback { n - 1 - i } else { i }).to_f64() + 0.5) * band
+            if groups[0].kind == AREAS && b.d.attr(b.d.kid(va, "crossBetween"), "val") != "between" && n > 1 && !flat { c = i.to_f64() / (n - 1).to_f64() * w }
+            if flat { let _ = b.label(mut t, cats[i], cl, 2, foot - 5.0, y1 - c, m) } else if slant {
+                let k = std.f64.sqrt(0.5)
+                let _ = b.label(mut t, cats[i], cl, 2, 0.0, 0.0, times6([k, -k, k, k, x0 + c + cl.size * 0.3, foot + cl.size * 0.7], m))
+            } else if b.wide_of(mut t, cats[i], cl) > band {
+                let _ = b.block(mut t, cats[i], cl, x0 + c - band / 2.0, foot + cl.size * 0.3, band, m)
+            } else { let _ = b.label(mut t, cats[i], cl, 1, x0 + c, foot + cl.size * 0.85, m) }
+        }
+    }
+    // Names of the axes.
+    for q in [(ct, cl, !flat), (vt, vl, flat)] {
+        if !q.0.some() { continue }
+        let l = q.1
+        l.bold = true
+        let w_: str = ""
+        for p in b.d.kids(b.d.sub(q.0, "tx/rich")) { if b.d.is(p, "p") { let r = b.d.sub(p, "pPr/defRPr"); b.look_on(mut l, r, 0xFF000000); b.look_on(mut l, b.d.sub(p, "r/rPr"), 0xFF000000); if !w_.is_empty() { w_.push(" ") }; w_.push(b.line_of(p, 0)) } }
+        if q.2 { let _ = b.label(mut t, w_, l, 1, x0 + w / 2.0, if exact { y1 + l.size * 2.4 } else { box[3] - l.size * 0.6 }, m) } else { let x = if exact { x0 - vw - l.size * 1.4 } else { box[0] + l.size * 0.6 }; let _ = b.label(mut t, w_, l, 1, 0.0, 0.0, times6([0.0, -1.0, 1.0, 0.0, x, y0 + h / 2.0], m)) }
+    }
+}
+
+fn Book.ticks(b: Book, s: Scale, code: str) -> Vec<(f64, str)> {
+    let o: Vec<(f64, str)> = []
+    if s.log { let v = s.lo; while v <= s.hi * 1.0001 && o.len() < 40 { o.push((v, shaped(v, code))); v = v * 10.0 }; return o }
+    let n = std.f64.floor((s.hi - s.lo) / s.step + 1.0e-6).to_u64()
+    for i in 0..n + 1 { let v = s.lo + s.step * i.to_f64(); if std.f64.abs(v) < s.step * 1.0e-9 { v = 0.0 }; o.push((v, shaped(v, code))) }
+    let _ = b
+    o
+}
+
+/// A dot on a line.
+fn Book.mark(mut b: Book, mut t: vein.Fonts, kind: str, x: f64, y: f64, r: f64, f: Fil, m: [f64; 6]) needs { std.sys.Fs } {
+    let p = Shape.new()
+    match kind {
+        "circle" | "dot" => { let (a, c) = (x + r, y); p.go(a, c); p.arc(mut a, mut c, r, r, 0.0, TURN); p.close() },
+        "square" => p = oblong(x - r * 0.9, y - r * 0.9, r * 1.8, r * 1.8),
+        "triangle" => { p.go(x, y - r); p.line(x + r, y + r * 0.8); p.line(x - r, y + r * 0.8); p.close() },
+        "diamond" => { p.go(x, y - r * 1.2); p.line(x + r * 1.2, y); p.line(x, y + r * 1.2); p.line(x - r * 1.2, y); p.close() },
+        "dash" => p = oblong(x - r, y - r * 0.25, r * 2.0, r * 0.5),
+        _ => {
+            let c = if f.kind == 1 { f.ink } else { 0xFF404040 }
+            if kind == "plus" || kind == "star" { p.go(x - r, y); p.line(x + r, y); p.go(x, y - r); p.line(x, y + r) }
+            if kind != "plus" { p.go(x - r, y - r); p.line(x + r, y + r); p.go(x + r, y - r); p.line(x - r, y + r) }
+            b.draw_line(mut t, p, Rim { fil: Fil { kind: 1, ink: c, paint: 0, at: NONE }, w: 1.25, cap: 1, join: 1, dash: 0, head: [0, 1, 1], tail: [0, 1, 1] }, m)
+            return
+        },
+    }
+    b.pour_in(mut t, f, p, [x - r, y - r, 2.0 * r, 2.0 * r], m, 1)
+}
+
+/// A radar chart.
+fn Book.web(mut b: Book, mut t: vein.Fonts, root: At, g: Group, sers: Vec<Ser>, box: [f64; 4], m: [f64; 6]) needs { std.sys.Fs } {
+    let n: u64 = 0
+    let cats: Vec<str> = []
+    for s in sers { n = std.num.max(n, s.vals.len()); if s.cats.len() > cats.len() { cats = s.cats.clone() } }
+    if n < 3 { return }
+    let (lo, hi) = reach_in(g, 0, sers)
+    let l = b.chart_look(root, g.cat, 10.0)
+    let vl = b.chart_look(root, g.val, 10.0)
+    let r = std.f64.min(box[2] - box[0], box[3] - box[1]) / 2.0 - l.size * 1.8
+    if r < 4.0 { return }
+    let (cx, cy) = ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
+    let sc = b.scale(g.val, lo, hi, false, r)
+    let grid = Rim { fil: Fil { kind: 1, ink: 0xFFBFBFBF, paint: 0, at: NONE }, w: 0.75, cap: 0, join: 1, dash: 0, head: [0, 1, 1], tail: [0, 1, 1] }
+    let step = 2.0 * std.f64.PI / n.to_f64()
+    let tk = b.ticks(sc, b.d.attr(b.d.kid(g.val, "numFmt"), "formatCode"))
+    if !b.quiet {
+        for v in tk { let p = Shape.new(); for i in 0..n { let (x, y) = (cx + std.f64.sin(i.to_f64() * step) * r * sc.of(v.0), cy - std.f64.cos(i.to_f64() * step) * r * sc.of(v.0)); if i == 0 { p.go(x, y) } else { p.line(x, y) } }; p.close(); b.draw_line(mut t, p, grid, m) }
+        for i in 0..n { let p = Shape.new(); p.go(cx, cy); p.line(cx + std.f64.sin(i.to_f64() * step) * r, cy - std.f64.cos(i.to_f64() * step) * r); b.draw_line(mut t, p, grid, m) }
+        for s in sers {
+            let p = Shape.new()
+            for i in 0..n { let v = if i < s.vals.len() { s.vals[i] } else { sc.lo }; let k = vein.within64(sc.of(if v == v { v } else { sc.lo }), 0.0, 1.0); let (x, y) = (cx + std.f64.sin(i.to_f64() * step) * r * k, cy - std.f64.cos(i.to_f64() * step) * r * k); if i == 0 { p.go(x, y) } else { p.line(x, y) } }
+            p.close()
+            if b.d.attr(b.d.kid(g.at, "radarStyle"), "val") == "filled" { let f = b.series_fill(s.at, s.idx, box, m); b.pour_in(mut t, f, p, box, m, 1) } else if b.series_line(s.at, s.idx, 2.25, m) is .Some(q) { b.draw_line(mut t, p, q, m) }
+        }
+    }
+    for i in 0..std.num.min(n, cats.len()) { let a = i.to_f64() * step; let sx = std.f64.sin(a); let _ = b.label(mut t, cats[i], l, if std.f64.abs(sx) < 0.1 { 1 } else if sx > 0.0 { 0 } else { 2 }, cx + sx * (r + 4.0), cy - std.f64.cos(a) * (r + l.size * 0.8), m) }
+    for v in tk { let _ = b.label(mut t, v.1, vl, 2, cx - 3.0, cy - r * sc.of(v.0), m) }
+}
+
+test "numbers on axes" {
+    assert shaped(1234567.0, "#,##0") == "1,234,567" && shaped(0.256, "0.0%") == "25.6%" && shaped(-3.5, "General") == "-3.5" && brief(12.0) == "12" && brief(0.1250) == "0.125"
+    assert day_of(39448.0, "m/d/yyyy") == "1/1/2008" && round_step(93.0, 8.0) == 20.0
+}

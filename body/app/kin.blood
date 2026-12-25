@@ -1,0 +1,394 @@
+/// Other servers of tools (MCP) that a model may use here, any number of them, and the question
+/// whether it may. Each is an address, a name, and perhaps a key, which is kept apart from the rest.
+namespace atrium.ai
+
+/// A server as the person set it up.
+pub struct Kin { id: str, name: str, url: str, on: bool, proxy: bool }
+
+/// The older way MCP servers speak: a line that stays open brings all answers, and questions go to
+/// an address it names first.
+struct Tube { fetch: u64, ev: atrium.http.Events, post: str }
+
+/// What is known of a server since the app was started.
+pub struct Friend { id: str, far: atrium.mcp.Far, fetch: u64, head: Option<atrium.http.Head>, got: Vec<u8>, since: f64, tube: Option<Tube>, old: bool }
+
+pub fn kins(a: atrium.app.App) -> Vec<Kin> {
+    let o: Vec<Kin> = []
+    let v = atrium.mcp.read(std.bytes.of_str(atrium.app.pref(a, "ai_servers"))) ?? std.json.Value.Null
+    for x in atrium.mcp.items(v) { o.push(Kin { id: atrium.mcp.text(x, "id"), name: atrium.mcp.text(x, "name"), url: atrium.mcp.text(x, "url"), on: atrium.mcp.under(x, "on").as_bool() ?? true, proxy: atrium.mcp.under(x, "proxy").as_bool() ?? false }) }
+    o
+}
+
+fn keep_kins(mut b: atrium.body.Body, v: Vec<Kin>) {
+    let o: str = "["
+    for i in 0..v.len() { let k = v[i]; if i > 0 { o.push(",") }; o.push("{\"id\":${atrium.mcp.q(k.id)},\"name\":${atrium.mcp.q(k.name)},\"url\":${atrium.mcp.q(k.url)},\"on\":${k.on},\"proxy\":${k.proxy}}") }
+    o.push("]")
+    atrium.app.set_pref(mut b.app, "ai_servers", if v.len() == 0 { "" } else { o })
+    b.dirty = true
+}
+
+/// The one address there was room for before becomes the first of the servers. It was trusted then.
+fn move_in(mut b: atrium.body.Body) {
+    let p = atrium.app.pref(b.app, "ai_pdf").trim().clone()
+    if p.is_empty() { return }
+    atrium.app.set_pref(mut b.app, "ai_pdf", "")
+    let v = kins(b.app)
+    if v.find_index({ k => k.url == p }) is .Some(_) { return }
+    v.push(Kin { id: "pdf", name: "PDF tools", url: p, on: true, proxy: false })
+    keep_kins(mut b, v)
+    allow(mut b, "pdf/*")
+}
+
+pub fn add_kin(mut b: atrium.body.Body, name: str, url: str, proxy: bool) -> str {
+    let v = kins(b.app)
+    let n: u64 = 1
+    while v.find_index({ k => k.id == "s$n" }) is .Some(_) || !key(b, "srv-s$n").is_empty() { n += 1 }
+    let id = "s$n"
+    v.push(Kin { id: id.clone(), name: name.trim().clone(), url: url.trim().clone(), on: true, proxy })
+    keep_kins(mut b, v)
+    befriend(mut b, true)
+    id
+}
+
+pub fn change_kin(mut b: atrium.body.Body, id: str, k: str, val: str) {
+    let v = kins(b.app)
+    let .Some(i) = v.find_index({ x => x.id == id }) else { return }
+    match k { "name" => v[i].name = val.trim().clone(), "url" => v[i].url = val.trim().clone(), "on" => v[i].on = val == "on", "proxy" => v[i].proxy = val == "on", _ => () }
+    keep_kins(mut b, v)
+    if k != "name" { part(mut b, id); befriend(mut b, true) }
+}
+
+pub fn drop_kin(mut b: atrium.body.Body, id: str) {
+    part(mut b, id)
+    let v = kins(b.app)
+    v.retain { x => x.id != id }
+    keep_kins(mut b, v)
+    for k in ["ai_free", "ai_off"] { let left = [l.clone() for l in atrium.app.pref(b.app, k).split("\n") if !l.starts_with("$id/") && !l.is_empty()]; atrium.app.set_pref(mut b.app, k, std.text.join(left, "\n")) }
+    if id != "pdf" { let _ = b.ai.keys.remove("srv-$id"); b.asks.push(atrium.app.Fx { name: "secret", args: ["srv-$id", ""] }) }
+}
+
+/// Lets go of the line to a server.
+fn part(mut b: atrium.body.Body, id: str) {
+    let .Some(i) = b.ai.friends.find_index({ f => f.id == id }) else { return }
+    let (a, t) = (b.ai.friends[i].fetch, if b.ai.friends[i].tube is .Some(t) { t.fetch } else { 0 })
+    if a != 0 { b.wire.drop(a) }
+    if t != 0 { b.wire.drop(t) }
+    b.ai.friends.retain { f => f.id != id }
+}
+
+fn part_all(mut b: atrium.body.Body) { while b.ai.friends.len() > 0 { let id = b.ai.friends[0].id.clone(); part(mut b, id) } }
+
+// ── Getting to know each other ──────────────────────────────────────────────────────────────
+
+/// A key is a token alone, or whole headers: `Name: value`, more of them after a semicolon.
+fn heads_of(secret: str) -> Vec<(str, str)> {
+    let s = secret.trim()
+    if s.is_empty() { return [] }
+    if atrium.http.spot(s, ": ") is .None { return [("Authorization", if std.text.lower(s).starts_with("bearer ") || std.text.lower(s).starts_with("basic ") { s.clone() } else { "Bearer $s" })] }
+    let o: Vec<(str, str)> = []
+    for p in s.replace("\n", ";").split(";") { if atrium.http.spot(p, ":") is .Some(i) { let n = p[0..i].trim(); let v = p[i + 1..p.len()].trim(); if !n.is_empty() && !v.is_empty() { o.push((n.clone(), v.clone())) } } }
+    o
+}
+
+fn secret_of(b: atrium.body.Body, id: str) -> str { key(b, if id == "pdf" { "pdf" } else { "srv-$id" }) }
+
+/// Begins to get to know every server that is switched on and not known yet.
+pub fn befriend(mut b: atrium.body.Body, again: bool) {
+    if !on(b.app) { return }
+    move_in(mut b)
+    for k in kins(b.app) {
+        if !k.on || k.url.is_empty() { continue }
+        if b.ai.friends.find_index({ f => f.id == k.id }) is .Some(i) {
+            // One that stumbled is asked again, though not all the time.
+            if !(b.ai.friends[i].far.stage is .Lost(_)) || !again || b.app.now - b.ai.friends[i].since < 3000.0 { continue }
+            part(mut b, k.id)
+        }
+        let to = if atrium.http.url(k.url) is .Some(u) { if u.path == "/" { "${if u.tls { "https" } else { "http" }}://${u.at()}/mcp" } else { u.text() } } else { k.url.clone() }
+        b.ai.friends.push(Friend { id: k.id.clone(), far: atrium.mcp.Far.new(to, ""), fetch: 0, head: .None, got: [], since: b.app.now, tube: .None, old: false })
+    }
+}
+
+/// Where a question to a server goes, and with which headers: straight there, or through
+/// llama-server, which can reach what only its own computer can.
+fn way(b: atrium.body.Body, id: str, link: str, heads0: Vec<(str, str)>) -> (Option<atrium.http.Url>, Vec<(str, str)>) {
+    let h = heads0.clone()
+    for x in heads_of(secret_of(b, id)) { h.push(x.clone()) }
+    let v = kins(b.app)
+    let by = if v.find_index({ k => k.id == id }) is .Some(i) { v[i].proxy } else { false }
+    if !by || is_far(b.app) || base(b.app).is_empty() { return (atrium.http.url(link), h) }
+    let o: Vec<(str, str)> = []
+    for x in h { if x.0 == "Content-Type" || x.0 == "Accept" { o.push(x.clone()) } else { o.push(("x-llama-server-proxy-header-${x.0}", x.1.clone())) } }
+    let k = key(b, "open")
+    if !k.is_empty() { o.push(("Authorization", "Bearer $k")) }
+    (atrium.http.url("${base(b.app)}/cors-proxy?url=${atrium.txt.percent(link)}"), o)
+}
+
+fn meet(mut b: atrium.body.Body) {
+    for i in 0..b.ai.friends.len() {
+        let f = b.ai.friends[i].clone()
+        if f.fetch != 0 || f.far.stage is .Ready | .Lost(_) { continue }
+        if f.old && f.tube is .None {
+            // The older way begins with a line that stays open.
+            let (u, h) = way(b, f.id, f.far.url, [("Accept", "text/event-stream")])
+            let .Some(to) = u else { continue }
+            let now = b.app.now
+            let n = b.wire.fetch(now, "GET", to, h, [], 1u64 << 40)
+            b.ai.friends[i].tube = .Some(Tube { fetch: n, ev: atrium.http.Events.new(), post: "" })
+            continue
+        }
+        if f.old { if f.tube is .Some(t) { if t.post.is_empty() || f.far.waits > 0 { continue } } }
+        let .Some(a) = f.far.step(atrium.app.VERSION) else { continue }
+        let link = if f.tube is .Some(t) { t.post.clone() } else { f.far.url.clone() }
+        let (u, h) = way(b, f.id, link, a.heads)
+        let .Some(to) = u else { f.far.stage = .Lost("\"${f.far.url}\" isn't an address."); b.ai.friends[i] = f; continue }
+        let now = b.app.now
+        f.fetch = b.wire.fetch(now, "POST", to, h, std.slice.to_vec(std.bytes.of_str(a.body)), 16_000_000)
+        f.head = .None
+        f.got = []
+        if f.tube is .Some(_) && !(f.far.stage is .Note) { f.far.waits = 1 }
+        b.ai.friends[i] = f
+    }
+}
+
+fn friend_news(mut b: atrium.body.Body, i: u64, id: u64, n: atrium.wire.News) {
+    let f = b.ai.friends[i].clone()
+    if f.tube is .Some(t) { if t.fetch == id { tube_news(mut b, i, n); return } }
+    match n {
+        .Head(h) => f.head = .Some(h.clone()),
+        .Bytes(x) => f.got.push_bytes(x),
+        .Failed(why) => { f.fetch = 0; f.far.stage = .Lost(why.clone()); f.since = b.app.now; b.dirty = true },
+        .Done => {
+            f.fetch = 0
+            let h = f.head ?? atrium.http.Head { first: "", heads: [] }
+            let g = std.mem.replace(mut f.got, Vec.new<u8>())
+            let st = h.status()
+            b.dirty = true
+            if f.tube is .Some(_) {
+                // The answer itself comes through the open line.
+                if st >= 400 { f.far.stage = .Lost("The server answered with error $st."); f.since = b.app.now } else if f.far.stage is .Note { f.far.heard(200, h, g) }
+            } else if f.far.stage is .Greet && (st == 404 || st == 405 || st == 400 || st == 406) && !f.old { f.old = true; f.far.stage = .Idle } else { f.far.heard(st, h, g); if f.far.stage is .Lost(_) { f.since = b.app.now } }
+        },
+    }
+    // A stream that stays open after its answer isn't waited for.
+    if f.fetch != 0 && f.got.len() > 0 && f.tube is .None { if f.head is .Some(h) { if h.get("content-type").contains("event-stream") && atrium.mcp.message(h, f.got, f.far.next - 1) is .Some(_) { let x = f.fetch; f.fetch = 0; b.wire.drop(x); let g = std.mem.replace(mut f.got, Vec.new<u8>()); let h2 = h.clone(); f.far.heard(200, h2, g); b.dirty = true } } }
+    b.ai.friends[i] = f
+}
+
+/// News on the line that stays open: the address for questions first, then all the answers.
+fn tube_news(mut b: atrium.body.Body, i: u64, n: atrium.wire.News) {
+    let f = b.ai.friends[i].clone()
+    let .Some(t0) = f.tube else { return }
+    let t = t0.clone()
+    b.dirty = true
+    match n {
+        .Head(h) => if h.status() != 200 || !h.get("content-type").contains("event-stream") { b.wire.drop(t.fetch); f.tube = .None; f.far.stage = .Lost(match h.status() { 401 | 403 => "The server wants a key, or another one.", _ => "There is no MCP server at that address. It usually ends in /mcp or /sse." }); f.since = b.app.now; b.ai.friends[i] = f; return },
+        .Bytes(x) => {
+            for e in t.ev.feed(x) {
+                if e.0 == "endpoint" {
+                    if atrium.http.url(f.far.url) is .Some(u) { if u.to(e.1.trim()) is .Some(p) { t.post = p.text() } }
+                    continue
+                }
+                let .Some(v) = atrium.mcp.read(std.bytes.of_str(e.1)) else { continue }
+                let num = atrium.mcp.under(v, "id").as_u64() ?? 0
+                if num == 0 { continue }
+                let plain = atrium.http.Head { first: "HTTP/1.1 200 OK", heads: [("Content-Type", "application/json")] }
+                if num == f.far.next - 1 && f.far.stage is .Greet | .List { f.far.waits = 0; f.far.heard(200, plain, std.slice.to_vec(std.bytes.of_str(e.1))); continue }
+                for c in 0..b.ai.chats.len() { for w in 0..b.ai.chats[c].waits.len() { let q = b.ai.chats[c].waits[w]; if q.of == f.id && q.ask == num && !q.done { let (p, bad) = atrium.mcp.pieces(v); b.ai.chats[c].waits[w].pieces = p; b.ai.chats[c].waits[w].bad = bad; b.ai.chats[c].waits[w].done = true; b.ai.chats[c].rev += 1 } } }
+            }
+            f.tube = .Some(t)
+        },
+        .Done | .Failed(_) => { f.tube = .None; f.far.waits = 0; f.far.stage = .Lost("The server hung up."); f.since = b.app.now },
+    }
+    b.ai.friends[i] = f
+}
+
+// ── Their tools ─────────────────────────────────────────────────────────────────────────────
+
+/// A tool a model may use here that isn't Atrium's own: the name it gets, the one its server
+/// knows, and whose it is. "llama" stands for the tools llama-server brings itself.
+pub struct Lent { tool: atrium.mcp.Tool, real: str, of: str }
+
+pub fn kin_name(b: atrium.body.Body, id: str) -> str {
+    if id == "llama" { return "llama-server" }
+    if id.is_empty() { return "Atrium" }
+    for k in kins(b.app) { if k.id == id {
+        if !k.name.is_empty() { return k.name.clone() }
+        if b.ai.friends.find_index({ f => f.id == id }) is .Some(i) { if !b.ai.friends[i].far.name.is_empty() { return b.ai.friends[i].far.name.clone() } }
+        return if atrium.http.url(k.url) is .Some(u) { u.at() } else { k.url.clone() }
+    } }
+    id.clone()
+}
+
+fn listed_in(a: atrium.app.App, k: str, what: str) -> bool { atrium.app.pref(a, k).split("\n").find_index({ l => l == what }) is .Some(_) }
+
+/// Whether a tool is switched on. All are until one is switched off.
+pub fn tool_on(a: atrium.app.App, of: str, name: str) -> bool { !listed_in(a, "ai_off", "$of/$name") }
+
+pub fn switch_tool(mut b: atrium.body.Body, of: str, name: str) {
+    let me = "$of/$name"
+    let v = [l.clone() for l in atrium.app.pref(b.app, "ai_off").split("\n") if !l.is_empty()]
+    if v.contains(me) { v.retain { l => l != me } } else { v.push(me) }
+    atrium.app.set_pref(mut b.app, "ai_off", std.text.join(v, "\n"))
+    b.ai.gate.tools = tools(b)
+    b.dirty = true
+}
+
+/// Everything that is lent, by the names models get. A name that is taken gets a mark.
+fn lent(b: atrium.body.Body) -> Vec<Lent> {
+    let o: Vec<Lent> = []
+    let taken: Vec<str> = [t.name.clone() for t in mine(b, true, true)]
+    let press = press_here(b)
+    if !is_far(b.app) { for t in b.ai.house { if tool_on(b.app, "llama", t.name) && !taken.contains(t.name) { taken.push(t.name.clone()); o.push(Lent { tool: t.clone(), real: t.name.clone(), of: "llama" }) } } }
+    for f in b.ai.friends {
+        if !(f.far.stage is .Ready) { continue }
+        for t in f.far.tools {
+            if !tool_on(b.app, f.id, t.name) || (press && (t.name == "create_pdf" || t.name == "pdf_markup_help" || t.name == "fetch_image" || t.name == "inspect_image")) { continue }
+            let n = if taken.contains(t.name) { "${f.id}_${t.name}" } else { t.name.clone() }
+            taken.push(n.clone())
+            o.push(Lent { tool: atrium.mcp.Tool { name: n, ..t.clone() }, real: t.name.clone(), of: f.id.clone() })
+        }
+    }
+    o
+}
+
+/// Whether PDFs are made here. Another server does it when the person wants that and it is there.
+pub fn press_here(b: atrium.body.Body) -> bool {
+    if atrium.app.pref(b.app, "ai_write") != "on" || !tool_on(b.app, "", "make_pdf") { return false }
+    atrium.app.pref(b.app, "ai_press") != "far" || !offers(b, "create_pdf")
+}
+
+/// Whether one of the other servers has such a tool, and may use it.
+fn offers(b: atrium.body.Body, name: str) -> bool {
+    for f in b.ai.friends { if f.far.stage is .Ready && tool_on(b.app, f.id, name) && f.far.tools.find_index({ t => t.name == name }) is .Some(_) { return true } }
+    false
+}
+
+/// Atrium's own tools as they are given out now. In talks here, what another server does better,
+/// or was chosen for, isn't offered twice.
+fn mine(b: atrium.body.Body, see: bool, here: bool) -> Vec<atrium.mcp.Tool> {
+    let press = press_here(b)
+    let search = offers(b, "search_images")
+    let o: Vec<atrium.mcp.Tool> = []
+    for t in atrium.tools.list(atrium.app.pref(b.app, "ai_write") == "on", see) {
+        if !tool_on(b.app, "", t.name) { continue }
+        if !here { o.push(t.clone()); continue }
+        if (t.name == "make_pdf" || t.name == "fetch_picture") && !press { continue }
+        if t.name == "find_pictures" && (!press || search) { continue }
+        o.push(t.clone())
+    }
+    o
+}
+
+/// Fetching from a place nobody named before could tell it something. The person is asked first.
+fn stranger(b: atrium.body.Body, tool: str, of: str, args: str) -> bool {
+    if (tool != "fetch_picture" && tool != "fetch_image") || !of.is_empty() || atrium.app.pref(b.app, "ai_ask") == "free" || listed_in(b.app, "ai_free", "/fetch_picture") { return false }
+    let v = atrium.mcp.read(std.bytes.of_str(args)) ?? std.json.Value.Null
+    let link = atrium.mcp.text(v, "image_url")
+    if link.is_empty() { link = atrium.mcp.text(v, "url") }
+    !atrium.tools.known_place(b.app, link.trim())
+}
+
+/// Address of the server that makes PDFs, or of the first one there is.
+pub fn maker(b: atrium.body.Body) -> str {
+    for f in b.ai.friends { if f.far.tools.find_index({ t => t.name == "create_pdf" }) is .Some(_) { return f.far.url.clone() } }
+    for k in kins(b.app) { if k.on { return k.url.clone() } }
+    ""
+}
+
+/// The other computers that are spoken with. What one of them calls its own address is one of these.
+pub fn far_homes(b: atrium.body.Body) -> Vec<str> {
+    let o: Vec<str> = []
+    let m = maker(b)
+    if atrium.http.url(m) is .Some(u) { o.push(u.host.clone()) }
+    for k in kins(b.app) { if atrium.http.url(k.url) is .Some(u) { if !o.contains(u.host) { o.push(u.host.clone()) } } }
+    if !is_far(b.app) { if atrium.http.url(base(b.app)) is .Some(u) { if !o.contains(u.host) { o.push(u.host.clone()) } } }
+    o
+}
+
+// ── May it? ─────────────────────────────────────────────────────────────────────────────────
+
+/// How a model asks before it uses a tool: "auto" unless it was allowed for good, "ask" always, or
+/// "free" never.
+pub fn asks_first(a: atrium.app.App, of: str, name: str) -> bool {
+    match atrium.app.pref(a, "ai_ask") {
+        "free" => false,
+        "ask" => true,
+        _ => !of.is_empty() && !listed_in(a, "ai_free", "$of/$name") && !listed_in(a, "ai_free", "$of/*"),
+    }
+}
+
+pub fn allow(mut b: atrium.body.Body, what: str) {
+    if listed_in(b.app, "ai_free", what) { return }
+    let s = atrium.app.pref(b.app, "ai_free")
+    atrium.app.set_pref(mut b.app, "ai_free", if s.is_empty() { what.clone() } else { "$s\n$what" })
+}
+
+/// Sends a call to the server the tool belongs to.
+fn call_far(mut b: atrium.body.Body, mut w: Wait) {
+    let now = b.app.now
+    w.gate = 0
+    if w.of == "llama" {
+        let .Some(u) = atrium.http.url("${base(b.app)}/tools") else { w.done = true; w.bad = true; return }
+        let h = heads(b)
+        w.fetch = b.wire.fetch(now, "POST", u, h, std.slice.to_vec(std.bytes.of_str("{\"tool\":${atrium.mcp.q(w.real)},\"params\":${if w.args.trim().is_empty() { "{}" } else { w.args }}}")), 64_000_000)
+        return
+    }
+    let .Some(i) = b.ai.friends.find_index({ f => f.id == w.of }) else { w.done = true; w.bad = true; w.pieces = [.Text("This server isn't connected any more.")]; return }
+    let f = b.ai.friends[i].clone()
+    let a = f.far.call(w.real, w.args)
+    let link = if f.tube is .Some(t) { t.post.clone() } else { f.far.url.clone() }
+    let (u, h) = way(b, f.id, link, a.heads)
+    let .Some(to) = u else { w.done = true; w.bad = true; return }
+    w.ask = a.id
+    w.fetch = b.wire.fetch(now, "POST", to, h, std.slice.to_vec(std.bytes.of_str(a.body)), 64_000_000)
+    b.ai.friends[i] = f
+}
+
+fn wait_news(mut b: atrium.body.Body, i: u64, k: u64, n: atrium.wire.News) {
+    let w = b.ai.chats[i].waits[k].clone()
+    let tube = b.ai.friends.find_index({ f => f.id == w.of && f.tube is .Some(_) }) is .Some(_)
+    let over = false
+    match n {
+        .Head(h) => w.head = .Some(h.clone()),
+        .Bytes(x) => { w.got.push_bytes(x); if w.head is .Some(h) { if h.get("content-type").contains("event-stream") && atrium.mcp.message(h, w.got, w.ask) is .Some(_) { b.wire.drop(w.fetch); over = true } } },
+        .Failed(why) => { w.done = true; w.bad = true; w.fetch = 0; w.pieces = [.Text(why.clone())] },
+        .Done => over = true,
+    }
+    if over {
+        w.fetch = 0
+        let h = w.head ?? atrium.http.Head { first: "", heads: [] }
+        let st = h.status()
+        if w.of == "llama" {
+            w.done = true
+            let v = atrium.mcp.read(w.got) ?? std.json.Value.Null
+            let e = atrium.mcp.under(v, "error")
+            let t = atrium.mcp.text(v, "plain_text_response")
+            if t.is_empty() { t = if e.as_str() is .Some(s) { s } else if !e.is_null() { atrium.mcp.text(e, "message") } else { std.text.from_utf8_lossy(w.got) } }
+            w.pieces = [.Text(if t.is_empty() { "(nothing)" } else { t })]
+            w.bad = st != 200 || !e.is_null()
+        } else if tube {
+            // What it gave comes through the open line; here is only whether it was taken.
+            if st >= 400 { w.done = true; w.bad = true; w.pieces = [.Text("The server answered with error $st.")] }
+        } else {
+            w.done = true
+            if atrium.mcp.message(h, w.got, w.ask) is .Some(v) { let (p, bad) = atrium.mcp.pieces(v); w.pieces = p; w.bad = bad } else {
+                w.bad = true
+                w.pieces = [.Text("The server answered with error $st.")]
+                // Its memory of this app is gone, as after a restart: get to know each other again.
+                if st == 404 || st == 400 { let id = w.of.clone(); part(mut b, id); befriend(mut b, true) }
+            }
+        }
+        w.got = []
+    }
+    b.ai.chats[i].waits[k] = w
+    b.ai.chats[i].rev += 1
+    b.dirty = true
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────────────────────────
+
+test "keys are tokens or whole headers" {
+    assert heads_of("abc") == [("Authorization", "Bearer abc")] && heads_of("Basic x") == [("Authorization", "Basic x")] && heads_of(" ").len() == 0
+    let v = heads_of("X-Key: 1; Authorization: Token t")
+    assert v.len() == 2 && v[0].0 == "X-Key" && v[0].1 == "1" && v[1].1 == "Token t"
+}

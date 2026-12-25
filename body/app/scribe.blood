@@ -1,0 +1,336 @@
+/// The scribe: PDFs made here, without any other program, and the pictures that go into them.
+namespace atrium.tools
+
+/// Where the pictures come from: free ones, with their makers' names.
+const COMMONS: str = "https://commons.wikimedia.org"
+
+const MARKUP: str = "The whole text of the document, in Markdown. Don't write a # title, it is added by itself; use ## for main sections, ### and #### below them, never bold text as a heading. **bold**, *italic*, `code`, ==marked==, - bullets, 1. numbers, - [ ] boxes, > quotes, --- for a rule, $$formula$$ and $$$$formula$$$$, | tables | with a |---|---| row, [label](https://…).\nBlocks: ```flow for numbered steps, one \"Title | description\" per line. ```chain for a straight sequence without branches, one short step per line. ```callout for a shaded box: the first line is its title, every other line a point. ```text for trees, ```python and so on for code. No arrows, numbers or Markdown inside flow and chain. For decisions with branches use a table such as | If | Then |.\nPictures stand on a line of their own as ![caption](name){width=60%}. The name is one that fetch_picture gave, a picture of the vault, or a page of a document: ![The chambers](Lecture 3.pdf#page=12).\nWrite any language; Arabic is set from right to left. Don't invent figures, doses, dates or sources."
+
+/// The tools of the scribe.
+fn scribes(mut v: Vec<atrium.mcp.Tool>) {
+    v.push(t("make_pdf", "Make a PDF", "Write a PDF and save it in the vault, in one step. Give note to link it there as well: \"## [[name.pdf]]\" is put under the heading, which is made if it isn't there. To change a PDF you made, call it again with the whole new text and replace true. Afterwards tell the person where it is, with links like [[name.pdf]].",
+        "${s("title", "Title at the top of the first page.")},${s("content", MARKUP)},${s("name", "Name of the file, for example \"L1(Heart failure).pdf\". Leave out to use the title.")},${s("folder", "Folder to save it in, for example \"Medicine/Cardiology\". \"/\" is the top. Leave out to use the folder of the note, or \"PDFs\".")},${s("note", "Note (.md) to link it in.")},${s("heading", "Heading in that note, without #, for example \"L1\".")},${b("replace", "Take the place of a file with the same name. Default false.")}", "\"title\",\"content\"", true))
+    v.push(t("find_pictures", "Look for pictures", "Look for free pictures (anatomy, diagrams, photos, maps) on Wikimedia Commons. Use a few plain English words. Pass the image_url of the one that fits to fetch_picture.",
+        "${s("query", "What it should show, for example \"heart chambers diagram\".")},${i("count", "How many to list, 1 to 10. Default 6.")}", "\"query\"", true))
+    v.push(t("fetch_picture", "Fetch a picture", "Fetch a picture from the web, so that make_pdf can use it. Look at it before you use it, and use it only if it shows what you need.",
+        "${s("image_url", "Address of the picture, beginning with https://.")},${s("name", "Short name to keep it under, for example \"heart-chambers\".")}", "\"image_url\",\"name\"", true))
+}
+
+/// Text for a person and the model when a picture can't be had.
+fn begin_scribe(mut b: atrium.body.Body, mut j: Job) {
+    match j.tool {
+        "make_pdf" => {
+            let text = whole_text(first_of(j, ["content", "text", "markdown", "body"]))
+            let title = arg(j, "title").replace("\n", " ").trim().clone()
+            if title.starts_with("# ") { title = title[2..title.len()].trim().clone() }
+            // Without a title the first heading or the name of the file is one.
+            if title.is_empty() { for l in text.split("\n") { if l.starts_with("# ") { title = l[2..l.len()].trim().clone(); break } } }
+            if title.is_empty() { title = atrium.txt.stem(atrium.txt.base(tidy(arg(j, "name")))) }
+            if text.trim().is_empty() { refuse(mut j, "content is empty. Give the whole text of the PDF, in Markdown."); return }
+            if title.is_empty() { title = "Document" }
+            let note = tidy(arg(j, "note"))
+            if !note.is_empty() && atrium.txt.ext(note) != "md" && !atrium.txt.ext(note).is_empty() && locate(b.app, note) is .Some(_) { refuse(mut j, "$note isn't a note. Links go into .md files."); return }
+            j.q = title
+            j.text = text
+            j.names = atrium.press.wanted(j.text)
+        },
+        "find_pictures" | "search_images" => {
+            let q = first_of(j, ["query", "text", "words"]).trim().clone()
+            if q.is_empty() { refuse(mut j, "Say what the pictures should show."); return }
+            let n = number(j, "count")
+            j.shown = if n == 0 { 6 } else { std.num.min(n, 10) }
+            j.q = q.clone()
+            let home = images_home(b.app)
+            let ask = "$home/w/api.php?action=query&format=json&formatversion=2&generator=search&gsrnamespace=6&gsrlimit=${j.shown + 2}&gsrsearch=${every("$q filetype:bitmap|drawing")}&prop=imageinfo&iiprop=url%7Csize%7Cmime%7Cextmetadata&iiextmetadatafilter=LicenseShortName%7CArtist%7CImageDescription&iiurlwidth=1280"
+            let .Some(u) = atrium.http.url(ask) else { refuse(mut j, "\"$home\" isn't an address."); return }
+            reach(mut b, mut j, u, "application/json", 4_000_000)
+        },
+        _ => {
+            let link = first_of(j, ["image_url", "url"]).trim().clone()
+            for c in ["<", ">", "`", "\"", "'"] { link = link.replace(c, "") }
+            if link.contains("](") { let k = atrium.http.spot(link, "](") ?? 0; link = link[k + 2..link.len()].clone().replace(")", "") }
+            let why = far_picture(b.app, link)
+            if !why.is_empty() { refuse(mut j, why); return }
+            let .Some(u) = atrium.http.url(link) else { refuse(mut j, "\"$link\" isn't a link."); return }
+            j.q = picture_name(if arg(j, "name").is_empty() { atrium.txt.stem(atrium.txt.unpercent(atrium.txt.base(u.path))) } else { arg(j, "name") })
+            reach(mut b, mut j, u, "image/*,*/*;q=0.5", 40_000_000)
+        },
+    }
+}
+
+fn first_of(j: Job, v: Vec<str>) -> str { for k in v { let x = arg(j, k); if !x.trim().is_empty() { return x } }; "" }
+
+/// Small models sometimes write \n as two letters, or put all of it in a fence.
+fn whole_text(t0: str) -> str {
+    let s = t0.replace("\r\n", "\n")
+    if !s.trim().contains("\n") && s.contains("\\n") { s = s.replace("\\n", "\n").replace("\\t", "    ") }
+    let x = s.trim().clone()
+    for f in ["```markdown\n", "```md\n"] { if x.starts_with(f) && x.ends_with("```") { return x[f.len()..x.len() - 3].clone() } }
+    s
+}
+
+pub fn images_home(a: atrium.app.App) -> str { let h = atrium.app.pref(a, "ai_images").trim().clone(); if h.is_empty() { COMMONS } else { h } }
+
+/// Everything but letters and digits as %XX.
+fn every(s: str) -> str {
+    let o: str = ""
+    let hex: [u8] = "0123456789ABCDEF"
+    let v: Vec<u8> = []
+    for c in std.bytes.of_str(s) { if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '.' || c == '_' { v.push(c) } else { v.push('%'); v.push(hex[(c >> 4).to_u64()]); v.push(hex[(c & 15).to_u64()]) } }
+    o.push(std.text.from_utf8_lossy(v))
+    o
+}
+
+fn reach(mut b: atrium.body.Body, mut j: Job, u: atrium.http.Url, kind: str, most: u64) {
+    j.got = []
+    let now = b.app.now
+    j.fetch = b.wire.fetch(now, "GET", u, [("Accept", kind.clone()), ("User-Agent", "Atrium/${atrium.app.VERSION} (a personal notes app for Windows)")], [], most)
+}
+
+/// Why a picture may not be fetched from there, or nothing. Only the open web is, never what
+/// stands in the house.
+pub fn far_picture(a: atrium.app.App, link: str) -> str {
+    let other = atrium.app.pref(a, "ai_images").trim().clone()
+    if !other.is_empty() && link.starts_with(other) { return "" }
+    if !std.text.lower(link).starts_with("https://") { return "\"$link\" can't be used. Give an address that begins with https://, as find_pictures gives it." }
+    let .Some(u) = atrium.http.url(link) else { return "\"$link\" isn't a link." }
+    let h = std.text.lower(u.host)
+    let digits = true
+    for c in std.bytes.of_str(h) { if !(atrium.txt.is_digit(c) || c == '.' || c == ':' || c == '[' || c == ']' || c == 'x') { digits = false } }
+    if digits || h.starts_with("[") || !h.contains(".") || h.ends_with(".") || h.ends_with(".local") || h.ends_with(".lan") || h.ends_with(".home") || h.ends_with(".internal") || h.ends_with(".localhost") || h.ends_with(".ts.net") || h.ends_with(".arpa") { return "$h isn't on the open web, so nothing is fetched from there." }
+    ""
+}
+
+/// Whether fetching from there says anything about the person to somebody new. The library of
+/// pictures knows only what was looked for.
+pub fn known_place(a: atrium.app.App, link: str) -> bool {
+    if link.starts_with(images_home(a)) { return true }
+    let .Some(u) = atrium.http.url(link) else { return true }
+    let h = std.text.lower(u.host)
+    h == "upload.wikimedia.org" || h == "commons.wikimedia.org" || h.ends_with(".wikipedia.org")
+}
+
+/// A name that is short and has nothing in it that a path or Markdown would trip over.
+fn picture_name(s: str) -> str {
+    let v: Vec<u8> = []
+    for c in std.bytes.of_str(s.trim()) { if c >= 0x80 || atrium.txt.is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { v.push(c) } else if v.len() > 0 && v[v.len() - 1] != '-' { v.push('-') } }
+    let o = std.text.from_utf8_lossy(v)
+    if o.len() > 60 { o = o[0..std.text.floor_char_boundary(o, 60)].clone() }
+    while o.ends_with("-") { o = o[0..o.len() - 1].clone() }
+    let low = std.text.lower(o)
+    for e in ["-jpg", "-jpeg", "-png", "-webp", "-svg", "-gif"] { if low.ends_with(e) && o.len() > e.len() { o = o[0..o.len() - e.len()].clone(); break } }
+    if o.is_empty() { "picture" } else { o }
+}
+
+// ── What comes from the web ─────────────────────────────────────────────────────────────────
+
+fn scribe_got(mut b: atrium.body.Body, mut j: Job) needs { std.sys.Fs } {
+    match j.tool {
+        "find_pictures" | "search_images" => found_pictures(mut j),
+        "fetch_picture" | "fetch_image" => {
+            let data = std.mem.replace(mut j.got, Vec.new<u8>())
+            let .Some(p) = picture(data, 1800.0) else { refuse(mut j, "What came from there isn't a picture that Atrium can read. Try another one."); return }
+            let .Some(name) = keep_picture(b, j.q, p.0, p.1) else { refuse(mut j, "The picture couldn't be kept on the disk."); return }
+            let n = atrium.pic.load(p.1, 48, 48)
+            let (w, h) = if n is .Some(x) { (x.nat.0.to_u64(), x.nat.1.to_u64()) } else { (0u64, 0u64) }
+            j.out.push(.Text("Fetched $name ($w × $h). Put it in the PDF as ![caption]($name) on a line of its own."))
+            if j.n < atrium.ai.OF_CHAT || atrium.ai.sees(b) { if picture(p.1, side(b.app)) is .Some(q) { j.out.push(.Picture { mime: q.0, data: q.1 }) } } else { j.out.push(.Text("You can't see pictures, so go by what find_pictures said about it.")) }
+            j.done = true
+        },
+        _ => {
+            // A picture the text names by its address.
+            let name = j.names[0].clone()
+            let data = std.mem.replace(mut j.got, Vec.new<u8>())
+            if plate_of(data) is .Some(p) { j.art.insert(name, p) } else { j.miss.push(name) }
+            let _ = j.names.remove(0) catch { _ => return }
+        },
+    }
+}
+
+/// Keeps a picture for the PDFs to come. The oldest go when there are many.
+fn keep_picture(b: atrium.body.Body, name: str, mime: str, data: Vec<u8>) -> Option<str> needs { std.sys.Fs } {
+    let dir = "${b.ai.home}/web"
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => () }
+    let e = if mime.ends_with("png") { "png" } else { "jpg" }
+    let to = "$name.$e"
+    for n in 2..500u64 {
+        let there = std.sys.Fs.read("$dir/$to") catch { std.sys.IoError { .. } => break }
+        if there == data { return .Some(to) }
+        to = "$name-$n.$e"
+    }
+    std.sys.Fs.write_atomic("$dir/$to", data) catch { std.sys.IoError { .. } => { return .None } }
+    let v: Vec<(str, f64)> = []
+    for x in std.sys.Fs.list(dir) ?? [] { v.push((x.name.clone(), atrium.disk.age_of("$dir/${x.name}"))) }
+    if v.len() > 60 { v.sort_by { p, q => if p.1 < q.1 { .Less } else if p.1 > q.1 { .Greater } else { .Equal } }; for i in 0..v.len() - 60 { let _ = std.sys.Fs.remove("$dir/${v[i].0}") catch { std.sys.IoError { .. } => break } } }
+    .Some(to)
+}
+
+/// A field of the library's answer without its tags.
+fn untagged(s: str, most: u64) -> str {
+    let o: str = ""
+    let inside = false
+    let t: [u8] = s
+    let from: u64 = 0
+    for i in 0..t.len() { if t[i] == '<' && !inside { o.push(s[from..i]); inside = true } else if t[i] == '>' && inside { inside = false; from = i + 1 } }
+    if !inside { o.push(s[from..s.len()]) }
+    let x = std.text.join([w.clone() for w in o.replace("&nbsp;", " ").replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("\n", " ").split(" ") if !w.is_empty()], " ")
+    if x.len() > most { "${x[0..std.text.floor_char_boundary(x, most)].trim()}…" } else { x }
+}
+
+fn field(meta: std.json.Value, k: str) -> str { untagged(atrium.mcp.text(atrium.mcp.under(meta, k), "value"), 220) }
+
+fn found_pictures(mut j: Job) {
+    let data = std.mem.replace(mut j.got, Vec.new<u8>())
+    let .Some(v) = atrium.mcp.read(data) else { refuse(mut j, "The library of pictures gave an answer that can't be read."); return }
+    let pages = atrium.mcp.under(atrium.mcp.under(v, "query"), "pages")
+    let rows: Vec<(f64, str)> = []
+    for p in atrium.mcp.items(pages) {
+        let info = atrium.mcp.items(atrium.mcp.under(p, "imageinfo"))
+        if info.len() == 0 { continue }
+        let one = info[0].clone()
+        let link = atrium.mcp.text(one, "thumburl")
+        if link.is_empty() { link = atrium.mcp.text(one, "url") }
+        if link.is_empty() { continue }
+        let meta = atrium.mcp.under(one, "extmetadata")
+        let (what, who, may) = (field(meta, "ImageDescription"), field(meta, "Artist"), field(meta, "LicenseShortName"))
+        let title = atrium.mcp.text(p, "title").replace("File:", "")
+        let (w, h) = (atrium.mcp.under(one, "width").as_f64() ?? 0.0, atrium.mcp.under(one, "height").as_f64() ?? 0.0)
+        rows.push((atrium.mcp.under(p, "index").as_f64() ?? 99.0, "$title (${w.to_u64()} × ${h.to_u64()})\n   image_url: $link${if what.is_empty() { "" } else { "\n   shows: $what" }}${if who.is_empty() && may.is_empty() { "" } else { "\n   credit: ${if who.is_empty() { "unknown" } else { who }}${if may.is_empty() { "" } else { ", $may" }}, Wikimedia Commons" }}"))
+    }
+    rows.sort_by { x, y => if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal } }
+    if rows.len() == 0 { say(mut j, "No picture was found for \"${j.q}\". Try fewer or plainer English words."); return }
+    let o: str = ""
+    for i in 0..std.num.min(rows.len(), j.shown) { o.push("${i + 1}. ${rows[i].1}\n") }
+    o.push("Fetch the one that fits with fetch_picture. Say in its caption whose it is.")
+    say(mut j, o)
+}
+
+// ── Pictures for the pages ──────────────────────────────────────────────────────────────────
+
+/// Size and number of colours of a JPEG.
+fn jpeg_facts(d: [u8]) -> (u64, u64, u64) {
+    let i: u64 = 2
+    while i + 9 < d.len() {
+        if d[i] != 0xFF { i += 1; continue }
+        let m = d[i + 1]
+        if m == 0xFF { i += 1; continue }
+        if m == 0xD8 || (m >= 0xD0 && m <= 0xD7) || m == 1 { i += 2; continue }
+        if m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC { return (d[i + 7].to_u64() * 256 + d[i + 8].to_u64(), d[i + 5].to_u64() * 256 + d[i + 6].to_u64(), d[i + 9].to_u64()) }
+        i += 2 + d[i + 2].to_u64() * 256 + d[i + 3].to_u64()
+    }
+    (0, 0, 0)
+}
+
+/// A picture as a PDF holds it. Photographs stay JPEGs, drawings stay sharp.
+fn plate_of(data: Vec<u8>) -> Option<atrium.press.Plate> {
+    if data.len() > 3 && data[0] == 0xFF && data[1] == 0xD8 && data.len() < 1_600_000 && atrium.pic.turned(data) == 1 {
+        let (w, h, n) = jpeg_facts(data)
+        if w > 0 && h > 0 && w <= 2400 && h <= 2400 && (n == 1 || n == 3) { return .Some(atrium.press.Plate { w, h, kind: n.to_u8(), data: data.clone() }) }
+    }
+    let .Some(n) = atrium.pic.load(data, 48, 48) else { return .None }
+    let (w, h) = (n.nat.0.to_f64(), n.nat.1.to_f64())
+    if w < 1.0 || h < 1.0 { return .None }
+    let z = std.f64.min(1600.0 / std.f64.max(w, h), 1.0)
+    let .Some(s) = atrium.pic.load(data, std.num.max((w * z).to_u64(), 1), std.num.max((h * z).to_u64(), 1)) else { return .None }
+    let px = [over_white(c) for c in s.px]
+    Option.Some(flat_or_photo(px, s.w, s.h))
+}
+
+/// Few colours next to each other: a drawing. Many: a photograph.
+fn flat_or_photo(px: Vec<u32>, w: u64, h: u64) -> atrium.press.Plate {
+    let same: u64 = 0
+    let seen: u64 = 0
+    let i: u64 = 1
+    while i < px.len() { if px[i] == px[i - 1] { same += 1 }; seen += 1; i += 7 }
+    if same * 100 < seen * 55 { let v = jpeg(px, w, h); if v.len() > 0 { return atrium.press.Plate { w, h, kind: 3, data: v } } }
+    let v: Vec<u8> = Vec.with_capacity(px.len() * 3)
+    for c in px { v.push((c >> 16 & 255).to_u8()); v.push((c >> 8 & 255).to_u8()); v.push((c & 255).to_u8()) }
+    atrium.press.Plate { w, h, kind: 0, data: v }
+}
+
+/// Finds the next picture the text names: one that was fetched, one of the vault, a page of a
+/// document, or one on the web.
+fn gather(d: atrium.disk.Disk, mut b: atrium.body.Body, mut j: Job) needs { std.sys.Fs } {
+    let name = j.names[0].clone()
+    let low = std.text.lower(name)
+    if low.starts_with("http://") || low.starts_with("https://") {
+        if far_picture(b.app, name).is_empty() && known_place(b.app, name) { if atrium.http.url(name) is .Some(u) { reach(mut b, mut j, u, "image/*,*/*;q=0.5", 40_000_000); return } }
+        placed(mut j, name, .None)
+        return
+    }
+    let plain = atrium.txt.unpercent(name)
+    // A page of a document.
+    let cut = atrium.http.spot(plain, "#")
+    let file = if cut is .Some(k) { plain[0..k].clone() } else { plain.clone() }
+    if locate(b.app, file) is .Some(i) {
+        let path = b.app.ix.files[i].path.clone()
+        let k = kind_of(path)
+        if k == "pdfs" || k == "slides" {
+            let page: u64 = 0
+            if cut is .Some(c) { let v: Vec<u8> = [x for x in std.bytes.of_str(plain[c..plain.len()]) if atrium.txt.is_digit(x)]; page = std.num.max(std.num.parse_u64(std.text.from_utf8_lossy(v)) ?? 1, 1) - 1 }
+            let t = nothing()
+            t.path = path
+            let .Some(s) = fetch_book(d, mut b, mut t) else { placed(mut j, name, .None); return }
+            if page >= b.shelf[s].book.count() { placed(mut j, name, .None); return }
+            let (pw, ph) = b.shelf[s].book.size(page)
+            let z = 1500.0 / std.f64.max(std.f64.max(pw, ph), 1.0)
+            let x = b.shelf[s].book.render(mut b.u.f, page, z, vein.Box.new(0, 0, std.num.max((pw * z).to_i64(), 1), std.num.max((ph * z).to_i64(), 1)))
+            if (b.u.f.need.len() > 0 || b.u.f.hunger.len() > 0) && j.held < 6 { j.held += 1; b.u.f.deep = false; return }
+            j.held = 0
+            let q = flat_or_photo(x.px, x.w, x.h)
+            placed(mut j, name, .Some(q))
+            return
+        }
+        if k == "images" {
+            let data = std.sys.Fs.read("${d.root}/$path") catch { std.sys.IoError { .. } => Vec.new<u8>() }
+            let p = plate_of(data)
+            if p is .Some(_) { placed(mut j, name, p); return }
+        }
+    }
+    let base = atrium.txt.base(plain.replace("\\", "/"))
+    let data = std.sys.Fs.read("${b.ai.home}/web/$base") catch { std.sys.IoError { .. } => Vec.new<u8>() }
+    if data.len() == 0 && atrium.txt.ext(base).is_empty() { for e in ["jpg", "png"] { let x = std.sys.Fs.read("${b.ai.home}/web/$base.$e") catch { std.sys.IoError { .. } => Vec.new<u8>() }; if x.len() > 0 { data = x; break } } }
+    let p: Option<atrium.press.Plate> = if data.len() > 0 { plate_of(data) } else { .None }
+    placed(mut j, name, p)
+}
+
+fn placed(mut j: Job, name: str, move p: Option<atrium.press.Plate>) {
+    if p is .Some(x) { j.art.insert(name.clone(), x.clone()) } else { j.miss.push(name.clone()) }
+    let _ = j.names.remove(0) catch { _ => return }
+}
+
+// ── The pages ───────────────────────────────────────────────────────────────────────────────
+
+/// Lays the text out and saves it. Letters that weren't here yet arrive before the next step; then
+/// it is laid out once more.
+fn write_pdf(mut d: atrium.disk.Disk, mut b: atrium.body.Body, mut j: Job) needs { std.sys.Fs, atrium.disk.Walk } {
+    if j.names.len() > 0 { gather(d, mut b, mut j); return }
+    let (w, h): (f32, f32) = if atrium.app.pref(b.app, "pdf_paper") == "a4" { (595.28, 841.89) } else { (612.0, 792.0) }
+    let kind: u8 = match atrium.app.pref(b.app, "pdf_letters") { "soft" => 1, "book" => 2, _ => 0 }
+    let p = atrium.press.galley(mut b.u.f, atrium.press.Order { title: j.q.clone(), text: j.text.clone(), w, h, kind, pictures: j.art.clone() })
+    let ripe = p.ripe(mut b.u.f)
+    if (!ripe || b.u.f.need.len() > 0 || b.u.f.hunger.len() > 0) && j.shown < 10 { j.shown += 1; b.u.f.deep = false; return }
+    let n = p.at()
+    let when = atrium.clock.format(atrium.app.clock(b.app), "YYYYMMDDHHmmss")
+    j.got = p.finish(b.u.f, j.q, when)
+    j.art = Map.new()
+    let name = tidy(arg(j, "name"))
+    if name.is_empty() { name = tidy(arg(j, "filename")) }
+    name = atrium.txt.base(name)
+    if name.is_empty() { name = j.q.replace("/", "-").replace("\\", "-").replace(":", " -") }
+    if std.text.lower(name).ends_with(".pdf") { name = name[0..name.len() - 4].clone() }
+    let dir = tidy(arg(j, "folder"))
+    if dir.is_empty() && arg(j, "folder").trim().is_empty() {
+        let note = tidy(arg(j, "note"))
+        dir = if note.is_empty() { "PDFs" } else if locate(b.app, note) is .Some(i) { atrium.txt.dir(b.app.ix.files[i].path) } else { atrium.txt.dir(note) }
+    }
+    let lost_ = std.text.join(j.miss, ", ")
+    put_away(mut d, mut b, mut j, name, "pdf", dir, "${atrium.txt.plural(n, "page", "pages")}, ")
+    if !lost_.is_empty() && !j.bad { j.out.push(.Text("These pictures couldn't be found, so the PDF says so in their place: $lost_. Fetch pictures with fetch_picture, use the name it gives, and make the PDF again with replace true.")) }
+}
+
+test "names and places of pictures" {
+    assert picture_name("Heart anatomy (en).svg.png") == "Heart-anatomy-en-svg" && picture_name("../a b") == "a-b" && picture_name("") == "picture"
+    assert every("a b|c") == "a%20b%7Cc" && untagged("<a href=\"x\">Patrick &amp; Co</a> 2", 99) == "Patrick & Co 2"
+    assert whole_text("## A\\n- b") == "## A\n- b" && whole_text("```markdown\n# x\n```") == "# x\n"
+}

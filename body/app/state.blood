@@ -1,0 +1,434 @@
+/// The one state of the app and the messages that change it.
+namespace atrium.app
+
+pub const VERSION: str = "1.0.0"
+
+pub struct Recent { path: str, name: str }
+
+@derive(Eq)
+pub enum Place { Blank, File(str), Map, Chat(str) }
+
+@derive(Copy, Eq)
+pub enum Mode { Live, Source, Read }
+
+pub struct Tab { id: u64, at: Place, mode: Mode, pinned: bool, back: Vec<Place>, fore: Vec<Place> }
+
+/// Tabs that share a pane. `id` is its name in the plan and stays when others come and go.
+pub struct Group { tabs: Vec<Tab>, at: u64, id: u64 = 0 }
+
+@derive(Copy, Eq)
+pub enum Stage { Welcome, Loading, Ready }
+
+pub struct Drip { id: u64, text: str, bad: bool, act: Option<Msg>, label: str }
+
+pub struct Item { label: str, icon: str, msg: Msg, danger: bool = false, line: bool = false, on: bool = false }
+
+pub struct Menu { x: f64, y: f64, title: str, items: Vec<Item> }
+
+@derive(Eq)
+pub enum Pal {
+    Reflex
+    Finder
+    Folder(str)
+    Stem
+    Marker
+    /// Where a handwritten note goes: "form" for the open form, else the quick command that asked.
+    HandDir(str)
+    HandPdf
+    /// A file for a cyborg to read, and all the talks there were.
+    Pin
+    Talks
+}
+
+pub struct Choice { text: str, note: str, key: str, icon: str, msg: Msg, marks: Vec<u64> }
+
+pub struct Palette { kind: Pal, q: str, at: u64, list: Vec<Choice> }
+
+pub enum Modal {
+    Vitals(str)
+    Ask { title: str, text: str, yes: str, msg: Msg, danger: bool }
+    Bank { path: str, stamps: Vec<(str, str)>, at: str, text: str }
+    Spleen
+    Hand(HandForm)
+    /// Which pages go along with a question; `to` is the talk and the chip they are for.
+    Pages { path: str, pages: str, of: u64, to: str }
+}
+
+/// The form for a handwritten note, or for one more page in a PDF.
+pub struct HandForm { page: bool, name: str, dir: str, paper: str, pdf: str, place: bool }
+
+/// A PDF that new handwritten notes are made from. `path` is "" for the ones that come with the app.
+pub struct Paper { name: str, path: str }
+
+pub struct Row { dir: bool, path: str, name: str, depth: u64, open: bool, kids: u64, ext: str }
+
+pub struct Pdf { path: str, page: u64, pages: u64, scale: f64, thumbs: bool }
+
+pub struct App {
+    stage: Stage
+    ix: atrium.index.Index
+    root: str
+    name: str
+    total: u64
+    recents: Vec<Recent>
+    prefs: Map<str, str>
+    conf: Map<str, str>
+    keys: Map<str, str>
+    pulses: Vec<str>
+    graft: Map<str, str>
+
+    groups: Vec<Group>
+    plan: Plan
+    active: u64
+    next: u64
+    left: bool
+    left_tab: str
+    right: bool
+    right_tab: str
+    narrow: bool
+    touch: bool
+    focus: bool
+    max: bool
+
+    open_dirs: Map<str, bool>
+    rows: Vec<Row>
+    rows_rev: u64
+    tree_top: f64
+    tree_h: f64
+    renaming: str
+    trash: Vec<str>
+
+    assay: str
+    found: Vec<atrium.search.Found>
+    found_bad: str
+    found_rev: u64
+    folded: Map<str, bool>
+    more_links: bool
+    marker_q: str
+
+    menu: Option<Menu>
+    pal: Option<Palette>
+    modal: Option<Modal>
+    binding: str
+    drips: Vec<Drip>
+
+    circ: atrium.graph.Graph
+    caps: atrium.graph.Graph
+    circ_opts: atrium.graph.Opts
+    circ_q: str
+    circ_panel: bool
+    caps_depth: u64
+    caps_of: str
+    boards: Vec<atrium.board.Board>
+    pdfs: Vec<Pdf>
+    /// The colour of the pen that writes on slides.
+    show_ink: u64
+    papers: Vec<Paper>
+
+    dirty: Map<str, bool>
+    saving: u64
+    now: f64
+    zone: i64
+    bpm: f64
+    typed: Vec<f64>
+    month: i64
+    page_top: str
+    recent_open: Vec<str>
+    fx: Vec<Fx>
+    ready_rev: u64
+    cyb: Cyb
+}
+
+/// Another server of tools, as the settings show it.
+pub struct KinFace { id: str, name: str, title: str, url: str, on: bool, proxy: bool, keyed: bool, open: bool, ok: u8, say: str, tools: Vec<(str, str, bool, bool)> }
+
+/// What the settings show of the cyborgs: a copy, made anew for every picture of them.
+pub struct Cyb {
+    homes: Vec<str> = []
+    port: u64 = 0
+    deaf: str = ""
+    key: str = ""
+    keyed: Vec<str> = []
+    models: Vec<(str, str, bool)> = []
+    asking: bool = false
+    why: str = ""
+    sees: bool = false
+    llama: bool = false
+    /// What the model can keep in mind, and what the server uses where nothing is set.
+    ctx: u64 = 0
+    usual: Vec<(str, str)> = []
+    /// Other servers of tools, and the tools of Atrium and of llama-server: name, what it does,
+    /// whether it is on, and whether it is used without asking.
+    kin: Vec<KinFace> = []
+    own_tools: Vec<(str, str, bool, bool)> = []
+    house: Vec<(str, str, bool, bool)> = []
+    adding: bool = false
+    open: str = ""
+    log: Vec<(f64, str, str, bool)> = []
+    talks: Vec<(str, str, f64)> = []
+    own: str = ""
+}
+
+/// Something only the host can do.
+pub struct Fx { name: str, args: Vec<str> }
+
+@derive(Eq)
+pub enum Msg {
+    Nothing
+    Pick(str)
+    OpenCorpus(str)
+    Forget(str)
+    Leave
+    Left(str)
+    Right(str)
+    HideLeft
+    HideRight
+    Dismiss
+    Open { path: str, how: u8 }
+    OpenAt { path: str, line: u64 }
+    Fold(str)
+    FoldAll
+    SortTree(str)
+    NewCell(str)
+    NewVessel(str)
+    NewDish(str)
+    MenuFile(str)
+    MenuDir(str)
+    MenuTab { g: u64, i: u64 }
+    MenuSort
+    Rename(str)
+    Renamed(str)
+    CancelRename
+    Delete(str)
+    DeleteDir(str)
+    Discard(str)
+    Duplicate(str)
+    MoveTo(str)
+    MoveInto { path: str, dir: str }
+    DropOn(str)
+    CopyFile(str)
+    CopyPath(str)
+    CopyFull(str)
+    OpenOut(str)
+    ShowInTree(str)
+    Pulse(str)
+    Reveal(str)
+    CopyLink(str)
+    CopyText(str)
+    ShowTab { g: u64, i: u64 }
+    CloseTab { g: u64, i: u64 }
+    CloseOthers { g: u64, i: u64 }
+    PinTab { g: u64, i: u64 }
+    NewTab(u64)
+    /// Tab `id` goes among the tabs of pane `to`, or to one side of it.
+    MoveTab { id: u64, to: u64, at: u64 }
+    SplitTab { id: u64, to: u64, side: u8 }
+    /// The same for a file from the tree.
+    OpenAmong { path: str, to: u64, at: u64 }
+    OpenBeside { path: str, to: u64, side: u8 }
+    /// The place a tab shows once more, beside or below it.
+    SplitCopy { g: u64, i: u64, side: u8 }
+    Split
+    Back
+    Fore
+    SetMode(Mode)
+    FlipRead
+    Reflex
+    Finder
+    PalType
+    PalPick(u64)
+    Do(str)
+    AssayType
+    AssayFor(str)
+    AssayFold(str)
+    AssayClear
+    MarkerType
+    MoreLinks
+    LinkMention { file: str, line: u64, name: str }
+    Prop { path: str, key: str, kind: u8, i: u64 }
+    PropKind { path: str, key: str }
+    PropAs { path: str, key: str, kind: u8 }
+    PropDrop { path: str, key: str }
+    PropAdd(str)
+    PropPart { path: str, key: str, i: u64 }
+    PropMore { path: str, key: str }
+    Daily
+    DrawOn(i64)
+    Month(i64)
+    Stem(str)
+    Edit { cmd: str, arg: str }
+    CircOpt(str)
+    CircType
+    CircFit
+    CircPanel
+    CapsDepth(u64)
+    Dish(str)
+    DishText(str)
+    DishInk(str)
+    Pdf(str)
+    /// Something for the presentation that is on.
+    Show(str)
+    /// Begins one.
+    Present(str)
+    Vitals(str)
+    Set { key: str, val: str }
+    SetType(str)
+    Conf(str)
+    ConfSet { key: str, val: str }
+    HandPage(str)
+    HandGo
+    HandSet { key: str, val: str }
+    HandType(str)
+    HandTo { what: str, path: str }
+    HandFav(str)
+    HandDrop(str)
+    /// Something for the cyborgs: what, and about what.
+    Ai { cmd: str, arg: str }
+    Bind(str)
+    Unbind(str)
+    Preset(str)
+    Revive(str)
+    AskEmpty
+    EmptySpleen
+    Bank(str)
+    BankShow(str)
+    BankBack
+    Tourniquet
+    Url(str)
+    DripGone(u64)
+    DripAct(u64)
+    Window(str)
+    Print
+    Save
+}
+
+pub fn App.new() -> App {
+    App {
+        stage: .Welcome, ix: atrium.index.Index.new(), root: "", name: "", total: 0, recents: [], prefs: Map.new(), conf: Map.new(), keys: Map.new(), pulses: [], graft: Map.new(),
+        groups: [Group { tabs: [], at: 0, id: 0 }], plan: .One(0), active: 0, next: 1, left: true, left_tab: "tree", right: true, right_tab: "links", narrow: false, touch: false, focus: false, max: false,
+        open_dirs: Map.new(), rows: [], rows_rev: 0, tree_top: 0.0, tree_h: 800.0, renaming: "", trash: [],
+        assay: "", found: [], found_bad: "", found_rev: 0, folded: Map.new(), more_links: false, marker_q: "",
+        menu: .None, pal: .None, modal: .None, binding: "", drips: [],
+        circ: atrium.graph.Graph.new(), caps: atrium.graph.Graph.new(), circ_opts: atrium.graph.Opts.new(), circ_q: "", circ_panel: false, caps_depth: 1, caps_of: "", boards: [], pdfs: [], show_ink: 0, papers: [],
+        dirty: Map.new(), saving: 0, now: 0.0, zone: 0, bpm: 60.0, typed: [], month: 0, page_top: "", recent_open: [], fx: [], ready_rev: 0, cyb: Cyb {},
+    }
+}
+
+pub fn fx(mut a: App, name: str, move args: Vec<str>) { a.fx.push(Fx { name: name.clone(), args }) }
+
+// ── Preferences ─────────────────────────────────────────────────────────────────────────────
+
+/// Every global preference and what it is until someone changes it.
+pub const PREFS: [(str, str); 72] = [
+    ("theme", "oxblood"), ("hue", "355"), ("motion", "full"), ("flow", "calm"), ("flow_speed", "1"), ("bpm", "64"), ("sound", "off"),
+    ("font", "soft"), ("size", "16"), ("width", "74"), ("lines", "off"), ("breaks", "on"), ("mode", "live"), ("keys", "atrium"),
+    ("effort", "on"), ("props", "show"), ("touchbar", "auto"), ("pdf", "paper"), ("trash", "spleen"), ("sort", "name"),
+    ("zoom", "1"), ("lw", "272"), ("rw", "290"), ("names", "blood"), ("follow", "on"), ("hand", "on"),
+    // Cyborgs: who answers, where, and what they may do.
+    ("ai", "on"), ("ai_kind", "claude"), ("ai_url", ""), ("ai_model", "claude-sonnet-5-6"), ("ai_model_open", ""), ("ai_model_gemini", "gemini-3.8-flash"), ("ai_google", ""), ("ai_tools", "on"), ("ai_write", "on"),
+    ("ai_pages", "auto"), ("ai_sharp", "medium"), ("ai_sees", "auto"), ("ai_pdf", ""), ("ai_servers", ""), ("ai_off", ""), ("ai_free", ""), ("ai_ask", "auto"), ("ai_fold", "on"), ("ai_fold_at", "80"), ("ai_fold_keep", "10"), ("ai_rounds", "60"), ("ai_think", ""), ("ai_temp", ""), ("ai_top_k", ""), ("ai_top_p", ""), ("ai_min_p", ""), ("ai_repeat", ""), ("ai_presence", ""), ("ai_frequency", ""), ("ai_most", ""), ("ai_json", ""), ("ai_title", "line"), ("ai_stats", "on"), ("ai_side", "on"), ("ai_enter", "on"), ("ai_fav", ""), ("ai_ear", ""), ("ai_lang", ""), ("mcp", "off"), ("mcp_port", "7400"), ("mcp_who", "net"), ("ai_gateway", ""),
+    // PDFs: who makes them, on what paper, in which letters, and where the pictures come from.
+    ("ai_press", "own"), ("pdf_paper", "letter"), ("pdf_letters", "arial"), ("ai_images", ""),
+]
+
+/// Settings that travel with the corpus.
+pub const CONF: [(str, str); 17] = [
+    ("daily_dir", ""), ("daily_format", "YYYY-MM-DD"), ("daily_stem", ""), ("stem_dir", "Stem cells"), ("attach_dir", "Attachments"),
+    ("new_dir", ""), ("date", "YYYY-MM-DD"), ("time", "HH:mm"), ("links", "wiki"),
+    ("hand_dir", "handwritten-notes"), ("hand_beside", "off"), ("hand_make", "on"), ("hand_tab", "off"), ("hand_fold", "off"), ("hand_fav", "blank.pdf"), ("hand_stems", ""), ("ai_note", ""),
+]
+
+pub fn pref(a: App, k: str) -> str {
+    if a.prefs.get_cloned_str(k) is .Some(v) { return v }
+    for p in PREFS { if p.0 == k { return p.1.clone() } }
+    ""
+}
+
+pub fn conf(a: App, k: str) -> str {
+    if a.conf.get_cloned_str(k) is .Some(v) { return v }
+    // Who reads "templates" everywhere else will look for them under that name.
+    if k == "stem_dir" && is_plain(a) && !a.ix.dirs.contains("Stem cells") { return "Templates" }
+    for p in CONF { if p.0 == k { return p.1.clone() } }
+    ""
+}
+
+pub fn is_dark(a: App) -> bool {
+    let t = pref(a, "theme")
+    !(t == "chalk" || t == "plasma")
+}
+
+pub fn map_json(m: Map<str, str>) -> str {
+    let o: str = "{"
+    let first = true
+    m.for_each { k, v =>
+        o.push(if first { "\n  " } else { ",\n  " })
+        first = false
+        o.push("${std.json.encode(k)}: ${std.json.encode(v)}")
+    }
+    o.push("\n}\n")
+    o
+}
+
+pub fn list_json(v: Vec<str>) -> str {
+    let o: str = "["
+    for i in 0..v.len() { o.push("${if i > 0 { ", " } else { "" }}${std.json.encode(v[i])}") }
+    o.push("]")
+    o
+}
+
+pub fn parse_json(s: str) -> std.json.Value { std.json.Value.parse(s) catch { std.json.Bad { .. } => std.json.Value.Null } }
+
+pub fn js(v: std.json.Value, k: str) -> str {
+    let .Some(x) = v.get_view(k) else { return "" }
+    x.as_str() ?? ""
+}
+
+/// String fields of an object into a map; numbers and flags are not used here.
+pub fn load_map(mut m: Map<str, str>, s: str) {
+    if parse_json(s) is .Object { keys, values } {
+        for i in 0..keys.len() { if values[i].as_str() is .Some(t) { m.insert(keys[i].clone(), t) } }
+    }
+}
+
+// ── Small reads ─────────────────────────────────────────────────────────────────────────────
+
+pub fn tab_of(a: App) -> Option<view Tab> {
+    let g = a.groups[a.active]
+    if g.at < g.tabs.len() { return .Some(g.tabs[g.at]) }
+    .None
+}
+
+/// The path open in the tab that has the reader's attention.
+pub fn here(a: App) -> str {
+    let g = a.groups[a.active]
+    if g.at < g.tabs.len() { if g.tabs[g.at].at is .File(p) { return p.clone() } }
+    ""
+}
+
+/// The note the side panels talk about.
+pub fn here_note(a: App) -> Option<u64> {
+    let p = here(a)
+    if p.is_empty() { return .None }
+    atrium.index.find(a.ix, p)
+}
+
+pub fn ext_of(p: str) -> str { atrium.txt.ext(p) }
+
+pub fn icon_of(p: str) -> str {
+    match atrium.md.media_of(atrium.txt.ext(p)) {
+        .Note => "cell", .Canvas => "dish", .Pdf => "film", .Slides => "slides", .Image => "image", .Audio => "audio", .Video => "video", .Other => "file",
+    }
+}
+
+pub fn clock(a: App) -> atrium.clock.Now { atrium.clock.at(a.now, a.zone) }
+
+pub fn drip(mut a: App, text: str, bad: bool) { drip_act(mut a, text, bad, "", .Nothing) }
+
+pub fn drip_act(mut a: App, text: str, bad: bool, label: str, move m: Msg) {
+    let id = a.next
+    a.next += 1
+    let act: Option<Msg> = if label.is_empty() { .None } else { .Some(m) }
+    a.drips.push(Drip { id, text: text.clone(), bad, act, label: label.clone() })
+    if a.drips.len() > 4 { let _ = a.drips.remove(0) catch { NotFound { .. } => return } }
+    fx(mut a, "timer", ["${if label.is_empty() { std.num.min(std.num.max(text.len() * 65, 4200), 12000) } else { 9000 }}", "drip:$id"])
+}

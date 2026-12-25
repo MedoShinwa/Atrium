@@ -1,0 +1,588 @@
+/// Presenting: one slide, or one page of a PDF, over the whole screen, with what a speaker needs at
+/// hand and nothing else in sight.
+namespace atrium.body
+
+/// A line drawn over a slide while speaking. Places are shares of the slide, so that lines stay
+/// where they belong when the screen changes.
+pub struct Stroke { page: u64, ink: u32, wide: f32, pts: Vec<(f32, f32)> }
+
+pub struct Show {
+    path: str
+    book: Vec<lens.Book>
+    why: str
+    page: u64
+    /// Slides made for the screen: page, name in the gallery, and the size they were made for.
+    plates: Vec<(u64, str, u64, u64)>
+    /// What was last on screen, kept there until the next is ready.
+    last: str
+    thumbs: Vec<(u64, str)>
+    /// Slides the show passes over, as far as they have been looked at.
+    hidden: Vec<u64>
+    /// 1 black, 2 white.
+    blank: u8
+    typed: str
+    typed_at: f64
+    grid: bool
+    /// 0 the pointer, 1 a laser, 2 a pen, 3 a marker, 4 the eraser.
+    tool: u8
+    strokes: Vec<Stroke>
+    drawing: bool
+    links: Map<u64, Vec<lens.Link>>
+    began: f64
+    /// When the pointer last moved.
+    moved: f64
+    x: f32
+    y: f32
+    /// Where a press began: place, finger or not, when, and the button.
+    press: Option<(f32, f32, bool, f64, u8)>
+    end: bool
+    fresh: bool
+    /// How often fonts have come since it began: slides made before the last time are out of date.
+    turn: u64
+}
+
+const REST: f64 = 2600.0
+const PENS: [(u32, str); 4] = [(0xFFE5262E, "Red"), (0xFF1F6FEB, "Blue"), (0xFF111111, "Black"), (0xFFFFFFFF, "White")]
+
+priv fn show_take(mut b: Body) -> Option<Show> { std.mem.replace(mut b.show, .None) }
+
+/// Begins a show of the file, from the page that is open.
+pub fn show_begin(mut b: Body, path: str, page: u64) needs { std.sys.Fs } {
+    let w = Show { path: path.clone(), book: [], why: "", page, plates: [], last: "", thumbs: [], hidden: [], blank: 0, typed: "", typed_at: 0.0, grid: false, tool: 0, strokes: [], drawing: false, links: Map.new(), began: b.app.now, moved: b.app.now, x: -1.0, y: -1.0, press: .None, end: false, fresh: true, turn: 0 }
+    commit(mut b)
+    b.show = .Some(w)
+    b.app.menu = .None
+    b.app.pal = .None
+    b.press = .None
+    b.tip = .None
+    b.tip_at = 0.0
+    b.dirty = true
+    b.fs.push(atrium.app.Fx { name: "show-file", args: [path.clone()] })
+    b.asks.push(atrium.app.Fx { name: "window", args: ["show"] })
+}
+
+pub fn show_in(mut b: Body, move data: Vec<u8>, path: str, size: u64, why: str) needs { std.sys.Fs } {
+    b.dirty = true
+    if show_take(mut b) is .Some(s0) {
+        let s = s0
+        if !why.is_empty() { s.why = why.clone(); b.show = .Some(s); return }
+        let k = if path.is_empty() { lens.Book.open(move data) } else { lens.Book.at(path, size) }
+        s.why = k.why()
+        if s.why.is_empty() && k.count() == 0 { s.why = "There is nothing in it to present." }
+        s.page = std.num.min(s.page, std.num.max(k.count(), 1) - 1)
+        s.book = [move k]
+        b.show = .Some(s)
+    }
+}
+
+pub fn show_end(mut b: Body) {
+    if show_take(mut b) is .Some(s0) {
+        let s = s0
+        for p in s.plates { b.g.drop(p.1) }
+        for p in s.thumbs { b.g.drop(p.1) }
+        // The file stays at the slide the show ended with.
+        for i in 0..b.films.len() { if b.films[i].path == s.path { b.films[i].go = .Some((s.page, 0.0)) } }
+        b.show = .None
+    }
+    b.app.menu = .None
+    b.press = .None
+    b.dirty = true
+    b.u.l.forget()
+    b.asks.push(atrium.app.Fx { name: "window", args: ["unshow"] })
+}
+
+/// Fonts have come: slides are made again.
+pub fn show_refit(mut b: Body) {
+    if show_take(mut b) is .Some(s0) {
+        let s = s0
+        let kept: Vec<(u64, str, u64, u64)> = []
+        for p in s.plates { if p.1 != s.last { b.g.drop(p.1) } else { kept.push((p.0, p.1.clone(), p.2, p.3)) } }
+        for p in s.thumbs { b.g.drop(p.1) }
+        s.plates = kept
+        s.thumbs = []
+        s.turn += 1
+        if s.book.len() > 0 { s.book[0].refit() }
+        b.show = .Some(s)
+        b.dirty = true
+    }
+}
+
+// ── Drawing ─────────────────────────────────────────────────────────────────────────────────
+
+/// Where a page lies on a screen of `w` by `h` dots.
+priv fn lie(s: Show, page: u64, w: u64, h: u64) -> (i64, i64, u64, u64, f64) {
+    let (pw, ph) = s.book[0].size(page)
+    let k = std.f64.min(w.to_f64() / std.f64.max(pw, 1.0), h.to_f64() / std.f64.max(ph, 1.0))
+    let (dw, dh) = (std.num.clamp((pw * k + 0.5).to_u64(), 1, w), std.num.clamp((ph * k + 0.5).to_u64(), 1, h))
+    (((w - dw) / 2).to_i64(), ((h - dh) / 2).to_i64(), dw, dh, k)
+}
+
+pub fn show_frame(mut b: Body, w: u64, h: u64) {
+    let .Some(s0) = show_take(mut b) else { return }
+    let s = s0
+    let (ww, hh) = (b.u.w, b.u.h)
+    let k = b.u.k
+    b.u.l.rect(0.0, 0.0, ww, hh, 0xFF000000)
+    if s.book.len() == 0 || !s.why.is_empty() {
+        b.u.word_mid(vein.SOFT, 16.0, if s.why.is_empty() { "Opening ${atrium.txt.base(s.path)}…" } else { s.why }, ww / 2.0, hh * 0.45, 0xFFBDB6B6)
+        if !s.why.is_empty() { b.u.word_mid(vein.SOFT, 13.0, "Press Esc to go back.", ww / 2.0, hh * 0.45 + 30.0, 0xFF8A8383) }
+        b.show = .Some(s)
+        return
+    }
+    let n = s.book[0].count()
+    if s.end {
+        b.u.word_mid(vein.SOFT, 16.0, "The end. One more click goes back to Atrium.", ww / 2.0, 30.0, 0xFFBDB6B6)
+    } else if s.grid { show_grid(mut b, mut s) } else if s.blank == 2 { b.u.l.rect(0.0, 0.0, ww, hh, 0xFFFFFFFF) } else if s.blank == 0 {
+        let (dx, dy, dw, dh, _) = lie(s, s.page, w, h)
+        let src = "show:${s.page}.${s.turn}@${dw}x$dh"
+        if b.g.show(mut b.u, src, dx, dy) { s.last = src } else if !s.last.is_empty() && b.g.has(s.last) {
+            // The one before stays until this one is ready.
+            if s.plates.find_index({ p => p.1 == s.last }) is .Some(i) { let (ox, oy) = (((w - std.num.min(s.plates[i].2, w)) / 2).to_i64(), ((h - std.num.min(s.plates[i].3, h)) / 2).to_i64()); let _ = b.g.show(mut b.u, s.last, ox, oy) }
+        }
+        let (px, py, pw, ph) = (dx.to_f32() / k, dy.to_f32() / k, dw.to_f32() / k, dh.to_f32() / k)
+        for q in s.strokes { if q.page == s.page { show_stroke(mut b, q, px, py, pw, ph) } }
+        if s.tool == 1 && s.x >= 0.0 && b.app.now - s.moved < REST * 3.0 {
+            b.u.l.round(s.x - 13.0, s.y - 13.0, 26.0, 26.0, 13.0, 0x30FF2020)
+            b.u.l.round(s.x - 8.0, s.y - 8.0, 16.0, 16.0, 8.0, 0x70FF2828)
+            b.u.l.round(s.x - 4.5, s.y - 4.5, 9.0, 9.0, 4.5, 0xFFFF3B3B)
+            b.u.l.round(s.x - 2.0, s.y - 2.0, 4.0, 4.0, 2.0, 0xFFFFE2E2)
+        }
+    }
+    if !s.typed.is_empty() {
+        let q = "Go to ${s.typed} of $n"
+        let tw = b.u.measure(vein.SOFT_BOLD, 16.0, q) + 36.0
+        b.u.l.round((ww - tw) / 2.0, hh - 96.0, tw, 40.0, 20.0, 0xD8181414)
+        b.u.word_mid(vein.SOFT_BOLD, 16.0, q, ww / 2.0, hh - 76.0, 0xFFFFFFFF)
+    }
+    // The controls, while the pointer moves.
+    let near = s.y > hh - 90.0 && s.x < 460.0 && s.x >= 0.0
+    let awake = b.app.now - s.moved < REST || near && !b.app.touch || s.tool >= 2 || b.app.menu is .Some(_)
+    if awake && !s.grid && !s.end { show_bar(mut b, s, n); if s.tool < 2 { b.u.wake(REST + 30.0 - std.f64.min(b.app.now - s.moved, REST)) } }
+    if s.tool == 1 { b.u.wake(REST * 3.0 + 30.0) }
+    b.show = .Some(s)
+}
+
+priv fn show_stroke(mut b: Body, q: Stroke, x: f32, y: f32, w: f32, h: f32) {
+    if q.pts.len() == 0 { return }
+    let from = b.u.l.mark()
+    // Curves through the middles of the pieces, so that a quick hand still draws a round line.
+    let n = q.pts.len()
+    let (ax, ay) = (x + q.pts[0].0 * w, y + q.pts[0].1 * h)
+    b.u.l.path.point(ax, ay)
+    if n == 1 { b.u.l.path.point(ax + 0.1, ay) }
+    for i in 1..n {
+        let (cx, cy) = (x + q.pts[i - 1].0 * w, y + q.pts[i - 1].1 * h)
+        let (ex, ey) = (x + q.pts[i].0 * w, y + q.pts[i].1 * h)
+        let (mx, my) = if i + 1 < n { ((cx + ex) / 2.0, (cy + ey) / 2.0) } else { (ex, ey) }
+        for t in 1..5u8 { let k = t.to_f32() / 4.0; let j = 1.0 - k; b.u.l.path.point(j * j * ax + 2.0 * j * k * cx + k * k * mx, j * j * ay + 2.0 * j * k * cy + k * k * my) }
+        ax = mx
+        ay = my
+    }
+    b.u.l.path.end(false)
+    b.u.l.stroke(from, std.f32.max(q.wide * h, 1.0), 0.0, q.ink)
+}
+
+priv fn show_button(mut b: Body, ic: str, tip: str, x: f32, y: f32, z: f32, on: bool, cmd: str) {
+    let hot = b.u.tap(x, y, z, z, .Show(cmd.clone()))
+    b.u.tip(tip)
+    if on { b.u.l.round(x + 2.0, y + 2.0, z - 4.0, z - 4.0, (z - 4.0) / 2.0, 0xFFE5262E) } else if hot { b.u.l.round(x + 2.0, y + 2.0, z - 4.0, z - 4.0, (z - 4.0) / 2.0, 0x38FFFFFF) }
+    b.u.icon(ic, x + (z - 19.0) / 2.0, y + (z - 19.0) / 2.0, 19.0, 0xFFFFFFFF)
+}
+
+priv fn show_bar(mut b: Body, s: Show, n: u64) {
+    let z: f32 = if b.app.touch { 48.0 } else { 40.0 }
+    let said = "${s.page + 1} / $n"
+    let nw = b.u.measure(vein.SOFT_BOLD, 13.5, said) + 18.0
+    let secs = ((b.app.now - s.began) / 1000.0).to_u64()
+    let clock = if secs >= 3600 { "${secs / 3600}:${two(secs / 60 % 60)}:${two(secs % 60)}" } else { "${secs / 60}:${two(secs % 60)}" }
+    let cw = b.u.measure(vein.SOFT, 12.5, clock) + 20.0
+    let inks = s.tool == 2 || s.tool == 3
+    let w = z * 9.0 + nw + cw + 14.0
+    let (x, y): (f32, f32) = (14.0, b.u.h - z - 14.0)
+    if w > b.u.w - 28.0 { w = b.u.w - 28.0 }
+    b.u.l.round(x, y, w, z, z / 2.0, 0xD8181414)
+    b.u.l.ring(x, y, w, z, z / 2.0, 1.0, 0x30FFFFFF)
+    // A press between the buttons is not a press on the slide.
+    let _ = b.u.zone(x, y, w, z, .Tap(.Show("")))
+    let cx = x + 5.0
+    show_button(mut b, "back", "Previous", cx, y, z, false, "prev")
+    cx += z
+    b.u.word_mid(vein.SOFT_BOLD, 13.5, said, cx + nw / 2.0, y + z / 2.0, 0xFFFFFFFF)
+    cx += nw
+    show_button(mut b, "fore", "Next", cx, y, z, false, "next")
+    cx += z
+    show_button(mut b, "grid", "All slides (G)", cx, y, z, false, "grid")
+    cx += z
+    show_button(mut b, "laser", "Laser pointer (L)", cx, y, z, s.tool == 1, "laser")
+    cx += z
+    show_button(mut b, "pen", "Pen (P)", cx, y, z, s.tool == 2, "pen")
+    cx += z
+    show_button(mut b, "mark", "Marker (M)", cx, y, z, s.tool == 3, "marker")
+    cx += z
+    show_button(mut b, "eraser", "Eraser (E). Press again to clear the slide.", cx, y, z, s.tool == 4, "eraser")
+    cx += z
+    show_button(mut b, "dark", "Black screen (B)", cx, y, z, s.blank == 1, "black")
+    cx += z
+    b.u.word_mid(vein.SOFT, 12.5, clock, cx + cw / 2.0, y + z / 2.0, 0xFFC9C2C2)
+    cx += cw
+    show_button(mut b, "leave", "End the show (Esc)", cx, y, z, false, "end")
+    // The second hand of the clock.
+    b.u.wake(1000.0 - (b.app.now - s.began) % 1000.0 + 5.0)
+    if inks {
+        let ix = x + 5.0 + z + nw + z * 3.0
+        b.u.l.round(ix, y - z - 6.0, z * 4.0 + 10.0, z, z / 2.0, 0xD8181414)
+        let _ = b.u.zone(ix, y - z - 6.0, z * 4.0 + 10.0, z, .Tap(.Show("")))
+        for i in 0..PENS.len() {
+            let bx = ix + 5.0 + i.to_f32() * z
+            let hot = b.u.tap(bx, y - z - 6.0, z, z, .Show("ink:$i"))
+            b.u.tip(PENS[i].1)
+            let r: f32 = if hot { 10.0 } else { 8.5 }
+            b.u.l.round(bx + z / 2.0 - r - 2.0, y - z / 2.0 - 6.0 - r - 2.0, 2.0 * r + 4.0, 2.0 * r + 4.0, r + 2.0, if i == b.app.show_ink { 0xFFFFFFFF } else { 0x50FFFFFF })
+            b.u.l.round(bx + z / 2.0 - r, y - z / 2.0 - 6.0 - r, 2.0 * r, 2.0 * r, r, PENS[i].0)
+        }
+    }
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// All slides side by side, to go to one of them.
+priv fn show_grid(mut b: Body, mut s: Show) {
+    let (ww, hh) = (b.u.w, b.u.h)
+    b.u.l.rect(0.0, 0.0, ww, hh, 0xFF161213)
+    let n = s.book[0].count()
+    let cols = std.num.max((ww / (if b.app.touch { 250.0 } else { 270.0 })).to_u64(), 2)
+    let gap: f32 = 20.0
+    let cw = (ww - gap * (cols + 1).to_f32()) / cols.to_f32()
+    let (pw, ph) = s.book[0].size(0)
+    let ch = cw * (ph / std.f64.max(pw, 1.0)).to_f32()
+    let row = ch + 34.0
+    let all = 60.0 + row * ((n + cols - 1) / cols).to_f32() + 20.0
+    if s.fresh { s.fresh = false; let to = (s.page / cols).to_f32() * row - hh / 2.0 + row; b.u.scroll_to("showgrid", vein.within32(to, 0.0, std.f32.max(all - hh, 0.0))) }
+    let at = b.u.open("showgrid", 0.0, 0.0, ww, hh)
+    let k = b.u.k
+    for i in 0..n {
+        let (x, y) = (gap + (i % cols).to_f32() * (cw + gap), 60.0 + (i / cols).to_f32() * row - at)
+        if y + row < 0.0 || y > hh { continue }
+        let hot = b.u.tap(x - 6.0, y - 6.0, cw + 12.0, row, .Show("page:$i"))
+        let here = i == s.page
+        if here || hot { b.u.l.round(x - 5.0, y - 5.0, cw + 10.0, ch + 10.0, 5.0, if here { 0xFFE5262E } else { 0x60FFFFFF }) }
+        b.u.l.rect(x, y, cw, ch, 0xFF2A2425)
+        let src = "showthumb:$i.${s.turn}@${(cw * k).to_u64()}"
+        if !b.g.show(mut b.u, src, (x * k + 0.5).to_i64(), (y * k + 0.5).to_i64()) && s.thumbs.find_index({ q => q.1 == src }) is .None { s.thumbs.push((i, src)) }
+        b.u.word_mid(vein.SOFT, 12.5, if s.hidden.contains(i) { b.u.l.rect(x, y, cw, ch, 0x9A171213); "${i + 1}, hidden" } else { "${i + 1}" }, x + cw / 2.0, y + ch + 15.0, if here { 0xFFFFFFFF } else { 0xFFA79F9F })
+    }
+    b.u.close("showgrid", all)
+    b.u.l.rect(0.0, 0.0, ww, 44.0, 0xF0161213)
+    let _ = b.u.zone(0.0, 0.0, ww, 44.0, .Tap(.Show("")))
+    let _ = b.u.word(vein.SOFT_BOLD, 15.0, atrium.txt.stem(s.path), 20.0, 23.0, ww - 100.0, 0xFFFFFFFF)
+    show_button(mut b, "x", "Back to the slide", ww - 48.0, 2.0, 40.0, false, "grid")
+}
+
+/// Makes the slide that is due, or the one after it. True when there was something to do.
+pub fn show_develop(mut b: Body) -> bool needs { std.sys.Fs } {
+    let .Some(s0) = show_take(mut b) else { return false }
+    let s = s0
+    if s.book.len() == 0 || !s.why.is_empty() || b.win.0 == 0 { b.show = .Some(s); return false }
+    let (w, h) = b.win
+    let n = s.book[0].count()
+    let did = false
+    if s.grid {
+        for i in 0..s.thumbs.len() {
+            let (p, src) = (s.thumbs[i].0, s.thumbs[i].1.clone())
+            if !b.g.has(src) && !s.hidden.contains(p) && s.book[0].skipped(p) { s.hidden.push(p) }
+            if b.g.has(src) { continue }
+            let at = std.text.find(src, "@") ?? 0
+            let tw = std.num.parse_u64(src[at + 1..src.len()]) ?? 200
+            let (pw, ph) = s.book[0].size(p)
+            let k = tw.to_f64() / std.f64.max(pw, 1.0)
+            let q = s.book[0].render(mut b.u.f, p, k, vein.Box.new(0, 0, tw.to_i64(), std.num.max((ph * k + 0.5).to_i64(), 1)))
+            b.g.hang(src, src, q.w, q.h, q.px, b.u.frame)
+            did = true
+            break
+        }
+        // Those out of sight went again; they are made anew when they come back.
+        if !did { let keep: Vec<(u64, str)> = []; for q in s.thumbs { if b.g.has(q.1) { keep.push((q.0, q.1.clone())) } }; s.thumbs = keep }
+    } else if s.page < n {
+        // The one on show, then the next, then the one before.
+        let order: Vec<u64> = [s.page]
+        if next_page(mut s, s.page) is .Some(q) { order.push(q) }
+        for p in order {
+            let (_, _, dw, dh, k) = lie(s, p, w, h)
+            let src = "show:$p.${s.turn}@${dw}x$dh"
+            if b.g.has(src) { continue }
+            // Two screens' worth is held: this slide and the one that comes.
+            let i: u64 = 0
+            while i < s.plates.len() { if !order.contains(s.plates[i].0) && s.plates[i].1 != s.last || !b.g.has(s.plates[i].1) { b.g.drop(s.plates[i].1); let _ = s.plates.remove(i) catch { _ => break } } else { i += 1 } }
+            let q = s.book[0].render(mut b.u.f, p, k, vein.Box.new(0, 0, dw.to_i64(), dh.to_i64()))
+            s.book[0].ease()
+            b.g.hang(src, src, q.w, q.h, q.px, b.u.frame)
+            s.plates.push((p, src, dw, dh))
+            did = true
+            break
+        }
+        if !did && !s.links.contains(s.page) { let v = s.book[0].links_with(mut b.u.f, s.page); if s.links.len() > 40 { s.links = Map.new() }; s.links.insert(s.page, v); did = true }
+    }
+    b.show = .Some(s)
+    if did { b.dirty = true }
+    did
+}
+
+/// Whether something is on screen that has not been made yet.
+priv fn show_lacks(b: Body) -> bool {
+    let .Some(s) = b.show else { return false }
+    if s.book.len() == 0 || !s.why.is_empty() || b.win.0 == 0 { return false }
+    if s.grid { for q in s.thumbs { if !b.g.has(q.1) { return true } }; return false }
+    if s.page >= s.book[0].count() { return false }
+    let (_, _, dw, dh, _) = lie(s, s.page, b.win.0, b.win.1)
+    !b.g.has("show:${s.page}.${s.turn}@${dw}x$dh")
+}
+
+/// The next slide that its maker wants seen.
+priv fn next_page(mut s: Show, from: u64) -> Option<u64> needs { std.sys.Fs } {
+    let n = s.book[0].count()
+    let p = from + 1
+    while p < n && s.book[0].skipped(p) { p += 1 }
+    if p < n { .Some(p) } else { .None }
+}
+
+priv fn back_page(mut s: Show, from: u64) -> Option<u64> needs { std.sys.Fs } {
+    let p = from
+    while p > 0 { p -= 1; if !s.book[0].skipped(p) { return .Some(p) } }
+    .None
+}
+
+// ── Hands and keys ──────────────────────────────────────────────────────────────────────────
+
+pub fn show_do(mut b: Body, cmd: str) needs { std.sys.Fs } {
+    let .Some(s0) = show_take(mut b) else { return }
+    let s = s0
+    b.dirty = true
+    let c = std.text.find(cmd, ":") ?? cmd.len()
+    let arg = if c < cmd.len() { std.num.parse_u64(cmd[c + 1..cmd.len()]) ?? 0 } else { 0 }
+    let ready = s.book.len() > 0
+    match cmd[0..c] {
+        "next" => if s.blank > 0 { s.blank = 0 } else if s.end { b.show = .Some(s); show_end(mut b); return } else if ready { if next_page(mut s, s.page) is .Some(p) { s.page = p } else { s.end = true } },
+        "prev" => if s.blank > 0 { s.blank = 0 } else if s.end { s.end = false } else if ready { if back_page(mut s, s.page) is .Some(p) { s.page = p } },
+        "first" => { s.page = 0; s.end = false; s.blank = 0 },
+        "last" => if ready { s.page = s.book[0].count() - 1; s.end = false; s.blank = 0 },
+        "page" => { if ready { s.page = std.num.min(arg, s.book[0].count() - 1) }; s.grid = false; s.end = false; s.blank = 0 },
+        "grid" => { s.grid = !s.grid; s.fresh = true; s.end = false; s.blank = 0; if !s.grid { for q in s.thumbs { b.g.drop(q.1) }; s.thumbs = [] } },
+        "black" => { s.blank = if s.blank == 1 { 0 } else { 1 } },
+        "white" => { s.blank = if s.blank == 2 { 0 } else { 2 } },
+        "laser" => s.tool = if s.tool == 1 { 0 } else { 1 },
+        "pen" => s.tool = if s.tool == 2 { 0 } else { 2 },
+        "marker" => s.tool = if s.tool == 3 { 0 } else { 3 },
+        "eraser" => if s.tool == 4 { let p = s.page; s.strokes.retain { q => q.page != p }; s.tool = 0 } else { s.tool = 4 },
+        "clear" => { let p = s.page; s.strokes.retain { q => q.page != p } },
+        "ink" => b.app.show_ink = std.num.min(arg, PENS.len() - 1),
+        "arrow" => s.tool = 0,
+        "end" => { b.show = .Some(s); show_end(mut b); return },
+        _ => (),
+    }
+    s.typed = ""
+    s.moved = b.app.now
+    b.show = .Some(s)
+}
+
+/// What the show does with something the person did. True when nobody else should hear of it.
+pub fn show_hand(mut b: Body, ev: Ev) -> bool needs { std.sys.Fs } {
+    let .Some(s0) = show_take(mut b) else { return false }
+    let s = s0
+    // Menus and the overview work like everywhere else.
+    if b.app.menu is .Some(_) { b.show = .Some(s); return false }
+    match ev {
+        .Move { x, y } => {
+            let far = std.f32.abs(x - s.x) + std.f32.abs(y - s.y) > 1.0
+            s.x = x
+            s.y = y
+            if far { s.moved = b.app.now }
+            b.u.px = x
+            b.u.py = y
+            b.u.over = true
+            if s.press is .Some(p) {
+                if s.drawing { show_draw(b, mut s, x, y, false) } else if s.tool == 4 { show_rub(b, mut s, x, y) }
+                let _ = p
+                b.dirty = true
+                b.show = .Some(s)
+                return true
+            }
+            if far { b.dirty = true }
+            b.show = .Some(s)
+            false
+        },
+        .Down { x, y, btn, touch, .. } => {
+            s.x = x
+            s.y = y
+            s.moved = b.app.now
+            b.dirty = true
+            b.app.touch = touch
+            let on = atrium.ui.at(b.u.zones, x, y) is .Some(_)
+            if s.grid || on && btn == 0 { b.show = .Some(s); return false }
+            if btn == 2 { b.show = .Some(s); show_menu(mut b, x, y); return true }
+            s.press = .Some((x, y, touch, b.app.now, btn))
+            if btn == 0 && (s.tool == 2 || s.tool == 3) && s.blank == 0 && !s.end { s.drawing = true; show_draw(b, mut s, x, y, true) }
+            if btn == 0 && s.tool == 4 { show_rub(b, mut s, x, y) }
+            b.show = .Some(s)
+            true
+        },
+        .Up { x, y, .. } => {
+            let .Some(p) = s.press else { b.show = .Some(s); return false }
+            s.press = .None
+            b.dirty = true
+            if s.drawing { s.drawing = false; b.show = .Some(s); return true }
+            let (dx, dy) = (x - p.0, y - p.1)
+            let tool = s.tool
+            b.show = .Some(s)
+            if tool == 4 { return true }
+            if std.f32.abs(dx) > 46.0 && std.f32.abs(dx) > std.f32.abs(dy) * 1.3 { show_do(mut b, if dx < 0.0 { "next" } else { "prev" }); return true }
+            if std.f32.abs(dx) + std.f32.abs(dy) > 24.0 { return true }
+            if p.2 && b.app.now - p.3 > 480.0 { show_menu(mut b, x, y); return true }
+            if p.4 == 1 { return true }
+            if show_link(mut b, x, y) { return true }
+            // A finger on the left edge goes back; everywhere else a press goes on.
+            show_do(mut b, if p.2 && x < b.u.w * 0.22 { "prev" } else { "next" })
+            // Turning a page with a click does not call up the controls.
+            if !p.2 { if show_take(mut b) is .Some(q0) { let q = q0; q.moved = b.app.now - REST; b.show = .Some(q) } }
+            true
+        },
+        .Cancel => { s.press = .None; s.drawing = false; b.show = .Some(s); false },
+        .Wheel { dy, dx, .. } => {
+            let grid = s.grid
+            let soon = b.app.now - s.typed_at < 160.0
+            s.typed_at = b.app.now
+            b.show = .Some(s)
+            if grid { return false }
+            if !soon { show_do(mut b, if dy + dx > 0.0 { "next" } else { "prev" }) }
+            true
+        },
+        .Pinch { .. } => { b.show = .Some(s); true },
+        .Leave => { s.x = -1.0; b.show = .Some(s); false },
+        .Key { name, mods } => { b.show = .Some(s); show_key(mut b, name, mods); true },
+        .Text(t) => { b.show = .Some(s); show_text(mut b, t); true },
+        .Paste(_) => { b.show = .Some(s); true },
+        .Active(_) => { b.show = .Some(s); false },
+    }
+}
+
+priv fn show_key(mut b: Body, k: str, mods: u8) needs { std.sys.Fs } {
+    let grid = if b.show is .Some(s) { s.grid } else { false }
+    let typed = if b.show is .Some(s) { s.typed.clone() } else { "" }
+    let ctrl = mods & CTRL != 0
+    let cols: i64 = std.num.max((b.u.w / 270.0).to_i64(), 2)
+    if grid {
+        let step: i64 = match k { "ArrowRight" => 1, "ArrowLeft" => -1, "ArrowDown" => cols, "ArrowUp" => -cols, _ => 0 }
+        if step != 0 { if show_take(mut b) is .Some(s0) { let s = s0; let n = if s.book.len() > 0 { s.book[0].count().to_i64() } else { 1 }; s.page = std.num.clamp(s.page.to_i64() + step, 0, n - 1).to_u64(); s.fresh = true; b.show = .Some(s); b.dirty = true }; return }
+        if k == "Enter" || k == "Escape" || k == " " { show_do(mut b, "grid"); return }
+    }
+    if k == "Escape" {
+        let tool = if b.show is .Some(s) { s.tool } else { 0 }
+        if !typed.is_empty() || tool > 0 { show_do(mut b, "arrow") } else { show_do(mut b, "end") }
+        return
+    }
+    if k == "Enter" && !typed.is_empty() { let n = std.num.parse_u64(typed) ?? 1; show_do(mut b, "page:${std.num.max(n, 1) - 1}"); return }
+    if ctrl { match k { "P" => show_do(mut b, "pen"), "L" => show_do(mut b, "laser"), "A" => show_do(mut b, "arrow"), "I" => show_do(mut b, "marker"), "E" => show_do(mut b, "eraser"), _ => () }; return }
+    match k {
+        "ArrowRight" | "ArrowDown" | "PageDown" | "Enter" => show_do(mut b, "next"),
+        "ArrowLeft" | "ArrowUp" | "PageUp" | "Backspace" => show_do(mut b, "prev"),
+        "Home" => show_do(mut b, "first"),
+        "End" => show_do(mut b, "last"),
+        "F5" => (),
+        _ => (),
+    }
+    // Keys do not call up the controls.
+    if show_take(mut b) is .Some(q0) { let q = q0; q.moved = b.app.now - REST; b.show = .Some(q) }
+}
+
+priv fn show_text(mut b: Body, t: str) needs { std.sys.Fs } {
+    for c in t.split("") {
+        if c.is_empty() { continue }
+        let x: [u8] = c
+        if x[0] >= '0' && x[0] <= '9' { if show_take(mut b) is .Some(s0) { let s = s0; if s.typed.len() < 5 { s.typed.push(c) }; b.show = .Some(s); b.dirty = true }; continue }
+        match std.text.lower(c) {
+            " " | "n" => show_do(mut b, "next"),
+            "p" => show_do(mut b, "pen"),
+            "b" | "." => show_do(mut b, "black"),
+            "w" | "," => show_do(mut b, "white"),
+            "g" | "-" => show_do(mut b, "grid"),
+            "l" => show_do(mut b, "laser"),
+            "m" => show_do(mut b, "marker"),
+            "e" => show_do(mut b, "eraser"),
+            "a" => show_do(mut b, "arrow"),
+            _ => (),
+        }
+    }
+    if show_take(mut b) is .Some(q0) { let q = q0; q.moved = b.app.now - REST; b.show = .Some(q) }
+}
+
+/// Follows a link under the pointer: to a slide, or out to the browser.
+priv fn show_link(mut b: Body, x: f32, y: f32) -> bool needs { std.sys.Fs } {
+    let .Some(s) = b.show else { return false }
+    if s.book.len() == 0 || s.blank > 0 || s.end { return false }
+    let (dx, dy, _, _, k) = lie(s, s.page, b.win.0, b.win.1)
+    let (px, py) = ((x * b.u.k - dx.to_f32()) / k.to_f32(), (y * b.u.k - dy.to_f32()) / k.to_f32())
+    let to: Option<(i64, str)> = .None
+    if s.links.get_view(s.page) is .Some(v) { for i in 0..v.len() { if px >= v[i].box[0] && px <= v[i].box[2] && py >= v[i].box[1] && py <= v[i].box[3] { to = .Some((v[i].page, v[i].url.clone())) } } }
+    let .Some(q) = to else { return false }
+    if q.0 >= 0 { show_do(mut b, "page:${q.0}") } else { send(mut b, .Url(q.1), "") }
+    true
+}
+
+priv fn show_menu(mut b: Body, x: f32, y: f32) {
+    let .Some(s) = b.show else { return }
+    let n = if s.book.len() > 0 { s.book[0].count() } else { 0 }
+    let v: Vec<atrium.app.Item> = [
+        si("Next", "fore", "next", false), si("Previous", "back", "prev", false), si("First slide", "return", "first", false), si("Last slide", "flow", "last", false),
+        si("All slides", "grid", "grid", false),
+        si("Laser pointer", "laser", "laser", true), si("Pen", "pen", "pen", false), si("Marker", "mark", "marker", false), si("Eraser", "eraser", "eraser", false), si("Clear this slide", "trash", "clear", false),
+        si("Black screen", "dark", "black", true), si("White screen", "max", "white", false),
+        si("End the show", "leave", "end", true),
+    ]
+    b.app.menu = .Some(atrium.app.Menu { x: x.to_f64(), y: y.to_f64(), title: "${s.page + 1} of $n", items: v })
+    b.dirty = true
+}
+
+priv fn si(label: str, icon: str, cmd: str, line: bool) -> atrium.app.Item { atrium.app.Item { label: label.clone(), icon: icon.clone(), msg: .Show(cmd.clone()), line } }
+
+priv fn show_spot(b: Body, s: Show, x: f32, y: f32) -> (f32, f32) {
+    if s.book.len() == 0 { return (0.0, 0.0) }
+    let (dx, dy, dw, dh, _) = lie(s, s.page, b.win.0, b.win.1)
+    ((x * b.u.k - dx.to_f32()) / dw.to_f32(), (y * b.u.k - dy.to_f32()) / dh.to_f32())
+}
+
+priv fn show_draw(b: Body, mut s: Show, x: f32, y: f32, first: bool) {
+    let p = show_spot(b, s, x, y)
+    if first {
+        let c = PENS[std.num.min(b.app.show_ink, PENS.len() - 1)].0
+        let mark = s.tool == 3
+        s.strokes.push(Stroke { page: s.page, ink: if mark { (if c == 0xFF111111 || c == 0xFFFFFFFF { 0xFFD84D } else { c & 0xFFFFFF }) | 0x66000000 } else { c }, wide: if mark { 0.032 } else { 0.0052 }, pts: [p] })
+        return
+    }
+    let i = s.strokes.len()
+    if i == 0 { return }
+    let l = s.strokes[i - 1].pts[s.strokes[i - 1].pts.len() - 1]
+    if std.f32.abs(l.0 - p.0) + std.f32.abs(l.1 - p.1) > 0.0015 && s.strokes[i - 1].pts.len() < 20000 { s.strokes[i - 1].pts.push(p) }
+}
+
+priv fn show_rub(b: Body, mut s: Show, x: f32, y: f32) {
+    let p = show_spot(b, s, x, y)
+    let page = s.page
+    s.strokes.retain { q => q.page != page || !near_line(q, p) }
+}
+
+priv fn near_line(q: Stroke, p: (f32, f32)) -> bool {
+    let r = 0.012 + q.wide / 2.0
+    for i in 0..q.pts.len() {
+        let a = q.pts[if i == 0 { 0 } else { i - 1 }]
+        let e = q.pts[i]
+        // Shares of the width count for more than shares of the height, as slides are wider.
+        let (vx, vy) = ((e.0 - a.0) * 1.6, e.1 - a.1)
+        let (wx, wy) = ((p.0 - a.0) * 1.6, p.1 - a.1)
+        let l = vx * vx + vy * vy
+        let t = if l > 0.0 { vein.within32((wx * vx + wy * vy) / l, 0.0, 1.0) } else { 0.0 }
+        if std.f32.abs(wx - t * vx) < r && std.f32.abs(wy - t * vy) < r { return true }
+    }
+    false
+}
+
+/// Whether the pointer should be out of sight: it rests, or a light stands in for it.
+pub fn show_blind(b: Body) -> bool { if b.show is .Some(s) { b.app.menu is .None && !s.grid && (s.tool == 1 || b.app.now - s.moved >= REST) } else { false } }

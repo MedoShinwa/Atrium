@@ -1,0 +1,60 @@
+/// The microphone. Windows fills one small piece of memory after another and tells the window each
+/// time; nothing of it exists while nobody speaks.
+namespace atrium.win
+
+/// What records, the pieces of memory it fills, and what has come in since the last turn.
+struct Ear { dev: u64, parts: Vec<u64>, got: Vec<u8> }
+
+fn Ear.new() -> Ear { Ear { dev: 0, parts: [], got: [] } }
+
+/// A tenth of a second: 16,000 numbers of two bytes in one.
+const PART: u64 = 3200
+/// How long the head of a piece is, which lies in front of the sound itself.
+const HEAD: u64 = 48
+
+/// Begins to record. Answers why it can't, or nothing.
+fn Ear.open(mut e: Ear, h: u64) -> str needs { glass.Win } {
+    if e.dev != 0 { return "" }
+    // One ear, 16,000 times a second, 16 bits, no compression.
+    let kind: Vec<u8> = Vec.filled(18, 0u8)
+    for q in [(0u64, 2u64, 1u64), (2, 2, 1), (4, 4, 16000), (8, 4, 32000), (12, 2, 2), (14, 2, 16)] { glass.set(mut kind, q.0, q.1, q.2) }
+    let dev: u64 = 0
+    // Windows tells this window, and picks the microphone that is set there.
+    let no = glass.Win.ear_open(mut dev, 0xFFFFFFFF, kind, h, 0, 0x10000)
+    if no == 4 { return "Another program holds the microphone." }
+    if no != 0 || dev == 0 { return "Windows gives Atrium no microphone. Is one connected, and may desktop apps use it? That is under Settings, Privacy, Microphone." }
+    e.dev = dev
+    e.got = []
+    for _ in 0..4u8 {
+        let p = glass.Win.alloc(0x40, HEAD + PART)
+        if p == 0 { break }
+        let head: Vec<u8> = Vec.filled(HEAD, 0u8)
+        glass.set(mut head, 0, 8, p + HEAD)
+        glass.set(mut head, 8, 4, PART)
+        glass.Win.poke(p, head, HEAD)
+        e.parts.push(p)
+        if glass.Win.ear_ready(dev, p, HEAD.to_u32()) == 0 { let _ = glass.Win.ear_give(dev, p, HEAD.to_u32()) }
+    }
+    if glass.Win.ear_start(dev) != 0 { e.close(); return "The microphone doesn't start. Unplug it and plug it in again." }
+    ""
+}
+
+/// A piece is full: what is in it is kept, and it is given back to be filled again.
+fn Ear.filled(mut e: Ear, dev: u64, p: u64) needs { glass.Win } {
+    if e.dev == 0 || dev != e.dev || !e.parts.contains(p) { return }
+    let head = glass.grab(p, HEAD)
+    let n = std.num.min(glass.le(head, 12, 4), PART)
+    e.got.push_bytes(glass.grab(p + HEAD, n))
+    let _ = glass.Win.ear_give(dev, p, HEAD.to_u32())
+}
+
+fn Ear.close(mut e: Ear) needs { glass.Win } {
+    if e.dev == 0 { return }
+    let dev = e.dev
+    // From here on what Windows still tells is of no interest.
+    e.dev = 0
+    let _ = glass.Win.ear_stop(dev)
+    for p in e.parts { let _ = glass.Win.ear_done(dev, p, HEAD.to_u32()); let _ = glass.Win.free(p) }
+    e.parts = []
+    let _ = glass.Win.ear_close(dev)
+}

@@ -1,0 +1,190 @@
+/// The syringe: a glass barrel full of blood, a steel needle, a plunger. It stands along its own y,
+/// the needle's point at 0.
+namespace film
+
+const GLASS: f32 = 0.235
+const FULL: f32 = 2.62
+pub const TALL: f32 = 3.86
+
+/// A ring or a disc around the axis, with a softened edge.
+@inline(always)
+fn disc(r: f32, y: f32, wide: f32, y0: f32, y1: f32, e: f32) -> f32 {
+    let a = r - (wide - e)
+    let b = (y - (y0 + y1) * 0.5).abs() - ((y1 - y0) * 0.5 - e)
+    let (ax, bx) = (hi(a, 0.0), hi(b, 0.0))
+    std.f32.sqrt(ax * ax + bx * bx) + lo(hi(a, b), 0.0) - e
+}
+
+@inline(always)
+fn slab3(x: f32, y: f32, z: f32, w: f32, h: f32, d: f32, e: f32) -> f32 {
+    let (a, b, c) = (x.abs() - w + e, y.abs() - h + e, z.abs() - d + e)
+    let (p, q, r) = (hi(a, 0.0), hi(b, 0.0), hi(c, 0.0))
+    std.f32.sqrt(p * p + q * q + r * r) + lo(hi(a, hi(b, c)), 0.0) - e
+}
+
+const STEEL: u8 = 1
+const HUB: u8 = 2
+const BLOOD: u8 = 3
+const RUBBER: u8 = 4
+const CLEAR: u8 = 5
+
+/// How far the nearest solid part is, and which one.
+fn solid(p: V3) -> (f32, u8) {
+    let r = std.f32.sqrt(p.x * p.x + p.z * p.z)
+    let y = p.y
+    // The needle is cut slantwise at its point.
+    let cut = (y - 0.075 - p.x * 5.0) * 0.196
+    let best = hi(disc(r, y, 0.0165, 0.0, 1.0, 0.002), -cut - 0.0)
+    let m = STEEL
+    if y < 0.7 { return (best, m) }
+    // The hub: a cone with a collar.
+    let cone = (r - mix(0.052, 0.098, sat((y - 0.93) / 0.3))) * 0.985
+    let hub = hi(cone, (y - 1.08).abs() - 0.16)
+    hub = lo(hub, disc(r, y, 0.118, 1.16, 1.25, 0.012))
+    if hub < best { best = hub; m = HUB }
+    let nose = lo(disc(r, y, 0.085, 1.22, 1.36, 0.004), disc(r, y, GLASS + 0.004, 1.335, 1.375, 0.012))
+    if nose < best { best = nose; m = CLEAR }
+    let liquid = disc(r, y, 0.212, 1.372, FULL, 0.012)
+    if liquid < best { best = liquid; m = BLOOD }
+    let rib = 0.007 * std.f32.cos((y - FULL) * 74.0)
+    let stop = disc(r, y, 0.209 + rib, FULL - 0.004, FULL + 0.19, 0.014) * 0.8
+    if stop < best { best = stop; m = RUBBER }
+    let mid = (FULL + 0.19 + TALL) * 0.5
+    let half = (TALL - FULL - 0.19) * 0.5
+    let rod = lo(slab3(p.x, y - mid, p.z, 0.150, half, 0.020, 0.008), slab3(p.x, y - mid, p.z, 0.020, half, 0.150, 0.008))
+    rod = lo(rod, disc(r, y, 0.262, TALL - 0.055, TALL, 0.018))
+    // Wings for two fingers.
+    let wx = hi(p.x.abs() - 0.27, 0.0)
+    let wing = std.f32.sqrt(wx * wx + p.z * p.z) - 0.245
+    let wy = (y - 3.13).abs() - 0.034
+    let wings = std.f32.sqrt(hi(wing + 0.014, 0.0) * hi(wing + 0.014, 0.0) + hi(wy + 0.014, 0.0) * hi(wy + 0.014, 0.0)) + lo(hi(wing, wy) + 0.014, 0.0) - 0.014
+    // The wings have a hole for the plunger.
+    rod = lo(rod, hi(wings, 0.206 - r))
+    if rod < best { best = rod; m = CLEAR }
+    (best, m)
+}
+
+/// Where a line goes into an upright cylinder and where it leaves it.
+@inline
+fn pipe(o: V3, d: V3, r: f32, y0: f32, y1: f32) -> (f32, f32) {
+    let a = d.x * d.x + d.z * d.z
+    let b = o.x * d.x + o.z * d.z
+    let c = o.x * o.x + o.z * o.z - r * r
+    let near: f32 = -1.0e9
+    let far: f32 = 1.0e9
+    if a > 1.0e-7 {
+        let q = b * b - a * c
+        if q <= 0.0 { return (1.0, 0.0) }
+        let e = std.f32.sqrt(q)
+        near = (-b - e) / a
+        far = (-b + e) / a
+    } else if c > 0.0 { return (1.0, 0.0) }
+    if d.y.abs() > 1.0e-7 {
+        let (u, v) = ((y0 - o.y) / d.y, (y1 - o.y) / d.y)
+        near = hi(near, lo(u, v))
+        far = lo(far, hi(u, v))
+    } else if o.y < y0 || o.y > y1 { return (1.0, 0.0) }
+    (near, far)
+}
+
+/// The syringe along a line of sight: how far, its light, and how much it hides.
+pub fn needle_ray(w: World, s: Shot, o0: V3, d0: V3, mirrored: bool) -> (f32, V3, f32) {
+    let .Some(pose) = s.needle else { return (0.0, NONE, 0.0) }
+    let o = pose.within(o0)
+    let d = pose.turn_in(d0)
+    let (a, b) = pipe(o, d, 0.53, -0.01, TALL + 0.01)
+    if b <= a || b <= 0.0 { return (0.0, NONE, 0.0) }
+    let t = hi(a, 0.0)
+    let m: u8 = 0
+    let small: f32 = if mirrored { 0.004 } else { 0.0012 }
+    for _ in 0..90u32 {
+        let p = o.plus(d, t)
+        let (q, k) = solid(p)
+        if q < small { m = k; break }
+        t += q
+        if t > b { break }
+    }
+    let c = NONE
+    let full: f32 = 0.0
+    if m != 0 {
+        let p = o.plus(d, t)
+        let e: f32 = 0.0012
+        let q = solid(p).0
+        let n = v3(solid(v3(p.x + e, p.y, p.z)).0 - q, solid(v3(p.x, p.y + e, p.z)).0 - q, solid(v3(p.x, p.y, p.z + e)).0 - q).unit()
+        c = stuff(w, s, d0, pose.turn_out(n), m, p)
+        full = 1.0
+    }
+    // The glass before and behind it.
+    let (g0, g1) = pipe(o, d, GLASS, 1.36, 3.10)
+    if g1 > g0 && g1 > 0.0 {
+        if m == 0 || t > g1 {
+            let p = o.plus(d, g1)
+            let n = pose.turn_out(v3(-p.x / GLASS, 0.0, -p.z / GLASS))
+            let (q, _) = pane(s, d0, n)
+            c = c.scale(0.95).add(q.scale(0.35))
+            full = 1.0 - (1.0 - full) * 0.93
+        }
+        if g0 > 0.0 && (m == 0 || t > g0) {
+            let p = o.plus(d, g0)
+            let n = pose.turn_out(v3(p.x / GLASS, 0.0, p.z / GLASS))
+            let (q, f) = pane(s, d0, n)
+            // The scale printed on it.
+            let turn = std.f32.atan2(p.x, p.z)
+            // One on each side, so that it can be read however it turns.
+            if turn > PI * 0.5 { turn -= PI } else if turn < -PI * 0.5 { turn += PI }
+            let ink = w.label.at(0.5 + turn / 2.4, (3.10 - p.y) / 1.74).x * (0.35 + 0.65 * hi(n.dot(s.key), 0.0)) * s.gleam
+            let edge = powi5(1.0 - hi(-d0.dot(n), 0.0))
+            c = c.scale((1.0 - f) * (1.0 - 0.6 * edge) * (1.0 - sat(ink))).add(q).plus(v3(0.92, 0.70, 0.64), ink)
+            full = 1.0 - (1.0 - full) * (1.0 - f) * 0.94 * (1.0 - 0.5 * edge)
+            if m == 0 { t = g0 }
+        }
+    }
+    if full <= 0.0 { return (0.0, NONE, 0.0) }
+    (t, c, full)
+}
+
+/// One wall of glass: what it mirrors, and how strongly.
+fn pane(s: Shot, d: V3, n: V3) -> (V3, f32) {
+    let c = hi(-d.dot(n), 0.0)
+    let f = 0.045 + 0.955 * powi5(1.0 - c)
+    (sky(s, d.mirror(n)).scale(f + 0.20), f)
+}
+
+fn stuff(w: World, s: Shot, d: V3, n: V3, m: u8, p: V3) -> V3 {
+    let c = hi(-d.dot(n), 0.0)
+    let f = 0.04 + 0.96 * powi5(1.0 - c)
+    let r = sky(s, d.mirror(n))
+    let key = hi(n.dot(s.key), 0.0) * s.gleam
+    let rim = hi(n.dot(s.rim), 0.0) * s.gleam
+    let e: f32 = 0.0
+    for l in s.lamps { e += l.power }
+    let under = hi(-n.y, 0.0) * e
+    let light = v3(1.0, 0.55, 0.50).scale(key * 0.75).plus(v3(1.0, 0.09, 0.07), rim * 1.2 + under * 0.5).add(v3(0.030, 0.007, 0.008))
+    match m {
+        STEEL => r.scale(1.1).add(v3(0.34, 0.22, 0.21).scale(key * 0.8 + rim * 0.6 + 0.05 * s.gleam)).plus(v3(0.8, 0.05, 0.04), under * 0.3),
+        HUB => light.mul(v3(0.40, 0.022, 0.026)).plus(r, f),
+        BLOOD => {
+            // Thick and dark in the middle, alive at the edge, with slow clouds inside.
+            let q = swirl_at(w, (p.x + p.z) * 90.0 + s.t * 18.0, p.y * 70.0 - s.t * 10.0)
+            let g = (0.10 + 0.20 * q + 0.22 * c) * c
+            v3(0.36, 0.009, 0.012).scale(hi(g, 0.02) * (0.25 + 0.55 * s.gleam)).add(light.mul(v3(0.24, 0.006, 0.008)).scale(0.25 + 0.75 * c * c)).plus(r, f * 0.5)
+        },
+        RUBBER => light.mul(v3(0.035, 0.030, 0.032)).plus(r, f * 0.35),
+        _ => light.mul(v3(0.40, 0.33, 0.32)).plus(r, f * 0.8 + 0.02),
+    }
+}
+
+/// The scale: a line for each step, longer ones with a number, and the name.
+pub fn label(mut n: Pen) -> Plate {
+    let p = Plate.new(720, 1024)
+    let c = grey(1.0)
+    let y0: f32 = 1024.0 * (3.10 - 2.62) / 1.74
+    let step = (1024.0 * (3.10 - 1.46) / 1.74 - y0) / 50.0
+    for i in 0..51u32 {
+        let y = y0 + step * i.to_f32()
+        let l: f32 = if i % 10 == 0 { 120.0 } else if i % 5 == 0 { 84.0 } else { 54.0 }
+        n.bar(mut p, 300.0, y - 1.7, l, 3.4, c, c)
+        if i % 10 == 0 && i < 50 { let v = 5 - i / 10; let _ = n.write(mut p, Hand.new(STRONG, 58.0, c), "$v", 436.0, y + 20.0, 0.0) }
+    }
+    p
+}

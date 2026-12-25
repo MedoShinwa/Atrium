@@ -1,0 +1,522 @@
+/// The display list. A frame is recorded, then compared tile by tile with the last one, and only
+/// tiles whose contents changed are painted again. Still pages cost nothing.
+namespace vein
+
+@derive(Copy, Eq)
+pub enum Op { Fill, Round, Ring, Text, Shape, Stroke, Picture, Cell }
+
+@derive(Copy)
+pub struct Cmd { op: Op, clip: Box, area: Box, color: u32, x: f32, y: f32, w: f32, h: f32, r: f32, a: u64, b: u64 }
+
+pub struct Picture { id: u64, w: u64, h: u64, px: Vec<u32> }
+
+pub struct List {
+    cmds: Vec<Cmd>
+    ink: Vec<Gl>
+    path: Path
+    marks: Vec<u64>
+    clips: Vec<Box>
+    clip: Box
+    w: u64
+    h: u64
+    tiles: Vec<u64>
+    last: Vec<u64>
+    cols: u64
+    rows: u64
+    dirty: Vec<Box>
+    /// Everything recorded is scaled and then shifted: screen density, and cards on a dish.
+    k: f32
+    ox: f32
+    oy: f32
+    /// The part of the frame that stays while only what moves is recorded again.
+    still: Vec<u64>
+    held: [u64; 4]
+    /// What lies over the moving part, kept so that it can be laid over it again.
+    capped: [u64; 4]
+    over: Over
+}
+
+/// Menus and dialogs: recorded once, repeated over whatever moves below them.
+struct Over { cmds: Vec<Cmd>, ink: Vec<Gl>, ends: Vec<u64>, closed: Vec<bool>, pts: Vec<f32> }
+
+fn Over.new() -> Over { Over { cmds: [], ink: [], ends: [], closed: [], pts: [] } }
+
+pub const TILE: u64 = 64
+
+pub fn List.new() -> List {
+    let z = Box.new(0, 0, 0, 0)
+    List { cmds: [], ink: [], path: Path.new(), marks: [], clips: [], clip: z, w: 0, h: 0, tiles: [], last: [], cols: 0, rows: 0, dirty: [], k: 1.0, ox: 0.0, oy: 0.0, still: [], held: [0, 0, 0, 0], capped: [0, 0, 0, 0], over: Over.new() }
+}
+
+pub fn List.begin(mut l: List, w: u64, h: u64) {
+    l.cmds.clear()
+    l.ink.clear()
+    l.path.clear()
+    l.marks.clear()
+    l.clips.clear()
+    l.still.clear()
+    l.clip = Box.new(0, 0, w.to_i64(), h.to_i64())
+    if l.w != w || l.h != h {
+        l.w = w
+        l.h = h
+        l.cols = (w + TILE - 1) / TILE
+        l.rows = (h + TILE - 1) / TILE
+        l.last = Vec.filled(l.cols * l.rows, 0u64)
+    }
+}
+
+/// Marks the end of the still part. What comes after it can be recorded again by `rewind`.
+pub fn List.hold(mut l: List) {
+    l.still.clear()
+    for _ in 0..l.cols * l.rows { l.still.push(1) }
+    let n = l.cmds.len()
+    let t = std.mem.replace(mut l.still, Vec.new<u64>())
+    weigh(l, 0, n, mut t)
+    l.still = t
+    l.held = [n, l.ink.len(), l.path.ends.len(), l.path.pts.len()]
+    l.cap()
+    l.over = Over.new()
+}
+
+/// The moving part ends here; what follows lies over it.
+pub fn List.cap(mut l: List) { l.capped = [l.cmds.len(), l.ink.len(), l.path.ends.len(), l.path.pts.len()] }
+
+/// What was recorded since `cap` is kept for `recrown`.
+pub fn List.crown(mut l: List) {
+    let c = l.capped
+    let o = Over.new()
+    for i in c[0]..l.cmds.len() {
+        let q = l.cmds[i]
+        match q.op { .Text => { q.a -= c[1]; q.b -= c[1] }, .Shape | .Stroke => { q.a -= c[2]; q.b -= c[2] }, _ => () }
+        o.cmds.push(q)
+    }
+    if o.cmds.len() > 0 {
+        for i in c[1]..l.ink.len() { o.ink.push(l.ink[i]) }
+        for i in c[2]..l.path.ends.len() { o.ends.push(l.path.ends[i] - c[3] / 2); o.closed.push(l.path.closed[i]) }
+        for i in c[3]..l.path.pts.len() { o.pts.push(l.path.pts[i]) }
+    }
+    l.over = o
+}
+
+/// Lays the kept part over the moving part that was just recorded anew.
+pub fn List.recrown(mut l: List) {
+    if l.over.cmds.len() == 0 { return }
+    let (n1, n2, n3) = (l.ink.len(), l.path.ends.len(), l.path.pts.len() / 2)
+    for i in 0..l.over.cmds.len() {
+        let q = l.over.cmds[i]
+        match q.op { .Text => { q.a += n1; q.b += n1 }, .Shape | .Stroke => { q.a += n2; q.b += n2 }, _ => () }
+        l.cmds.push(q)
+    }
+    for i in 0..l.over.ink.len() { l.ink.push(l.over.ink[i]) }
+    for i in 0..l.over.ends.len() { l.path.ends.push(l.over.ends[i] + n3); l.path.closed.push(l.over.closed[i]) }
+    for i in 0..l.over.pts.len() { l.path.pts.push(l.over.pts[i]) }
+}
+
+/// The picture in `slot` is now another one of the same size, as when a film goes on: only the
+/// squares it lies in are painted again, and nothing is laid out for it.
+pub fn List.reprint(mut l: List, slot: u64, id: u64) {
+    if l.still.len() != l.cols * l.rows { return }
+    for i in 0..l.held[0] {
+        if !(l.cmds[i].op is .Picture) || l.cmds[i].a != slot || l.cmds[i].b == id { continue }
+        l.cmds[i].b = id
+        let t = std.mem.replace(mut l.still, Vec.new<u64>())
+        weigh(l, i, i + 1, mut t)
+        l.still = t
+    }
+}
+
+/// Drops the moving part, ready to record it anew. False when no frame was held at this size.
+pub fn List.rewind(mut l: List) -> bool {
+    if l.still.len() != l.cols * l.rows || l.still.len() == 0 { return false }
+    l.cmds.truncate(l.held[0])
+    l.ink.truncate(l.held[1])
+    l.path.ends.truncate(l.held[2])
+    l.path.closed.truncate(l.held[2])
+    l.path.pts.truncate(l.held[3])
+    l.clips.clear()
+    l.clip = Box.new(0, 0, l.w.to_i64(), l.h.to_i64())
+    true
+}
+
+/// Everything will be painted again.
+pub fn List.forget(mut l: List) { for i in 0..l.last.len() { l.last[i] = 0 } }
+
+pub fn List.push_clip(mut l: List, b: Box) { l.clips.push(l.clip); l.clip = l.clip.cut(b) }
+/// The same in the units everything else is drawn in.
+pub fn List.clip_to(mut l: List, x: f32, y: f32, w: f32, h: f32) { let b = l.device(x, y, w, h); l.push_clip(b) }
+
+/// Where a rectangle lands on the screen, on whole pixels.
+pub fn List.device(l: List, x: f32, y: f32, w: f32, h: f32) -> Box {
+    let x0 = near(x * l.k + l.ox)
+    let y0 = near(y * l.k + l.oy)
+    Box { x: x0, y: y0, w: near((x + w) * l.k + l.ox) - x0, h: near((y + h) * l.k + l.oy) - y0 }
+}
+
+priv fn near(v: f32) -> i64 { std.f32.floor(v + 0.5).to_i64() }
+
+pub fn List.rect(mut l: List, x: f32, y: f32, w: f32, h: f32, c: u32) {
+    let b = l.device(x, y, w, h)
+    if w > 0.0 && b.w < 1 { b.w = 1 }
+    if h > 0.0 && b.h < 1 { b.h = 1 }
+    l.fill(b, c)
+}
+
+pub fn List.pop_clip(mut l: List) {
+    let n = l.clips.len()
+    if n > 0 { l.clip = l.clips[n - 1]; l.clips.truncate(n - 1) }
+}
+
+priv fn put(mut l: List, c: Cmd) { if !c.area.cut(l.clip).empty() { l.cmds.push(c) } }
+
+priv fn around(x: f32, y: f32, w: f32, h: f32) -> Box {
+    let x0 = std.f32.floor(x).to_i64()
+    let y0 = std.f32.floor(y).to_i64()
+    Box { x: x0, y: y0, w: std.f32.ceil(x + w).to_i64() - x0, h: std.f32.ceil(y + h).to_i64() - y0 }
+}
+
+pub fn List.fill(mut l: List, b: Box, c: u32) {
+    if alpha(c) == 0 || b.empty() { return }
+    put(mut l, Cmd { op: .Fill, clip: l.clip, area: b, color: c, x: 0.0, y: 0.0, w: 0.0, h: 0.0, r: 0.0, a: 0, b: 0 })
+}
+
+pub fn List.round(mut l: List, x0: f32, y0: f32, w0: f32, h0: f32, r0: f32, c: u32) {
+    if alpha(c) == 0 { return }
+    let (x, y, w, h, r) = snap(l, x0, y0, w0, h0, r0)
+    put(mut l, Cmd { op: .Round, clip: l.clip, area: around(x, y, w, h), color: c, x, y, w, h, r, a: 0, b: 0 })
+}
+
+pub fn List.ring(mut l: List, x0: f32, y0: f32, w0: f32, h0: f32, r0: f32, thick: f32, c: u32) {
+    if alpha(c) == 0 { return }
+    let (x, y, w, h, r) = snap(l, x0, y0, w0, h0, r0)
+    put(mut l, Cmd { op: .Ring, clip: l.clip, area: around(x, y, w, h), color: c, x, y, w, h, r, a: (std.f32.max(thick * l.k, 1.0) * 16.0).to_u64(), b: 0 })
+}
+
+/// Panels and buttons sit on whole pixels; small round things may float.
+priv fn snap(l: List, x: f32, y: f32, w: f32, h: f32, r: f32) -> (f32, f32, f32, f32, f32) {
+    let (a, b, c, d) = (x * l.k + l.ox, y * l.k + l.oy, (x + w) * l.k + l.ox, (y + h) * l.k + l.oy)
+    let q = std.f32.min(r * l.k, std.f32.min(c - a, d - b) / 2.0)
+    if c - a < 10.0 && d - b < 10.0 { return (a, b, c - a, d - b, q) }
+    let x0 = std.f32.floor(a + 0.5)
+    let y0 = std.f32.floor(b + 0.5)
+    (x0, y0, std.f32.floor(c + 0.5) - x0, std.f32.floor(d + 0.5) - y0, q)
+}
+
+/// A red blood cell: a disc with a paler middle, tilted by `turn`.
+pub fn List.cell(mut l: List, x0: f32, y0: f32, r0: f32, turn: f32, c: u32) {
+    if alpha(c) == 0 || r0 <= 0.0 { return }
+    let (x, y, r) = (x0 * l.k + l.ox, y0 * l.k + l.oy, r0 * l.k)
+    put(mut l, Cmd { op: .Cell, clip: l.clip, area: around(x - r - 1.0, y - r - 1.0, 2.0 * r + 2.0, 2.0 * r + 2.0), color: c, x, y, w: turn, h: 0.0, r, a: 0, b: 0 })
+}
+
+pub fn List.picture(mut l: List, x: i64, y: i64, p: Picture, slot: u64) {
+    put(mut l, Cmd { op: .Picture, clip: l.clip, area: Box { x, y, w: p.w.to_i64(), h: p.h.to_i64() }, color: 0, x: 0.0, y: 0.0, w: 0.0, h: 0.0, r: 0.0, a: slot, b: p.id })
+}
+
+/// Text already laid out, its top left at `x, y`.
+pub fn List.text(mut l: List, t: Laid, x: f32, y: f32) { l.text_in(t, x, y, 0) }
+
+/// `tone` replaces every colour when it is not 0.
+pub fn List.text_in(mut l: List, t: Laid, x: f32, y: f32, tone: u32) {
+    let z = l.k
+    for k in t.lines {
+        let top = y + k.y
+        if ((top + k.h) * z + l.oy).to_i64() < l.clip.y || (top * z + l.oy).to_i64() > l.clip.bottom() { continue }
+        for i in k.p0..k.p1 {
+            let p = t.pieces[i]
+            let st = t.spans[p.span].sty
+            if t.spans[p.span].obj >= 0 { continue }
+            if alpha(st.back) != 0 {
+                let hh = st.size * 1.42
+                l.round(x + p.x - 1.0, y + k.y + k.base - st.size * 1.06 - st.lift, p.w + 2.0, hh, if st.line & CODE != 0 { 4.0 } else { 2.0 }, st.back)
+            }
+        }
+        for i in k.p0..k.p1 {
+            let p = t.pieces[i]
+            let st = t.spans[p.span].sty
+            if p.ink1 > p.ink0 {
+                let from = l.ink.len()
+                let by = top + k.base
+                let bz = std.f32.floor(by * z + l.oy + 0.5)
+                for g in p.ink0..p.ink1 { let q = t.ink[g]; l.ink.push(Gl { x: (x + q.x) * z + l.ox, y: bz + q.y * z, adv: q.adv * z, ..q }) }
+                let area = around((x + p.x - st.size * 0.4) * z + l.ox, bz - st.size * (1.25 * z) - std.f32.max(st.lift, 0.0) * z, (p.w + st.size * 0.8) * z, st.size * 1.8 * z + std.f32.abs(st.lift) * z)
+                put(mut l, Cmd { op: .Text, clip: l.clip, area, color: if tone != 0 { tone } else { st.color }, x: 0.0, y: 0.0, w: st.size * z, h: 0.0, r: 0.0, a: from, b: l.ink.len() })
+            }
+            let thick = std.f32.max(1.0, std.f32.floor(st.size / 14.0))
+            if st.line & UNDER != 0 { l.rect(x + p.x, top + k.base + st.size * 0.16, p.w, thick, fade(st.color, 150)) }
+            if st.line & STRIKE != 0 { l.rect(x + p.x, top + k.base - st.size * 0.28, p.w, thick, st.color) }
+            if st.line & DOTTED != 0 {
+                let u = x + p.x
+                while u < x + p.x + p.w - 1.0 { l.rect(u, top + k.base + st.size * 0.16, 2.0, 1.0, fade(st.color, 200)); u += 4.0 }
+            }
+        }
+    }
+}
+
+/// One line of glyphs in one style, no wrapping: labels and buttons.
+pub fn List.word(mut l: List, mut f: Fonts, face: u8, size: f32, s: str, x: f32, base: f32, c: u32) -> f32 {
+    if s.is_empty() { return 0.0 }
+    let t = lay(mut f, s, [Span.text(0, s.len(), Sty.new(face, size, c))], How { wrap: false, rtl: if is_rtl(s) { 1 } else { 0 }, ..How.new(1.0e6) })
+    let k = t.lines[0]
+    let left: f32 = 1.0e9
+    for p in t.pieces { left = std.f32.min(left, p.x) }
+    l.text(t, x - left, base - k.base)
+    let w: f32 = 0.0
+    for p in t.pieces { w += p.w }
+    w
+}
+
+/// Starts a shape; add points through `l.path`, then `shape` or `stroke` it.
+pub fn List.shape(mut l: List, from: u64, c: u32) { finish_path(mut l, from, 0.0, 0.0, c) }
+pub fn List.stroke(mut l: List, from: u64, width: f32, dash: f32, c: u32) { finish_path(mut l, from, width, dash, c) }
+pub fn List.mark(l: List) -> u64 { l.path.ends.len() }
+
+priv fn finish_path(mut l: List, from: u64, width0: f32, dash0: f32, c: u32) {
+    let width = width0 * l.k
+    let dash = dash0 * l.k
+    let to = l.path.ends.len()
+    if to == from { return }
+    let a = if from > 0 { l.path.ends[from - 1] } else { 0 }
+    let (x0, y0, x1, y1): (f32, f32, f32, f32) = (1.0e9, 1.0e9, -1.0e9, -1.0e9)
+    for i in a..l.path.ends[to - 1] {
+        l.path.pts[2 * i] = l.path.pts[2 * i] * l.k + l.ox
+        l.path.pts[2 * i + 1] = l.path.pts[2 * i + 1] * l.k + l.oy
+        x0 = std.f32.min(x0, l.path.pts[2 * i])
+        x1 = std.f32.max(x1, l.path.pts[2 * i])
+        y0 = std.f32.min(y0, l.path.pts[2 * i + 1])
+        y1 = std.f32.max(y1, l.path.pts[2 * i + 1])
+    }
+    let h = width / 2.0 + 1.0
+    put(mut l, Cmd { op: if width > 0.0 { .Stroke } else { .Shape }, clip: l.clip, area: around(x0 - h, y0 - h, x1 - x0 + 2.0 * h, y1 - y0 + 2.0 * h), color: c, x: 0.0, y: 0.0, w: width, h: dash, r: 0.0, a: from, b: to })
+}
+
+/// The same, stretched to a size it was not made for: what to show until the right one is ready.
+pub fn List.photo_in(mut l: List, x: f32, y: f32, w: f32, h: f32, p: Picture, slot: u64) {
+    let b = l.device(x, y, w, h)
+    if b.empty() { return }
+    put(mut l, Cmd { op: .Picture, clip: l.clip, area: b, color: 0, x: 0.0, y: 0.0, w: 0.0, h: 0.0, r: 0.0, a: slot, b: p.id })
+}
+
+/// Fits a picture already scaled for the screen; `x, y` in drawing units.
+pub fn List.photo(mut l: List, x: f32, y: f32, p: Picture, slot: u64) { l.picture(near(x * l.k + l.ox), near(y * l.k + l.oy), p, slot) }
+
+pub fn List.icon(mut l: List, d: str, x: f32, y: f32, size: f32, width: f32, c: u32) {
+    let from = l.mark()
+    l.path.svg(d, size / 24.0, x, y)
+    l.stroke(from, width, 0.0, c)
+}
+
+pub fn List.line(mut l: List, ax: f32, ay: f32, bx: f32, by: f32, width: f32, c: u32) {
+    let from = l.mark()
+    l.path.point(ax, ay)
+    l.path.point(bx, by)
+    l.path.end(false)
+    l.stroke(from, width, 0.0, c)
+}
+
+// ── Comparing and painting ──────────────────────────────────────────────────────────────────
+
+@overflow(wrap)
+priv fn stir(h: u64, v: u64) -> u64 { let x = (h ^ v) * 0x9E3779B97F4A7C15; x ^ (x >> 32) }
+
+priv fn stir_f(h: u64, a: f32, b: f32) -> u64 { stir(h, (a.to_bits().to_u64() << 32) | b.to_bits().to_u64()) }
+
+@overflow(wrap)
+priv fn hash(l: List, c: Cmd) -> u64 {
+    let h = stir(0x51ED270B, (c.color.to_u64() << 8) | match c.op { .Fill => 1, .Round => 2, .Ring => 3, .Text => 4, .Shape => 5, .Stroke => 6, .Picture => 7, .Cell => 8 })
+    h = stir(h, (c.area.x.to_u64() & 0xFFFF) | ((c.area.y.to_u64() & 0xFFFF) << 16) | ((c.area.w.to_u64() & 0xFFFF) << 32) | (c.area.h.to_u64() << 48))
+    h = stir(h, (c.clip.x.to_u64() & 0xFFFF) | ((c.clip.y.to_u64() & 0xFFFF) << 16) | ((c.clip.w.to_u64() & 0xFFFF) << 32) | (c.clip.h.to_u64() << 48))
+    match c.op {
+        .Fill => (),
+        .Text => {
+            h = stir_f(h, c.w, 0.0)
+            for i in c.a..c.b { let g = l.ink[i]; h = stir_f(stir(h, (g.gid.to_u64() << 8) | g.face.to_u64()), g.x, g.y) }
+        },
+        .Shape | .Stroke => {
+            h = stir_f(h, c.w, c.h)
+            let from = if c.a > 0 { l.path.ends[c.a - 1] } else { 0 }
+            for i in from..l.path.ends[c.b - 1] { h = stir_f(h, l.path.pts[2 * i], l.path.pts[2 * i + 1]) }
+        },
+        _ => { h = stir_f(stir_f(stir_f(h, c.x, c.y), c.w, c.h), c.r, 0.0); h = stir(stir(h, c.a), c.b) },
+    }
+    h
+}
+
+/// Adds commands `from..to` to the running sum of every tile they touch.
+priv fn weigh(l: List, from: u64, to: u64, mut t: Vec<u64>) {
+    for k in from..to {
+        let c = l.cmds[k]
+        let b = c.area.cut(c.clip)
+        if b.empty() { continue }
+        let h = hash(l, c)
+        let x0 = b.x.to_u64() / TILE
+        let y0 = b.y.to_u64() / TILE
+        let x1 = std.num.min((b.right() - 1).to_u64() / TILE, l.cols - 1)
+        let y1 = std.num.min((b.bottom() - 1).to_u64() / TILE, l.rows - 1)
+        for y in y0..y1 + 1 { for x in x0..x1 + 1 { let i = y * l.cols + x; t[i] = stir(t[i], h) } }
+    }
+}
+
+/// Works out what changed since the last frame. The boxes land in `l.dirty`.
+pub fn List.compare(mut l: List) {
+    let n = l.cols * l.rows
+    let t = std.mem.replace(mut l.tiles, Vec.new<u64>())
+    t.clear()
+    let from: u64 = 0
+    if l.still.len() == n && n > 0 { t.append_copy(l.still); from = l.held[0] } else { for _ in 0..n { t.push(1) } }
+    weigh(l, from, l.cmds.len(), mut t)
+    l.tiles = t
+    l.dirty.clear()
+    for y in 0..l.rows {
+        let x: u64 = 0
+        while x < l.cols {
+            if l.tiles[y * l.cols + x] == l.last[y * l.cols + x] { x += 1; continue }
+            let e = x
+            while e < l.cols && l.tiles[y * l.cols + e] != l.last[y * l.cols + e] { e += 1 }
+            let b = Box { x: (x * TILE).to_i64(), y: (y * TILE).to_i64(), w: ((e - x) * TILE).to_i64(), h: TILE.to_i64() }
+            // Grow a box from the row above when the columns match.
+            let k = l.dirty.find_index { d => d.x == b.x && d.w == b.w && d.y + d.h == b.y }
+            if k is .Some(i) { l.dirty[i].h += b.h } else { l.dirty.push(b) }
+            x = e
+        }
+    }
+    std.mem.swap(mut l.tiles, mut l.last)
+}
+
+pub fn List.paint(l: List, mut s: Surface, mut f: Fonts, pics: [Picture], area: Box) {
+    for c in l.cmds {
+        let k = c.clip.cut(area)
+        if c.area.cut(k).empty() { continue }
+        match c.op {
+            .Fill => s.fill(k, c.area, c.color),
+            .Round => s.round(k, c.x, c.y, c.w, c.h, c.r, 0.0, c.color),
+            .Ring => s.round(k, c.x, c.y, c.w, c.h, c.r, c.a.to_f32() / 16.0, c.color),
+            .Text => {
+                for i in c.a..c.b {
+                    let g = l.ink[i]
+                    if g.x.to_i64() > k.right() || (g.x + g.adv + c.w).to_i64() < k.x { continue }
+                    f.draw(mut s, k, g.face, g.gid, c.w, g.x, g.y, c.color)
+                }
+            },
+            .Shape | .Stroke => {
+                let r = std.mem.replace(mut f.raster, Raster.new())
+                r.reset(c.area.cut(k).cut(s.bounds()))
+                stretch(l, c, mut r)
+                s.path(k, r, c.color)
+                f.raster = r
+            },
+            .Picture => if c.a < pics.len() { let p = pics[c.a]; if c.area.w == p.w.to_i64() && c.area.h == p.h.to_i64() { s.image(k, c.area.x, c.area.y, p.w, p.h, p.px) } else { s.stretch(k, c.area, p.w, p.h, p.px) } },
+            .Cell => disc(mut s, k, c),
+        }
+    }
+}
+
+priv fn stretch(l: List, c: Cmd, mut r: Raster) {
+    let p = Path.new()
+    let from = if c.a > 0 { l.path.ends[c.a - 1] } else { 0 }
+    let to = l.path.ends[c.b - 1]
+    for i in from..to { p.point(l.path.pts[2 * i], l.path.pts[2 * i + 1]) }
+    for i in c.a..c.b { p.ends.push(l.path.ends[i] - from); p.closed.push(l.path.closed[i]) }
+    if c.op is .Stroke { p.stroke(mut r, c.w, c.h) } else { p.fill(mut r) }
+}
+
+/// The shading of a biconcave disc: rim full, middle thin.
+priv fn disc(mut s: Surface, k: Box, c: Cmd) {
+    let b = c.area.cut(k).cut(s.bounds())
+    let squash = 0.55 + 0.45 * std.f32.abs(std.f32.cos(c.w))
+    let (co, si) = (std.f32.cos(c.w * 0.7), std.f32.sin(c.w * 0.7))
+    let a = alpha(c.color).to_f32()
+    for y in b.y..b.bottom() {
+        let row = (y - s.y).to_u64() * s.w
+        for x in b.x..b.right() {
+            let dx = x.to_f32() + 0.5 - c.x
+            let dy = y.to_f32() + 0.5 - c.y
+            let u = dx * co + dy * si
+            let v = (dy * co - dx * si) / squash
+            let d = std.f32.sqrt(u * u + v * v)
+            let e = vein.within32((c.r - d) * squash + 0.5, 0.0, 1.0)
+            if e <= 0.0 { continue }
+            let t = d / c.r
+            let thick = 0.5 + 0.5 * vein.within32((t - 0.12) * 2.1, 0.0, 1.0)
+            let i = row + (x - s.x).to_u64()
+            s.px[i] = mix(s.px[i], c.color, (a * e * (if c.r < 3.0 { 1.0 } else { thick }) * 1.0039).to_u32())
+        }
+    }
+}
+
+test "a still frame repaints nothing, a small change little" {
+    let l = List.new()
+    for n in 0..3u64 {
+        l.begin(640, 480)
+        l.fill(Box.new(0, 0, 640, 480), 0xFF202020)
+        l.round(10.0, 10.0, 30.0, 30.0, 5.0, if n == 2 { 0xFFFF0000 } else { 0xFF00FF00 })
+        l.compare()
+        if n == 0 { assert l.dirty.len() == 1 && l.dirty[0].h == 512 }
+        if n == 1 { assert l.dirty.len() == 0 }
+        if n == 2 { assert l.dirty.len() == 1 && l.dirty[0] == Box.new(0, 0, 64, 64) }
+    }
+}
+
+test "what lies over the moving part stays over it" {
+    let l = List.new()
+    l.begin(640, 480)
+    l.fill(Box.new(0, 0, 640, 480), 0xFF202020)
+    l.hold()
+    l.cell(320.0, 240.0, 9.0, 0.0, 0xFFFF0000)
+    l.line(10.0, 10.0, 60.0, 60.0, 2.0, 0xFF0000FF)
+    l.cap()
+    l.fill(Box.new(300, 200, 100, 100), 0xFFFFFFFF)
+    l.line(310.0, 210.0, 390.0, 210.0, 2.0, 0xFF00FF00)
+    l.crown()
+    l.compare()
+    for n in 0..3u64 {
+        assert l.rewind() && l.cmds.len() == 1
+        // More and less may move than before.
+        for i in 0..n { l.cell(320.0 + i.to_f32(), 240.0, 9.0, 0.0, 0xFFFF0000); l.line(10.0, 10.0, 70.0, 60.0, 2.0, 0xFF0000FF) }
+        l.recrown()
+        l.compare()
+        let s = Surface.new(640, 480)
+        let f = Fonts.new()
+        l.paint(mut s, mut f, [], s.bounds())
+        assert s.px[240 * 640 + 320] == 0xFFFFFFFF && s.px[210 * 640 + 350] == 0xFF00FF00 && s.px[100 * 640 + 100] == 0xFF202020
+    }
+}
+
+test "a part of the window can be painted by itself, and a film repaints only its own squares" {
+    let l = List.new()
+    l.begin(640, 480)
+    l.fill(Box.new(0, 0, 640, 480), 0xFF202020)
+    l.round(100.0, 100.0, 90.0, 60.0, 9.0, 0xFF00FF00)
+    l.cell(200.0, 150.0, 20.0, 0.3, 0xFFFF0000)
+    l.line(80.0, 90.0, 260.0, 170.0, 3.0, 0xFF0000FF)
+    let p = Picture { id: 5, w: 40, h: 30, px: Vec.filled(1200, 0xFF123456u32) }
+    l.picture(150, 110, p, 0)
+    l.hold()
+    l.compare()
+    let f = Fonts.new()
+    let all = Surface.new(640, 480)
+    let pics: Vec<Picture> = [move p]
+    l.paint(mut all, mut f, pics, all.bounds())
+    let part = Surface { w: 120, h: 70, px: Vec.filled(120 * 70, 0u32), x: 130, y: 95 }
+    l.paint(mut part, mut f, pics, part.bounds())
+    for y in 0..70u64 { for x in 0..120u64 { assert part.px[y * 120 + x] == all.px[(y + 95) * 640 + x + 130] } }
+    assert l.rewind()
+    l.reprint(0, 6)
+    l.compare()
+    assert l.dirty.len() == 1 && l.dirty[0] == Box.new(128, 64, 64, 128)
+}
+
+test "only the moving part is recorded again" {
+    let l = List.new()
+    l.begin(640, 480)
+    l.fill(Box.new(0, 0, 640, 480), 0xFF202020)
+    l.hold()
+    l.cell(320.0, 240.0, 9.0, 0.0, 0xFFFF0000)
+    l.compare()
+    assert l.rewind() && l.cmds.len() == 1
+    l.cell(320.0, 240.0, 9.0, 0.0, 0xFFFF0000)
+    l.compare()
+    assert l.dirty.len() == 0 && l.rewind()
+    l.cell(330.0, 240.0, 9.0, 0.5, 0xFFFF0000)
+    l.compare()
+    assert l.dirty.len() > 0 && l.dirty[0].h <= 128
+}

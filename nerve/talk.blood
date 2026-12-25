@@ -1,0 +1,785 @@
+/// Conversations with AI models: how they are kept, and how they are written and read for the
+/// APIs of Claude and Gemini, and the one of OpenAI that nearly every other server speaks (also
+/// llama.cpp).
+namespace atrium.talk
+
+pub enum Bit {
+    Text(str)
+    /// What a model thinks before it answers; `sign` proves to Claude that it was its own thought.
+    /// Gemini signs what comes next instead: such a sign begins with "g:" and has no words.
+    Thought { text: str, sign: str }
+    Call { id: str, tool: str, args: str }
+    Result { id: str, tool: str, pieces: Vec<atrium.mcp.Piece>, bad: bool }
+    /// Pages or a note that a person put beside their question.
+    Sheet { name: str, pieces: Vec<atrium.mcp.Piece> }
+    /// Everything before this place, in short. The last `kept` steps before it are still sent word
+    /// for word; `was` is how many tokens there were, and `ask` a question that was still open.
+    Fold { text: str, kept: u64, was: u64, ask: str }
+}
+
+/// What an answer took: tokens read anew, those the server still had in mind, and those written,
+/// with the milliseconds reading and writing took.
+@derive(Copy)
+pub struct Stat { read: u64, held: u64, read_ms: f64, wrote: u64, write_ms: f64 }
+
+pub const NOTHING: Stat = Stat { read: 0, held: 0, read_ms: 0.0, wrote: 0, write_ms: 0.0 }
+
+/// What stood in the model's memory at the end.
+pub fn Stat.all(s: Stat) -> u64 { s.read + s.held + s.wrote }
+
+pub struct Turn { mine: bool, bits: Vec<Bit>, stat: Stat, model: str }
+
+pub fn turn(mine: bool, move bits: Vec<Bit>) -> Turn { Turn { mine, bits, stat: NOTHING, model: "" } }
+
+@derive(Copy, Eq)
+pub enum Kind { Claude, Gemini, Open }
+
+pub struct Request {
+    kind: Kind
+    model: str
+    system: str
+    most: u64
+    /// Whether the model can look at pictures.
+    sees: bool
+    /// llama.cpp takes thoughts back while tools are being used, and tells how far it has read.
+    llama: bool
+    tools: Vec<atrium.mcp.Tool>
+    /// More members of the request as JSON, each with a comma before it.
+    extra: str
+}
+
+fn q(s: str) -> str { std.json.encode(s) }
+
+const BLIND: str = "[A picture was here, but this model can't look at pictures.]"
+
+/// The body of the request that asks for the next turn.
+pub fn body(r: Request, turns: Vec<Turn>) -> Vec<atrium.http.Piece> {
+    let o = atrium.http.Out.new()
+    match r.kind { .Claude => claude(mut o, r, turns), .Gemini => gemini(mut o, r, turns), .Open => open(mut o, r, turns) }
+    o.done()
+}
+
+fn claude(mut o: atrium.http.Out, r: Request, turns: Vec<Turn>) {
+    o.push_str("{\"model\":${q(r.model)},\"max_tokens\":${r.most},\"stream\":true${r.extra}")
+    // What stays the same from turn to turn is marked, so that it is cheaper the next time.
+    let mark = ",\"cache_control\":{\"type\":\"ephemeral\"}"
+    if !r.system.is_empty() { o.push_str(",\"system\":[{\"type\":\"text\",\"text\":${q(r.system)}$mark}]") }
+    if r.tools.len() > 0 {
+        o.push_str(",\"tools\":[")
+        for i in 0..r.tools.len() { let t = r.tools[i]; if i > 0 { o.push_str(",") }; o.push_str("{\"name\":${q(t.name)},\"description\":${q(t.about)},\"input_schema\":${t.schema}}") }
+        o.push_str("]")
+    }
+    o.push_str(",\"messages\":[")
+    let first = true
+    // Two turns of the same side are one for Claude.
+    let side: u8 = 0
+    for k in 0..turns.len() {
+        let end = k + 1 == turns.len()
+        let n = [1u64 for b in turns[k].bits if !blank(b)].len()
+        if n == 0 { continue }
+        let me: u8 = if turns[k].mine { 1 } else { 2 }
+        if me == side { o.push_str(",") } else {
+            if !first { o.push_str("]},") }
+            o.push_str("{\"role\":\"${if turns[k].mine { "user" } else { "assistant" }}\",\"content\":[")
+        }
+        first = false
+        side = me
+        let c: u64 = 0
+        for b in turns[k].bits {
+            if blank(b) { continue }
+            if c > 0 { o.push_str(",") }
+            c += 1
+            let m = if end && c == n { mark } else { "" }
+            match b {
+                .Text(t) => o.push_str("{\"type\":\"text\",\"text\":${q(t)}$m}"),
+                .Thought { text, sign } => o.push_str("{\"type\":\"thinking\",\"thinking\":${q(text)},\"signature\":${q(sign)}}"),
+                .Call { id, tool, args } => o.push_str("{\"type\":\"tool_use\",\"id\":${q(id)},\"name\":${q(tool)},\"input\":${whole(args)}$m}"),
+                .Result { id, pieces, bad, .. } => {
+                    o.push_str("{\"type\":\"tool_result\",\"tool_use_id\":${q(id)},\"content\":[")
+                    let e: u64 = 0
+                    for p in pieces { if e > 0 { o.push_str(",") }; e += 1; claude_piece(mut o, r, p) }
+                    if e == 0 { o.push_str("{\"type\":\"text\",\"text\":\"(nothing)\"}") }
+                    o.push_str("]${if bad { ",\"is_error\":true" } else { "" }}$m}")
+                },
+                .Sheet { name, pieces } => {
+                    o.push_str("{\"type\":\"text\",\"text\":${q("<document name=${q(name)}>")}},")
+                    for p in pieces { claude_piece(mut o, r, p); o.push_str(",") }
+                    o.push_str("{\"type\":\"text\",\"text\":\"</document>\"$m}")
+                },
+                .Fold { .. } => o.push_str("{\"type\":\"text\",\"text\":${q(framed(b))}$m}"),
+            }
+        }
+    }
+    o.push_str(if first { "]}" } else { "]}]}" })
+}
+
+fn claude_piece(mut o: atrium.http.Out, r: Request, p: atrium.mcp.Piece) {
+    let (mime, said): (str, str) = match p { .Text(t) => ("", if t.trim().is_empty() { "(nothing)" } else { t.clone() }), .Picture { mime, .. } | .Filed { mime, .. } => (mime.clone(), if r.sees { "" } else { BLIND }) }
+    if !said.is_empty() { o.push_str("{\"type\":\"text\",\"text\":${q(said)}}"); return }
+    o.push_str("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":${q(mime)},\"data\":\"")
+    pour(mut o, p)
+    o.push_str("\"}}")
+}
+
+/// The bytes of a picture in base64, or the place where they will be fetched from.
+fn pour(mut o: atrium.http.Out, p: atrium.mcp.Piece) { match p { .Picture { data, .. } => o.push_str(atrium.mcp.b64(data)), .Filed { name, size, .. } => o.file(name, size), _ => () } }
+
+/// Claude refuses empty text, and thoughts that carry no signature.
+fn blank(b: Bit) -> bool { match b { .Text(t) => t.trim().is_empty(), .Thought { sign, .. } => sign.is_empty() || sign.starts_with("g:"), _ => false } }
+
+/// Arguments as an object, also when the model wrote none or something broken.
+fn whole(args: str) -> str { if atrium.mcp.read(std.bytes.of_str(args)) is .Some(v) { if v.is_object() { return args.clone() } }; "{}" }
+
+/// Pictures of tools can't stand in the answer of a tool everywhere: they follow as if a person
+/// showed them. Words of `pieces`, with pictures put aside.
+fn words_of(pieces: Vec<atrium.mcp.Piece>, sees: bool, mut pics: Vec<atrium.mcp.Piece>, tell: bool) -> str {
+    let s: str = ""
+    for p in pieces {
+        let x = match p { .Text(t) => t.clone(), _ => if !sees { BLIND } else { pics.push(p.clone()); if tell { "[Picture ${pics.len()} is shown below.]" } else { "" } } }
+        if x.is_empty() { continue }
+        if !s.is_empty() { s.push("\n") }
+        s.push(x)
+    }
+    s
+}
+
+// ── Gemini ──────────────────────────────────────────────────────────────────────────────────
+
+/// What stands in for the sign of a call that another model made.
+const UNSIGNED: str = "skip_thought_signature_validator"
+
+/// Members of a schema that Gemini reads; it refuses a request over others.
+fn plain_schema(v: std.json.Value) -> str {
+    if !v.is_object() { return std.json.encode(v) }
+    let o: str = "{"
+    for k in ["type", "format", "title", "description", "enum", "items", "prefixItems", "minItems", "maxItems", "minimum", "maximum", "anyOf", "oneOf", "properties", "required", "$$ref", "$$defs"] {
+        let .Some(x0) = v.get_view(k) else { continue }
+        let x = x0.to_owned()
+        if o.len() > 1 { o.push(",") }
+        o.push("${q(k)}:")
+        // Under these stand names that people chose, each with a schema of its own.
+        if k == "properties" || k == "$$defs" {
+            o.push("{")
+            let n: u64 = 0
+            if x is .Object { keys, values } { for i in 0..x.len() { if n > 0 { o.push(",") }; n += 1; o.push("${q(keys[i])}:${plain_schema(values[i])}") } }
+            o.push("}")
+        } else if x.is_array() && k != "enum" && k != "required" && k != "type" {
+            o.push("[")
+            let v2 = atrium.mcp.items(x)
+            for i in 0..v2.len() { if i > 0 { o.push(",") }; o.push(plain_schema(v2[i])) }
+            o.push("]")
+        } else { o.push(if x.is_object() { plain_schema(x) } else { std.json.encode(x) }) }
+    }
+    o.push("}")
+    o
+}
+
+fn gemini(mut o: atrium.http.Out, r: Request, turns: Vec<Turn>) {
+    o.push_str("{\"generationConfig\":{${r.extra}}")
+    if !r.system.is_empty() { o.push_str(",\"systemInstruction\":{\"parts\":[{\"text\":${q(r.system)}}]}") }
+    if r.tools.len() > 0 {
+        o.push_str(",\"tools\":[{\"functionDeclarations\":[")
+        for i in 0..r.tools.len() {
+            let t = r.tools[i]
+            if i > 0 { o.push_str(",") }
+            let s = atrium.mcp.read(std.bytes.of_str(t.schema)) ?? std.json.Value.Null
+            let some = atrium.mcp.under(s, "properties").is_object() && std.json.encode(atrium.mcp.under(s, "properties")).trim().len() > 2
+            o.push_str("{\"name\":${q(t.name)},\"description\":${q(if t.about.is_empty() { t.name } else { t.about })}${if some { ",\"parametersJsonSchema\":${plain_schema(s)}" } else { "" }}}")
+        }
+        o.push_str("]}]")
+    }
+    o.push_str(",\"contents\":[")
+    // Older models take pictures of tools only beside the answer of the tool, not in it.
+    let inside = !r.model.starts_with("gemini-2") && !r.model.starts_with("gemini-1") && !r.model.starts_with("gemma")
+    let side: u8 = 0
+    let n: u64 = 0
+    for t in turns {
+        let me: u8 = if t.mine { 1 } else { 2 }
+        let sign: str = ""
+        // Only the first of several calls at once has a sign.
+        let signed = false
+        let late: Vec<atrium.mcp.Piece> = []
+        for b in t.bits {
+            let part: Vec<atrium.http.Piece> = []
+            let p = atrium.http.Out.new()
+            match b {
+                .Thought { sign: s, .. } => { if s.starts_with("g:") { sign = s[2..s.len()].clone() }; continue },
+                .Text(x) => { if x.trim().is_empty() { continue }; p.push_str("{\"text\":${q(x)}}") },
+                .Fold { .. } => p.push_str("{\"text\":${q(framed(b))}}"),
+                .Call { id, tool, args } => {
+                    let s = if !sign.is_empty() { sign.clone() } else if !signed { UNSIGNED } else { "" }
+                    signed = true
+                    sign = ""
+                    p.push_str("{\"functionCall\":{\"id\":${q(id)},\"name\":${q(tool)},\"args\":${whole(args)}}${if s.is_empty() { "" } else { ",\"thoughtSignature\":${q(s)}" }}}")
+                },
+                .Result { id, tool, pieces, bad } => {
+                    let pics: Vec<atrium.mcp.Piece> = []
+                    let words = words_of(pieces, r.sees, mut pics, true)
+                    p.push_str("{\"functionResponse\":{\"id\":${q(id)},\"name\":${q(tool)},\"response\":{${if bad { "\"error\"" } else { "\"result\"" }}:${q(if words.is_empty() { "(nothing)" } else { words })}}")
+                    if inside && pics.len() > 0 {
+                        p.push_str(",\"parts\":[")
+                        for i in 0..pics.len() { if i > 0 { p.push_str(",") }; shown(mut p, pics[i]) }
+                        p.push_str("]")
+                    } else { for x in pics { late.push(x.clone()) } }
+                    p.push_str("}}")
+                },
+                .Sheet { name, pieces } => {
+                    p.push_str("{\"text\":${q("<document name=${q(name)}>")}}")
+                    for x in pieces { p.push_str(","); if x is .Text(s) { p.push_str("{\"text\":${q(s)}}") } else if r.sees { shown(mut p, x) } else { p.push_str("{\"text\":${q(BLIND)}}") } }
+                    p.push_str(",{\"text\":\"</document>\"}")
+                },
+            }
+            part = p.done()
+            begin(mut o, me, mut side, mut n)
+            o.append(part)
+        }
+        // A sign that came with the last words, or alone.
+        if !sign.is_empty() && !t.mine && side == 2 { begin(mut o, me, mut side, mut n); o.push_str("{\"text\":\"\",\"thoughtSignature\":${q(sign)}}") }
+        for i in 0..late.len() { begin(mut o, me, mut side, mut n); shown(mut o, late[i]) }
+    }
+    o.push_str(if side == 0 { "]}" } else { "]}]}" })
+}
+
+/// Before a part: ends what the other side said, and begins anew. Two turns of a side are one.
+fn begin(mut o: atrium.http.Out, me: u8, mut side: u8, mut n: u64) {
+    if side == me { o.push_str(","); return }
+    if side != 0 { o.push_str("]},") }
+    o.push_str("{\"role\":\"${if me == 1 { "user" } else { "model" }}\",\"parts\":[")
+    side = me
+    n += 1
+}
+
+fn shown(mut o: atrium.http.Out, p: atrium.mcp.Piece) {
+    let mime = match p { .Picture { mime, .. } | .Filed { mime, .. } => mime.clone(), _ => return }
+    o.push_str("{\"inlineData\":{\"mimeType\":${q(mime)},\"data\":\"")
+    pour(mut o, p)
+    o.push_str("\"}}")
+}
+
+/// What Gemini's reasons for stopping mean to a person.
+fn stopped(why: str) -> str {
+    match why {
+        "SAFETY" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "IMAGE_SAFETY" | "SPII" => "Gemini's filter stopped this. Ask in other words.",
+        "RECITATION" => "Gemini stopped because the answer came too close to a text that is protected. Ask for it in its own words.",
+        "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" | "TOO_MANY_TOOL_CALLS" => "Gemini stumbled over a tool. Try again.",
+        "MISSING_THOUGHT_SIGNATURE" => "Gemini lost its thread in this talk. Go on in a new one.",
+        "LANGUAGE" => "Gemini doesn't speak this language.",
+        _ => "Gemini stopped: $why.",
+    }
+}
+
+fn Stream.gemini(mut s: Stream, v: std.json.Value) {
+    let m = atrium.mcp.text(v, "modelVersion")
+    if !m.is_empty() { s.model = m }
+    let u = atrium.mcp.under(v, "usageMetadata")
+    if u.is_object() {
+        let held = num(u, "cachedContentTokenCount")
+        s.stat.held = held
+        s.stat.read = std.num.max(num(u, "promptTokenCount") + num(u, "toolUsePromptTokenCount"), held) - held
+        s.stat.wrote = std.num.max(num(u, "candidatesTokenCount") + num(u, "thoughtsTokenCount"), s.stat.wrote)
+    }
+    let no = atrium.mcp.text(atrium.mcp.under(v, "promptFeedback"), "blockReason")
+    if !no.is_empty() { s.error = stopped(no) }
+    let c = atrium.mcp.items(atrium.mcp.under(v, "candidates"))
+    if c.len() == 0 { return }
+    for p in atrium.mcp.items(atrium.mcp.under(atrium.mcp.under(c[0], "content"), "parts")) {
+        let sign = atrium.mcp.text(p, "thoughtSignature")
+        if sign.is_empty() { sign = atrium.mcp.text(p, "thought_signature") }
+        let f = atrium.mcp.under(p, "functionCall")
+        if f.is_object() {
+            if !sign.is_empty() { s.bits.push(Raw { what: 'h', text: "", id: "g:$sign", tool: "" }) }
+            let id = atrium.mcp.text(f, "id")
+            if id.is_empty() { id = "call_${s.bits.len()}" }
+            let a = atrium.mcp.under(f, "args")
+            s.bits.push(Raw { what: 'c', text: if a.is_object() { std.json.encode(a) } else { "{}" }, id, tool: atrium.mcp.text(f, "name") })
+            continue
+        }
+        s.more(if atrium.mcp.under(p, "thought").as_bool() ?? false { 'h' } else { 't' }, atrium.mcp.text(p, "text"))
+        if !sign.is_empty() { s.bits.push(Raw { what: 'h', text: "", id: "g:$sign", tool: "" }) }
+    }
+    let why = atrium.mcp.text(c[0], "finishReason")
+    if !why.is_empty() {
+        match why { "STOP" => s.stop = if s.calls().len() > 0 { "tools" } else { "end" }, "MAX_TOKENS" | "CONTINUATION" => s.stop = "length", _ => { s.stop = "end"; if s.error.is_empty() { s.error = stopped(why) } } }
+    }
+}
+
+// ── OpenAI's, and llama.cpp ─────────────────────────────────────────────────────────────────
+
+fn open(mut o: atrium.http.Out, r: Request, turns: Vec<Turn>) {
+    o.push_str("{\"model\":${q(r.model)},\"stream\":true")
+    o.push_str(if r.llama { ",\"return_progress\":true,\"timings_per_token\":true,\"sse_ping_interval\":5,\"reasoning_format\":\"auto\"" } else { ",\"stream_options\":{\"include_usage\":true}" })
+    o.push_str(r.extra)
+    if r.tools.len() > 0 {
+        o.push_str(",\"tools\":[")
+        for i in 0..r.tools.len() { let t = r.tools[i]; if i > 0 { o.push_str(",") }; o.push_str("{\"type\":\"function\",\"function\":{\"name\":${q(t.name)},\"description\":${q(t.about)},\"parameters\":${t.schema}}}") }
+        o.push_str("]")
+    }
+    o.push_str(",\"messages\":[")
+    let first = true
+    if !r.system.is_empty() { o.push_str("{\"role\":\"system\",\"content\":${q(r.system)}}"); first = false }
+    // Thoughts are only of use while the tools they led to are still being used.
+    let asked: u64 = 0
+    for k in 0..turns.len() { if turns[k].mine && turns[k].bits.find_index({ b => b is .Result { .. } }) is .None { asked = k } }
+    for k in 0..turns.len() {
+        let t = turns[k]
+        if !t.mine {
+            let (said, thought, calls): (str, str, str) = ("", "", "")
+            for b in t.bits { match b {
+                .Text(s) => said.push(s),
+                .Thought { text, .. } => thought.push(text),
+                .Call { id, tool, args } => { if !calls.is_empty() { calls.push(",") }; calls.push("{\"id\":${q(id)},\"type\":\"function\",\"function\":{\"name\":${q(tool)},\"arguments\":${q(whole(args))}}}") },
+                _ => (),
+            } }
+            if said.trim().is_empty() && calls.is_empty() { continue }
+            if !first { o.push_str(",") }
+            first = false
+            o.push_str("{\"role\":\"assistant\",\"content\":${if said.trim().is_empty() && !calls.is_empty() { "null" } else { q(said) }}")
+            if r.llama && !thought.is_empty() && k > asked { o.push_str(",\"reasoning_content\":${q(thought)}") }
+            if !calls.is_empty() { o.push_str(",\"tool_calls\":[$calls]") }
+            o.push_str("}")
+            continue
+        }
+        let pics: Vec<atrium.mcp.Piece> = []
+        let words: str = ""
+        for b in t.bits {
+            let say: str = match b {
+                .Result { id, pieces, .. } => {
+                    let s = words_of(pieces, r.sees, mut pics, true)
+                    if !first { o.push_str(",") }
+                    first = false
+                    o.push_str("{\"role\":\"tool\",\"tool_call_id\":${q(id)},\"content\":${q(s)}}")
+                    ""
+                },
+                .Text(x) => x.clone(),
+                .Sheet { name, pieces } => "<document name=${q(name)}>\n${words_of(pieces, r.sees, mut pics, false)}\n</document>",
+                .Fold { .. } => framed(b),
+                _ => "",
+            }
+            if say.is_empty() { continue }
+            if !words.is_empty() { words.push("\n\n") }
+            words.push(say)
+        }
+        if words.is_empty() && pics.len() == 0 { continue }
+        if !first { o.push_str(",") }
+        first = false
+        if pics.len() == 0 { o.push_str("{\"role\":\"user\",\"content\":${q(words)}}"); continue }
+        o.push_str("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${q(if words.is_empty() { "These are the pictures the tools gave." } else { words })}}")
+        for p in pics {
+            let mime = match p { .Picture { mime, .. } | .Filed { mime, .. } => mime.clone(), _ => "" }
+            o.push_str(",{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:$mime;base64,")
+            pour(mut o, p)
+            o.push_str("\"}}")
+        }
+        o.push_str("]}")
+    }
+    o.push_str("]}")
+}
+
+// ── Keeping ─────────────────────────────────────────────────────────────────────────────────
+
+fn keep_pieces(mut o: str, v: Vec<atrium.mcp.Piece>) {
+    o.push("[")
+    for i in 0..v.len() {
+        if i > 0 { o.push(",") }
+        match v[i] {
+            .Text(t) => o.push("{\"t\":${q(t)}}"),
+            .Picture { mime, data } => { o.push("{\"m\":${q(mime)},\"d\":\""); o.push(atrium.mcp.b64(data)); o.push("\"}") },
+            .Filed { mime, name, size, toks } => o.push("{\"m\":${q(mime)},\"f\":${q(name)},\"n\":$size,\"w\":$toks}"),
+        }
+    }
+    o.push("]")
+}
+
+fn keep_turns(mut o: str, turns: Vec<Turn>) {
+    o.push("[")
+    for k in 0..turns.len() {
+        if k > 0 { o.push(",") }
+        let s = turns[k].stat
+        o.push("\n{\"mine\":${turns[k].mine}")
+        if s.all() > 0 { o.push(",\"stat\":[${s.read},${s.held},${s.read_ms.to_i64()},${s.wrote},${s.write_ms.to_i64()}]") }
+        if !turns[k].model.is_empty() { o.push(",\"model\":${q(turns[k].model)}") }
+        o.push(",\"bits\":[")
+        for i in 0..turns[k].bits.len() {
+            if i > 0 { o.push(",") }
+            match turns[k].bits[i] {
+                .Text(t) => o.push("{\"text\":${q(t)}}"),
+                .Thought { text, sign } => o.push("{\"thought\":${q(text)},\"sign\":${q(sign)}}"),
+                .Call { id, tool, args } => o.push("{\"call\":${q(id)},\"tool\":${q(tool)},\"args\":${q(args)}}"),
+                .Result { id, tool, pieces, bad } => { o.push("{\"result\":${q(id)},\"tool\":${q(tool)},\"bad\":$bad,\"pieces\":"); keep_pieces(mut o, pieces); o.push("}") },
+                .Sheet { name, pieces } => { o.push("{\"sheet\":${q(name)},\"pieces\":"); keep_pieces(mut o, pieces); o.push("}") },
+                .Fold { text, kept, was, ask } => o.push("{\"fold\":${q(text)},\"kept\":$kept,\"was\":$was,\"ask\":${q(ask)}}"),
+            }
+        }
+        o.push("]}")
+    }
+    o.push("]")
+}
+
+/// Another way a conversation went on from the turn `at`. The one that is open is empty here,
+/// because its turns stand in the conversation itself.
+pub struct Fork { at: u64, on: u64, tails: Vec<Tail> }
+pub struct Tail { turns: Vec<Turn>, forks: Vec<Fork> }
+
+fn keep_forks(mut o: str, v: Vec<Fork>) {
+    o.push("[")
+    for i in 0..v.len() {
+        if i > 0 { o.push(",") }
+        o.push("{\"at\":${v[i].at},\"on\":${v[i].on},\"tails\":[")
+        for k in 0..v[i].tails.len() { if k > 0 { o.push(",") }; o.push("{\"turns\":"); keep_turns(mut o, v[i].tails[k].turns); o.push(",\"forks\":"); keep_forks(mut o, v[i].tails[k].forks); o.push("}") }
+        o.push("]}")
+    }
+    o.push("]")
+}
+
+/// A conversation as JSON, for a file.
+pub fn save(name: str, model: str, at: f64, turns: Vec<Turn>, forks: Vec<Fork>) -> str {
+    let o: str = "{\"name\":${q(name)},\"model\":${q(model)},\"at\":${at.to_i64()},\"turns\":"
+    keep_turns(mut o, turns)
+    if forks.len() > 0 { o.push(",\"forks\":"); keep_forks(mut o, forks) }
+    o.push("}\n")
+    o
+}
+
+fn data_of(v: std.json.Value, k: str) -> Vec<u8> { std.enc.base64_decode_vec(std.bytes.of_str(atrium.mcp.text(v, k)), .Standard) ?? [] }
+
+fn load_piece(x: std.json.Value) -> atrium.mcp.Piece {
+    if x.get_view("t") is .Some(_) { return .Text(atrium.mcp.text(x, "t")) }
+    if x.get_view("f") is .Some(_) { return .Filed { mime: atrium.mcp.text(x, "m"), name: atrium.mcp.text(x, "f"), size: num(x, "n"), toks: num(x, "w") } }
+    .Picture { mime: atrium.mcp.text(x, "m"), data: data_of(x, "d") }
+}
+
+fn load_pieces(v: std.json.Value) -> Vec<atrium.mcp.Piece> { [load_piece(x) for x in atrium.mcp.items(v)] }
+
+/// The turns of a conversation that was kept.
+pub fn load(v: std.json.Value) -> Vec<Turn> {
+    let o: Vec<Turn> = []
+    for t in atrium.mcp.items(atrium.mcp.under(v, "turns")) {
+        let bits: Vec<Bit> = []
+        for b in atrium.mcp.items(atrium.mcp.under(t, "bits")) {
+            if b.get_view("text") is .Some(_) { bits.push(.Text(atrium.mcp.text(b, "text"))) }
+            else if b.get_view("thought") is .Some(_) { bits.push(.Thought { text: atrium.mcp.text(b, "thought"), sign: atrium.mcp.text(b, "sign") }) }
+            else if b.get_view("call") is .Some(_) { bits.push(.Call { id: atrium.mcp.text(b, "call"), tool: atrium.mcp.text(b, "tool"), args: atrium.mcp.text(b, "args") }) }
+            else if b.get_view("result") is .Some(_) { bits.push(.Result { id: atrium.mcp.text(b, "result"), tool: atrium.mcp.text(b, "tool"), pieces: load_pieces(atrium.mcp.under(b, "pieces")), bad: atrium.mcp.under(b, "bad").as_bool() ?? false }) }
+            else if b.get_view("sheet") is .Some(_) { bits.push(.Sheet { name: atrium.mcp.text(b, "sheet"), pieces: load_pieces(atrium.mcp.under(b, "pieces")) }) }
+            else if b.get_view("fold") is .Some(_) { bits.push(.Fold { text: atrium.mcp.text(b, "fold"), kept: num(b, "kept"), was: num(b, "was"), ask: atrium.mcp.text(b, "ask") }) }
+        }
+        let n = [x.as_f64() ?? 0.0 for x in atrium.mcp.items(atrium.mcp.under(t, "stat"))]
+        let stat = if n.len() == 5 { Stat { read: n[0].to_u64(), held: n[1].to_u64(), read_ms: n[2], wrote: n[3].to_u64(), write_ms: n[4] } } else { NOTHING }
+        o.push(Turn { mine: atrium.mcp.under(t, "mine").as_bool() ?? false, bits, stat, model: atrium.mcp.text(t, "model") })
+    }
+    o
+}
+
+pub fn load_forks(v: std.json.Value) -> Vec<Fork> {
+    let o: Vec<Fork> = []
+    for f in atrium.mcp.items(atrium.mcp.under(v, "forks")) {
+        let tails: Vec<Tail> = []
+        for t in atrium.mcp.items(atrium.mcp.under(f, "tails")) { tails.push(Tail { turns: load(t), forks: load_forks(t) }) }
+        let on = num(f, "on")
+        if tails.len() > 1 && on < tails.len() { o.push(Fork { at: num(f, "at"), on, tails }) }
+    }
+    o
+}
+
+// ── Listening ───────────────────────────────────────────────────────────────────────────────
+
+/// A bit that still grows. `what` is 't' for words, 'h' for a thought, 'c' for a tool it wants used.
+pub struct Raw { what: u8, text: str, id: str, tool: str }
+
+/// An answer that is coming in.
+pub struct Stream {
+    kind: Kind
+    ev: atrium.http.Events
+    bits: Vec<Raw>
+    /// Which bit each numbered block or call of the server became.
+    seats: Vec<(u64, u64)>
+    /// Why it stopped: "end", "tools", "length", or what the server says; "" while it goes on.
+    stop: str
+    error: str
+    stat: Stat
+    speed: f64
+    /// How much of the question has been read, and how much there is.
+    done: u64
+    of: u64
+    /// The memory of the model was too small: tokens there were, and tokens it can keep.
+    over: Option<(u64, u64)>
+    model: str
+}
+
+pub fn Stream.new(kind: Kind) -> Stream { Stream { kind, ev: atrium.http.Events.new(), bits: [], seats: [], stop: "", error: "", stat: NOTHING, speed: 0.0, done: 0, of: 0, over: .None, model: "" } }
+
+pub fn Stream.feed(mut s: Stream, d: [u8]) { for e in s.ev.feed(d) { s.take(e.1) } }
+
+pub fn Stream.shut(mut s: Stream) { for e in s.ev.shut() { s.take(e.1) } }
+
+fn num(v: std.json.Value, k: str) -> u64 { atrium.mcp.under(v, k).as_u64() ?? 0 }
+
+fn Stream.take(mut s: Stream, data: str) {
+    if data.trim() == "[DONE]" { if s.stop.is_empty() { s.stop = "end" }; return }
+    let .Some(v) = atrium.mcp.read(std.bytes.of_str(data)) else { return }
+    let e = atrium.mcp.under(v, "error")
+    if !e.is_null() && !(s.kind is .Open) { s.error = trouble(s.kind, num(e, "code"), std.bytes.of_str(data)); if s.kind is .Claude { s.error = atrium.mcp.text(e, "message") }; return }
+    if !e.is_null() { s.over = atrium.llama.overflow(std.bytes.of_str(data)); s.error = if e.as_str() is .Some(t) { t } else { atrium.mcp.text(e, "message") }; if s.error.is_empty() { s.error = "The server stopped with an error." }; return }
+    match s.kind { .Claude => s.claude(v), .Gemini => s.gemini(v), .Open => s.open(v) }
+}
+
+fn Stream.seat(mut s: Stream, n: u64) -> Option<u64> { for q in s.seats { if q.0 == n { return .Some(q.1) } }; .None }
+
+fn Stream.claude(mut s: Stream, v: std.json.Value) {
+    match atrium.mcp.text(v, "type") {
+        "message_start" => { let u = atrium.mcp.under(atrium.mcp.under(v, "message"), "usage"); s.stat.read = num(u, "input_tokens") + num(u, "cache_creation_input_tokens"); s.stat.held = num(u, "cache_read_input_tokens"); s.stat.wrote = num(u, "output_tokens"); s.model = atrium.mcp.text(atrium.mcp.under(v, "message"), "model") },
+        "content_block_start" => {
+            let c = atrium.mcp.under(v, "content_block")
+            let b: Raw = match atrium.mcp.text(c, "type") {
+                "text" => Raw { what: 't', text: atrium.mcp.text(c, "text"), id: "", tool: "" },
+                "thinking" => Raw { what: 'h', text: atrium.mcp.text(c, "thinking"), id: atrium.mcp.text(c, "signature"), tool: "" },
+                "tool_use" => Raw { what: 'c', text: "", id: atrium.mcp.text(c, "id"), tool: atrium.mcp.text(c, "name") },
+                _ => return,
+            }
+            s.seats.push((num(v, "index"), s.bits.len()))
+            s.bits.push(b)
+        },
+        "content_block_delta" => {
+            let d = atrium.mcp.under(v, "delta")
+            let .Some(i) = s.seat(num(v, "index")) else { return }
+            match atrium.mcp.text(d, "type") {
+                "text_delta" => s.add(i, atrium.mcp.text(d, "text")),
+                "input_json_delta" => s.add(i, atrium.mcp.text(d, "partial_json")),
+                "thinking_delta" => s.add(i, atrium.mcp.text(d, "thinking")),
+                "signature_delta" => s.bits[i].id.push(atrium.mcp.text(d, "signature")),
+                _ => (),
+            }
+        },
+        "message_delta" => {
+            let why = atrium.mcp.text(atrium.mcp.under(v, "delta"), "stop_reason")
+            if !why.is_empty() { s.stop = match why { "end_turn" | "stop_sequence" => "end", "tool_use" => "tools", "max_tokens" => "length", _ => why } }
+            let n = num(atrium.mcp.under(v, "usage"), "output_tokens")
+            if n > 0 { s.stat.wrote = n }
+        },
+        "message_stop" => if s.stop.is_empty() { s.stop = "end" },
+        _ => (),
+    }
+}
+
+/// Adds to the bit numbered `i`.
+fn Stream.add(mut s: Stream, i: u64, t: str) { s.bits[i].text.push(t) }
+
+/// Words or thoughts go on where the last ones ended.
+fn Stream.more(mut s: Stream, what: u8, t: str) {
+    if t.is_empty() { return }
+    let n = s.bits.len()
+    if n > 0 && s.bits[n - 1].what == what { s.bits[n - 1].text.push(t) } else { s.bits.push(Raw { what, text: t.clone(), id: "", tool: "" }) }
+}
+
+fn Stream.open(mut s: Stream, v: std.json.Value) {
+    if s.model.is_empty() { s.model = atrium.mcp.text(v, "model") }
+    let u = atrium.mcp.under(v, "usage")
+    if u.is_object() && s.stat.read == 0 { let held = num(atrium.mcp.under(u, "prompt_tokens_details"), "cached_tokens"); s.stat.held = held; s.stat.read = std.num.max(num(u, "prompt_tokens"), held) - held; s.stat.wrote = num(u, "completion_tokens") }
+    let p = atrium.mcp.under(v, "prompt_progress")
+    if p.is_object() { s.done = num(p, "processed"); s.of = num(p, "total") }
+    let t = atrium.mcp.under(v, "timings")
+    if t.is_object() {
+        s.speed = atrium.mcp.under(t, "predicted_per_second").as_f64() ?? 0.0
+        if atrium.mcp.under(t, "prompt_n").as_u64() is .Some(n) { s.stat = Stat { read: n, held: num(t, "cache_n"), read_ms: atrium.mcp.under(t, "prompt_ms").as_f64() ?? 0.0, wrote: num(t, "predicted_n"), write_ms: atrium.mcp.under(t, "predicted_ms").as_f64() ?? 0.0 } }
+    }
+    for c in atrium.mcp.items(atrium.mcp.under(v, "choices")) {
+        let d = atrium.mcp.under(c, "delta")
+        let think = atrium.mcp.text(d, "reasoning_content")
+        if think.is_empty() { think = atrium.mcp.text(d, "reasoning") }
+        s.more('h', think)
+        s.more('t', atrium.mcp.text(d, "content"))
+        for k in atrium.mcp.items(atrium.mcp.under(d, "tool_calls")) {
+            let f = atrium.mcp.under(k, "function")
+            let at = num(k, "index")
+            let have = s.seat(at)
+            let i = if have is .Some(x) { x } else {
+                let id = atrium.mcp.text(k, "id")
+                if id.is_empty() { id = "call_${s.bits.len()}" }
+                s.seats.push((at, s.bits.len()))
+                s.bits.push(Raw { what: 'c', text: "", id, tool: atrium.mcp.text(f, "name") })
+                s.bits.len() - 1
+            }
+            s.add(i, atrium.mcp.text(f, "arguments"))
+        }
+        let why = atrium.mcp.text(c, "finish_reason")
+        if !why.is_empty() { s.stop = match why { "stop" => "end", "tool_calls" | "function_call" => "tools", _ => why } }
+    }
+}
+
+/// The tools an answer wants used, whatever reason it gave for stopping.
+pub fn Stream.calls(s: Stream) -> Vec<(str, str, str)> { let o: Vec<(str, str, str)> = []; for b in s.bits { if b.what == 'c' { o.push((b.id.clone(), b.tool.clone(), b.text.clone())) } }; o }
+
+/// What came in, ready to be kept.
+pub fn Stream.kept(s: Stream) -> Vec<Bit> { [match b.what { 't' => Bit.Text(b.text.clone()), 'h' => Bit.Thought { text: b.text.clone(), sign: b.id.clone() }, _ => Bit.Call { id: b.id.clone(), tool: b.tool.clone(), args: b.text.clone() } } for b in s.bits] }
+
+/// What went wrong, for a person, from an answer that isn't a stream.
+pub fn trouble(kind: Kind, status: u64, body: [u8]) -> str {
+    let v = atrium.mcp.read(body) ?? std.json.Value.Null
+    // Google puts it into a list at times.
+    if v.is_array() { let l = atrium.mcp.items(v); if l.len() > 0 { v = l[0].clone() } }
+    let e = atrium.mcp.under(v, "error")
+    let m = if e.as_str() is .Some(t) { t } else { atrium.mcp.text(e, "message") }
+    if m.is_empty() { m = atrium.mcp.text(v, "message") }
+    if m.len() > 400 { m = "${m[0..std.text.floor_char_boundary(m, 400)]}…" }
+    let tail = if m.is_empty() { "" } else { " It says: $m" }
+    if kind is .Gemini {
+        if m.contains("ACCESS_TOKEN_TYPE_UNSUPPORTED") || std.text.from_utf8_lossy(body).contains("ACCESS_TOKEN_TYPE_UNSUPPORTED") { return "Google doesn't accept this API key yet. That happens with some new ones: make another at aistudio.google.com/api-keys." }
+        if m.contains("API key not valid") || status == 401 || status == 403 { return "Google didn't accept the API key.$tail" }
+        if status == 404 { return "Gemini doesn't know this model any more. Choose another under the writing.$tail" }
+        if status == 429 { return "The limit of your Google plan is reached for now. Wait a little, or choose a smaller model.$tail" }
+        if status == 503 || status == 500 { return "Gemini is too busy right now. Try again in a moment.$tail" }
+    }
+    match status {
+        0 => "The server hung up before it answered.",
+        401 | 403 => if kind is .Claude { "Claude didn't accept the API key.$tail" } else { "The server wants a key, or another one.$tail" },
+        404 => if kind is .Claude { "Claude doesn't know this model.$tail" } else { "The server doesn't know this address or model.$tail" },
+        413 => "That is more than the server reads at once.$tail",
+        429 => "The server asks to wait a little: too much was asked at once.$tail",
+        500 | 502 | 503 | 529 => "The server is busy or in trouble.$tail",
+        _ => "The server answered with error $status.$tail",
+    }
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────────────────────────
+
+fn show(s: Stream) -> str {
+    let o: str = ""
+    for b in s.kept() { match b { .Text(t) => o.push("T:$t|"), .Thought { text, sign } => o.push("H:$text/$sign|"), .Call { id, tool, args } => o.push("C:$id/$tool/$args|"), _ => () } }
+    "$o${s.stop}"
+}
+
+test "an answer of Claude" {
+    let v: [str; 13] = [
+        "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":5,\"output_tokens\":1}}}",
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hm\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig\"}}",
+        "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+        "{\"type\":\"ping\"}",
+        "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"lo\"}}",
+        "{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"find\",\"input\":{}}}",
+        "{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"a\\\":\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"1}\"}}",
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":42}}",
+        "{\"type\":\"message_stop\"}",
+    ]
+    let s = Stream.new(.Claude)
+    for x in v { s.feed(std.bytes.of_str("event: e\ndata: $x\n\n")) }
+    assert show(s) == "H:hm/sig|T:Hello|C:tu_1/find/{\"a\":1}|tools"
+    assert s.stat.read == 10 && s.stat.held == 5 && s.stat.all() == 57 && s.calls().len() == 1
+    let bad = Stream.new(.Claude)
+    bad.feed(std.bytes.of_str("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"))
+    assert bad.error == "Overloaded"
+}
+
+test "an answer of llama.cpp" {
+    let v: [str; 7] = [
+        "{\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}}]}",
+        "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"let me\"}}]}",
+        "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Ok\"}}]}",
+        "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"find\",\"arguments\":\"\"}}]}}]}",
+        "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{}\"}},{\"index\":1,\"id\":\"c2\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"p\\\":2}\"}}]}}]}",
+        "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}",
+        "{\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":3},\"timings\":{\"prompt_n\":4,\"cache_n\":5,\"prompt_ms\":10,\"predicted_n\":3,\"predicted_ms\":95.2,\"predicted_per_second\":31.5}}",
+    ]
+    let s = Stream.new(.Open)
+    for x in v { s.feed(std.bytes.of_str("data: $x\n\n")) }
+    s.feed(std.bytes.of_str("data: [DONE]\n\n"))
+    assert show(s) == "H:let me/|T:Ok|C:c1/find/{}|C:c2/read/{\"p\":2}|tools"
+    assert s.stat.all() == 12 && s.stat.held == 5 && s.speed > 31.0
+}
+
+test "a talk with Gemini" {
+    let v: [str; 5] = [
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"let me\",\"thought\":true}],\"role\":\"model\"},\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":12,\"cachedContentTokenCount\":5},\"modelVersion\":\"gemini-3.8-flash\"}",
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hel\"}],\"role\":\"model\"}}]}",
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"lo\"}],\"role\":\"model\"}}]}",
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"f1\",\"name\":\"find\",\"args\":{\"a\":1}},\"thoughtSignature\":\"SIG\"},{\"functionCall\":{\"id\":\"f2\",\"name\":\"read\",\"args\":{}}}],\"role\":\"model\"},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":12,\"candidatesTokenCount\":7,\"thoughtsTokenCount\":3}}",
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\"}],\"role\":\"model\"},\"finishReason\":\"STOP\"}]}",
+    ]
+    let s = Stream.new(.Gemini)
+    for x in v { s.feed(std.bytes.of_str("data: $x\r\n\r\n")) }
+    assert show(s) == "H:let me/|T:Hello|H:/g:SIG|C:f1/find/{\"a\":1}|C:f2/read/{}|tools"
+    assert s.stat.read == 12 && s.stat.wrote == 10 && s.model == "gemini-3.8-flash"
+    let bad = Stream.new(.Gemini)
+    bad.feed(std.bytes.of_str("data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n"))
+    assert bad.error.contains("filter")
+    // What came in goes back with its sign, and the pictures of a tool stand in its answer.
+    let t: Vec<Turn> = [turn(true, [.Text("Hi")]), turn(false, s.kept()), turn(true, [.Result { id: "f1", tool: "find", pieces: [.Text("one"), .Picture { mime: "image/png", data: [4u8] }], bad: false }, .Result { id: "f2", tool: "read", pieces: [], bad: true }]), turn(true, [.Text("And?")])]
+    let tool = atrium.mcp.Tool { name: "find", title: "", about: "Finds", schema: "{\"type\":\"object\",\"$$schema\":\"x\",\"additionalProperties\":false,\"properties\":{\"default\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"default\":1}}}}", writes: false }
+    let r = Request { kind: .Gemini, model: "gemini-3.8-flash", system: "sys", most: 0, sees: true, llama: false, tools: [tool], extra: "\"topK\":3" }
+    let a = whole_of(body(r, t))
+    let .Some(j) = atrium.mcp.read(std.bytes.of_str(a)) else { assert false; return }
+    assert atrium.mcp.items(atrium.mcp.under(j, "contents")).len() == 3 && a.contains("\"generationConfig\":{\"topK\":3}")
+    assert a.contains("\"args\":{\"a\":1}},\"thoughtSignature\":\"SIG\"}") && !a.contains("UNSIGNED") && !a.contains("let me") && !a.contains(UNSIGNED)
+    assert a.contains("\"response\":{\"result\":\"one") && a.contains("\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"BA==\"}}]") && a.contains("\"response\":{\"error\":\"(nothing)\"}")
+    assert a.contains("\"properties\":{\"default\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}") && !a.contains("additionalProperties") && !a.contains("$$schema")
+    // Older models get the pictures beside it, and calls of other models carry a stand-in.
+    let old = whole_of(body(Request { model: "gemini-2.5-flash", ..r.clone() }, talk()))
+    assert old.contains(UNSIGNED) && old.contains("}}},{\"inlineData\"") && atrium.mcp.read(std.bytes.of_str(old)) is .Some(_)
+    // Its signs are of no use to Claude.
+    assert !whole_of(body(Request { kind: .Claude, extra: "", ..r.clone() }, t)).contains("SIG")
+    assert trouble(.Gemini, 400, std.bytes.of_str("[{\"error\":{\"code\":400,\"message\":\"API key not valid. Please pass a valid API key.\"}}]")).starts_with("Google didn't accept")
+}
+
+test "progress and a memory that is too small" {
+    let s = Stream.new(.Open)
+    s.feed(std.bytes.of_str("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":null}}],\"prompt_progress\":{\"total\":900,\"cache\":100,\"processed\":300}}\n\n"))
+    assert s.done == 300 && s.of == 900 && s.bits.len() == 0
+    s.feed(std.bytes.of_str("data: {\"error\":{\"code\":400,\"message\":\"m\",\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":9,\"n_ctx\":8}}\n\n"))
+    assert s.over == .Some((9, 8)) && s.error == "m"
+}
+
+fn talk() -> Vec<Turn> {
+    [
+        turn(true, [.Text("Hi \"there\""), .Sheet { name: "a.jpg", pieces: [.Picture { mime: "image/jpeg", data: [1u8, 2, 3] }] }]),
+        turn(false, [.Thought { text: "t", sign: "" }, .Text("  "), .Call { id: "c1", tool: "pages", args: "{\"p\":1}" }]),
+        turn(true, [.Result { id: "c1", tool: "pages", pieces: [.Text("page 1"), .Picture { mime: "image/png", data: [4u8] }], bad: false }]),
+    ]
+}
+
+/// What would go over the wire, with the names of files where their bytes belong.
+fn whole_of(v: Vec<atrium.http.Piece>) -> str { let s: str = ""; for p in v { match p { .Raw(b) => s.push(std.text.from_utf8_lossy(b)), .File { name, .. } => s.push("@$name") } }; s }
+
+test "requests are whole JSON and hold what was said" {
+    let t = atrium.mcp.Tool { name: "pages", title: "", about: "Shows pages", schema: "{\"type\":\"object\"}", writes: false }
+    let r = Request { kind: .Claude, model: "m", system: "sys", most: 100, sees: true, llama: false, tools: [t.clone()], extra: "" }
+    let a = whole_of(body(r, talk()))
+    let .Some(v) = atrium.mcp.read(std.bytes.of_str(a)) else { assert false; return }
+    assert atrium.mcp.items(atrium.mcp.under(v, "messages")).len() == 3 && a.contains("\"input_schema\":{\"type\":\"object\"}") && !a.contains("thinking") && a.contains("\"data\":\"AQID\"") && a.contains("\"tool_use_id\":\"c1\"")
+    let k = Request { kind: .Open, llama: true, extra: ",\"top_k\":3", ..r.clone() }
+    let b = whole_of(body(k, talk()))
+    let .Some(w) = atrium.mcp.read(std.bytes.of_str(b)) else { assert false; return }
+    // system, user, assistant, tool, and the picture the tool gave.
+    assert atrium.mcp.items(atrium.mcp.under(w, "messages")).len() == 5 && b.contains("\"reasoning_content\":\"t\"") && b.contains("data:image/jpeg;base64,AQID") && b.contains("\"arguments\":\"{\\\"p\\\":1}\"") && b.contains("\"content\":null") && b.contains("\"top_k\":3") && b.contains("return_progress")
+    let blind = Request { sees: false, ..k.clone() }
+    let c = whole_of(body(blind, talk()))
+    assert !c.contains("base64") && c.contains("can't look at pictures")
+    // Two questions in a row are one turn for Claude, and pictures on disk stay there until they are sent.
+    let two: Vec<Turn> = [turn(true, [.Text("a")]), turn(true, [.Sheet { name: "p", pieces: [.Filed { mime: "image/jpeg", name: "x/y.jpg", size: 4, toks: 9 }] }])]
+    let d = body(r, two)
+    let e = whole_of(d)
+    let .Some(z) = atrium.mcp.read(std.bytes.of_str(e)) else { assert false; return }
+    assert atrium.mcp.items(atrium.mcp.under(z, "messages")).len() == 1 && e.contains("\"data\":\"@x/y.jpg\"") && atrium.http.length(d) == e.len() - 8 + 8
+}
+
+test "a conversation survives being kept" {
+    let v = talk()
+    v[0].bits.push(.Sheet { name: "L1.pdf, page 3", pieces: [.Text("heart"), .Picture { mime: "image/jpeg", data: [9u8, 8] }, .Filed { mime: "image/jpeg", name: "c/1.jpg", size: 10, toks: 20 }] })
+    v[1].stat = Stat { read: 1, held: 2, read_ms: 3.0, wrote: 4, write_ms: 5.0 }
+    v[1].model = "Qwen"
+    v.push(turn(true, [.Fold { text: "short", kept: 2, was: 9, ask: "q" }]))
+    let f: Vec<Fork> = [Fork { at: 2, on: 1, tails: [Tail { turns: [turn(true, [.Text("other")])], forks: [] }, Tail { turns: [], forks: [] }] }]
+    let a = save("A \"name\"", "m", 5.0, v, f)
+    let .Some(j) = atrium.mcp.read(std.bytes.of_str(a)) else { assert false; return }
+    assert atrium.mcp.text(j, "name") == "A \"name\"" && save("A \"name\"", "m", 5.0, load(j), load_forks(j)) == a
+    let r = Request { kind: .Claude, model: "m", system: "", most: 100, sees: true, llama: false, tools: [], extra: "" }
+    let b = whole_of(body(r, v))
+    assert b.contains("L1.pdf, page 3") && b.contains("\"data\":\"CQg=\"") && atrium.mcp.read(std.bytes.of_str(b)) is .Some(_)
+}
+
+test "models and troubles" {
+    assert trouble(.Claude, 401, std.bytes.of_str("{\"error\":{\"message\":\"invalid x-api-key\"}}")).contains("invalid x-api-key")
+    assert trouble(.Open, 503, []).len() > 0
+}

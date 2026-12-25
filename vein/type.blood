@@ -1,0 +1,488 @@
+/// Text: which font draws each character, how letters join, which way they run, and small caches
+/// so a word is shaped once and a glyph is drawn once.
+namespace vein
+
+pub const SOFT: u8 = 0
+pub const SOFT_BOLD: u8 = 1
+pub const SOFT_HEAVY: u8 = 2
+pub const SOFT_ITALIC: u8 = 3
+pub const SOFT_BOLD_ITALIC: u8 = 4
+pub const BOOK: u8 = 5
+pub const BOOK_BOLD: u8 = 6
+pub const BOOK_ITALIC: u8 = 7
+pub const BOOK_BOLD_ITALIC: u8 = 8
+pub const MONO: u8 = 9
+pub const MONO_BOLD: u8 = 10
+pub const MATH: u8 = 11
+/// Fonts borrowed from the system for scripts the app does not carry.
+pub const SYS: u8 = 12
+pub const SYS_SYMBOL: u8 = 13
+pub const SYS_EMOJI: u8 = 14
+pub const SYS_CJK: u8 = 15
+pub const SYS_KANA: u8 = 16
+pub const SYS_HANGUL: u8 = 17
+pub const SYS_INDIC: u8 = 18
+pub const SYS_THAI: u8 = 19
+/// The fonts printed matter counts on: Arial, Times and Courier, each plain, bold, italic and both.
+pub const PRINT_SANS: u8 = 20
+pub const PRINT_SERIF: u8 = 24
+pub const PRINT_MONO: u8 = 28
+pub const FACES: u64 = 32
+const INSTEAD: [u8; 12] = [0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 9, 10]
+
+/// A shaped glyph, in ems, `at` the byte of the word it came from.
+@derive(Copy)
+pub struct Ink { face: u8, gid: u16, at: u32, adv: f32, dx: f32, dy: f32 }
+
+pub struct Shape { ink: Vec<Ink>, w: f32 }
+
+@derive(Copy)
+pub struct Bitmap { x: i32, y: i32, w: u32, h: u32, at: u64 }
+
+/// A font of the system that a document asks for by name. `style`: 1 bold, 2 slanted, 3 both. `back`
+/// is the slot that stands in when there is no such font; `fake` what the file found lacks of the
+/// style and has to be made up.
+pub struct Guest { name: str, style: u8, back: u8, fake: u8 }
+
+pub struct Fonts {
+    faces: Vec<Option<Face>>
+    /// The slots from `FACES` on, and how often one of them was asked for.
+    guests: Vec<Guest>
+    called: u64
+    /// Faces someone asked for that are not loaded yet; the host fetches them and clears this.
+    need: Vec<u8>
+    gone: Vec<bool>
+    /// Glyphs whose outlines are still in the font's file; the host brings them. `deep` when more than
+    /// the window was drawn without one.
+    hunger: Vec<(u8, u64)>
+    deep: bool
+    shapes: Map<u64, Shape>
+    bitmaps: Map<u64, Bitmap>
+    ink: Vec<u8>
+    raster: Raster
+    path: Path
+}
+
+pub fn Fonts.new() -> Fonts {
+    let faces: Vec<Option<Face>> = []
+    for _ in 0..FACES { faces.push(.None) }
+    Fonts { faces, guests: [], called: 0, need: [], gone: Vec.filled(FACES, false), hunger: [], deep: false, shapes: Map.new(), bitmaps: Map.new(), ink: [], raster: Raster.new(), path: Path.new() }
+}
+
+/// Gives a slot its font. Words shaped while it was missing are forgotten.
+pub fn Fonts.load(mut f: Fonts, slot: u8, move data: Vec<u8>) -> bool {
+    f.need.retain { x => x != slot }
+    let got = Face.read(data, 0)
+    let ok = got is .Some(_)
+    if !ok { f.gone[slot.to_u64()] = true }
+    f.faces[slot.to_u64()] = got
+    f.shapes.clear()
+    ok
+}
+
+/// The same for a font that stays in its file.
+pub fn Fonts.load_thin(mut f: Fonts, slot: u8, data: Vec<u8>, home: str) -> bool {
+    let got = Face.thin(data, home)
+    if got is .None { return f.load(slot, data.clone()) }
+    f.need.retain { x => x != slot }
+    f.faces[slot.to_u64()] = got
+    f.shapes.clear()
+    true
+}
+
+/// Whether a glyph can be drawn right now. If not, what it lacks is asked for.
+pub fn Fonts.ripe(mut f: Fonts, face: u8, g: u64) -> bool {
+    let v: Vec<u64> = []
+    if f.faces[face.to_u64()] is .Some(x) { if x.away == 0 { return true }; x.lacks(g, 0, mut v) }
+    for q in v { if f.hunger.len() < 5000 && !f.hunger.contains((face, q)) { f.hunger.push((face, q)) } }
+    v.len() == 0
+}
+
+pub fn Fonts.missing(mut f: Fonts, slot: u8) {
+    f.need.retain { x => x != slot }
+    f.gone[slot.to_u64()] = true
+    f.shapes.clear()
+}
+
+/// The slot of a font by its family name. The three families printed matter counts on have their own.
+pub fn Fonts.guest(mut f: Fonts, family: str, bold: bool, slant: bool) -> u8 {
+    let n = std.text.lower(std.text.trim(family))
+    let style: u8 = (if bold { 1 } else { 0 }) + (if slant { 2 } else { 0 })
+    let known: u8 = match n { "arial" | "helvetica" | "" => PRINT_SANS, "times new roman" | "times" => PRINT_SERIF, "courier new" | "courier" => PRINT_MONO, _ => 0 }
+    if known > 0 { return known + style }
+    f.called += 1
+    if f.guests.find_index({ g => g.style == style && g.name == n }) is .Some(i) { return (FACES + i).to_u8() }
+    let serif = false
+    for w in ["times", "serif", "roman", "garamond", "georgia", "cambria", "book", "palatino", "century", "constantia", "baskerville", "bodoni", "didot", "minion", "caslon", "merriweather", "playfair", "lora", "goudy", "perpetua", "elephant", "rockwell"] { if n.contains(w) && !n.contains("sans") && !n.contains("gothic") { serif = true } }
+    let mono = n.contains("mono") || n.contains("consol") || n.contains("courier") || (n.contains("code") && !n.contains("unicode")) || n.contains("typewriter")
+    let back = (if mono { PRINT_MONO } else if serif { PRINT_SERIF } else { PRINT_SANS }) + style
+    if f.guests.len() >= 200 { return back }
+    f.guests.push(Guest { name: n, style, back, fake: 0 })
+    f.faces.push(.None)
+    f.gone.push(false)
+    (FACES + f.guests.len() - 1).to_u8()
+}
+
+/// Lets go of the fonts that documents brought in, once none of those documents is open.
+pub fn Fonts.farewell(mut f: Fonts) {
+    if f.guests.len() == 0 { return }
+    f.guests = []
+    f.faces.truncate(FACES)
+    f.gone.truncate(FACES)
+    f.need.retain { x => x.to_u64() < FACES }
+    f.hunger = []
+    f.shapes.clear()
+    f.bitmaps.clear()
+    f.ink.clear()
+}
+
+/// The slot a guest's text is really set in: its own, or that of its stand-in when there is none.
+pub fn Fonts.seat(f: Fonts, slot: u8) -> u8 { if slot.to_u64() >= FACES && slot.to_u64() < f.gone.len() { if f.gone[slot.to_u64()] { return f.guests[slot.to_u64() - FACES].back } }; slot }
+
+pub fn Fonts.fake(f: Fonts, slot: u8) -> u8 { let i = slot.to_u64(); if i >= FACES && i - FACES < f.guests.len() { f.guests[i - FACES].fake } else { 0 } }
+
+/// Reach above, below and between lines, in ems, of text set in `slot`.
+pub fn Fonts.reach(mut f: Fonts, slot0: u8) -> (f32, f32, f32) {
+    let _ = has(mut f, slot0, 0x20)
+    let slot = f.seat(slot0)
+    let _ = has(mut f, slot, 0x20)
+    if f.faces[slot.to_u64()] is .Some(x) { return x.reach() }
+    (0.93, 0.25, 0.0)
+}
+
+priv fn has(mut f: Fonts, slot: u8, c: u32) -> u64 {
+    if f.faces[slot.to_u64()] is .Some(x) { return x.gid(c) }
+    if !f.gone[slot.to_u64()] && !f.need.contains(slot) { f.need.push(slot) }
+    0
+}
+
+/// The face that can draw `c`, starting from the one asked for.
+priv fn pick(mut f: Fonts, want0: u8, c: u32) -> (u8, u64) {
+    let want = want0
+    let g = has(mut f, want, c)
+    if g != 0 { return (want, g) }
+    if want.to_u64() >= FACES {
+        let i = want.to_u64() - FACES
+        if i >= f.guests.len() { return (SOFT, 0) }
+        // Fonts of signs keep their letters out of the way of everyone else's.
+        if c < 0x100 { let k = has(mut f, want, 0xF000 + c); if k != 0 { return (want, k) } }
+        want = f.guests[i].back
+        let k = has(mut f, want, c)
+        if k != 0 { return (want, k) }
+    }
+    if want >= PRINT_SANS { want = INSTEAD[(want - PRINT_SANS).to_u64()]; let k = has(mut f, want, c); if k != 0 { return (want, k) } }
+    if c == 0xFE0F || c == 0x200D || c == 0x200B || c == 0xFEFF { return (want, 0) }
+    // Arabic and Hebrew inside Book or Mono text come from Soft.
+    let heavy = want == SOFT_BOLD || want == SOFT_HEAVY || want == BOOK_BOLD || want == MONO_BOLD || want == SOFT_BOLD_ITALIC || want == BOOK_BOLD_ITALIC
+    let soft: u8 = if heavy { SOFT_BOLD } else { SOFT }
+    let s = has(mut f, soft, c)
+    if s != 0 { return (soft, s) }
+    let first: u8 = if c >= 0x1F000 || (c >= 0x2600 && c < 0x27C0) || c == 0x2B50 || c == 0x2B55 || c == 0x231A || c == 0x231B { SYS_EMOJI } else if c >= 0x3040 && c < 0x3100 { SYS_KANA } else if (c >= 0x2E80 && c < 0xA000) || (c >= 0xF900 && c < 0xFB00) || (c >= 0xFF00 && c < 0xFFF0) || c >= 0x20000 { SYS_CJK } else if c >= 0xAC00 && c < 0xD7B0 { SYS_HANGUL } else if c >= 0x900 && c < 0xE00 { SYS_INDIC } else if c >= 0xE00 && c < 0xE80 { SYS_THAI } else { SYS }
+    for slot in [first, SYS, SYS_SYMBOL, MATH, SYS_EMOJI] {
+        let k = has(mut f, slot, c)
+        if k != 0 { return (slot, k) }
+    }
+    (want, 0)
+}
+
+/// The face and glyph that can draw one character, for documents without their own letters.
+pub fn Fonts.stand_in(mut f: Fonts, want: u8, c: u32) -> (u8, u64) { pick(mut f, want, c) }
+
+// ── Joining ─────────────────────────────────────────────────────────────────────────────────
+
+/// 0 does not join, 1 joins only the letter before it, 2 joins both sides, 3 is a mark.
+pub fn joins(c: u32) -> u8 {
+    if c < 0x300 { return 0 }
+    if is_mark(c) { return 3 }
+    if c == 0x640 { return 2 }
+    if c >= 0x620 && c <= 0x64A {
+        return match c {
+            0x621 => 0, 0x622 | 0x623 | 0x624 | 0x625 | 0x627 | 0x629 | 0x62F | 0x630 | 0x631 | 0x632 | 0x648 => 1,
+            _ => 2,
+        }
+    }
+    if c >= 0x66E && c <= 0x6D3 {
+        return match c {
+            0x670 => 3, 0x674 => 0, 0x671 | 0x672 | 0x673 | 0x675 | 0x676 | 0x677 => 1,
+            _ => if (c >= 0x688 && c <= 0x699) || c == 0x6C0 || (c >= 0x6C3 && c <= 0x6CB) || c == 0x6CD || c == 0x6CF || c == 0x6D2 || c == 0x6D3 { 1 } else { 2 },
+        }
+    }
+    if c == 0x6D5 || c == 0x6EE || c == 0x6EF { return 1 }
+    if c >= 0x6FA && c <= 0x6FF { return 2 }
+    if c >= 0x750 && c <= 0x77F { return if c == 0x759 || c == 0x75A || c == 0x75B || c == 0x76B || c == 0x76C || c == 0x771 || c == 0x773 || c == 0x774 || c == 0x778 || c == 0x779 { 1 } else { 2 } }
+    if c == 0x200D { return 2 }
+    0
+}
+
+pub fn is_mark(c: u32) -> bool {
+    (c >= 0x300 && c < 0x370) || (c >= 0x591 && c <= 0x5BD) || c == 0x5BF || (c >= 0x5C1 && c <= 0x5C7) || (c >= 0x610 && c <= 0x61A) || (c >= 0x64B && c <= 0x65F) || c == 0x670
+        || (c >= 0x6D6 && c <= 0x6DC) || (c >= 0x6DF && c <= 0x6E4) || (c >= 0x6E7 && c <= 0x6ED) || (c >= 0x8D3 && c <= 0x8FF) || (c >= 0x20D0 && c <= 0x20F0) || c == 0xFE0F
+}
+
+/// 0 neutral, 1 left to right, 2 right to left, 3 a European digit, 4 an Arabic digit, 5 a
+/// separator that belongs to the number around it.
+pub fn direction(c: u32) -> u8 {
+    if c < 0x80 {
+        let b = c.to_u8()
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { return 1 }
+        if b >= '0' && b <= '9' { return 3 }
+        if b == '.' || b == ',' || b == ':' || b == '/' || b == '-' || b == '+' { return 5 }
+        return 0
+    }
+    if c >= 0x660 && c <= 0x669 || c == 0x66B || c == 0x66C { return 4 }
+    if (c >= 0x590 && c <= 0x8FF) || (c >= 0xFB1D && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFF) || c == 0x200F { return if is_mark(c) { 0 } else { 2 } }
+    if (c >= 0x2000 && c < 0x2C00 && c != 0x200E) || (c >= 0x3000 && c <= 0x3004) || (c >= 0x3008 && c <= 0x3020) || (c >= 0xA1 && c <= 0xBF && c != 0xAA && c != 0xB5 && c != 0xBA) || c == 0xD7 || c == 0xF7 || c >= 0x1F000 && c < 0x20000 || is_mark(c) { return 0 }
+    1
+}
+
+/// The first letter with a direction decides.
+pub fn is_rtl(s: str) -> bool {
+    for c in s.chars() {
+        let d = direction(c)
+        if d == 1 { return false }
+        if d == 2 { return true }
+    }
+    false
+}
+
+/// Embedding level of every byte: even runs left to right.
+pub fn levels(s: str, rtl: bool, mut out: Vec<u8>) {
+    out.clear()
+    let kinds: Vec<u8> = []
+    let sizes: Vec<u8> = []
+    let marks: Vec<(u64, u32)> = []
+    let any = rtl
+    for c in s.chars() {
+        let d = direction(c)
+        if d == 2 || d == 4 { any = true }
+        if c == 0x28 || c == 0x29 || c == 0x5B || c == 0x5D || c == 0x7B || c == 0x7D { let u: u32 = c; marks.push((kinds.len(), u)) }
+        kinds.push(d)
+        sizes.push(if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 })
+    }
+    if !any { for _ in 0..s.len() { out.push(0) }; return }
+    let n = kinds.len()
+    // Digits after an Arabic letter behave as Arabic digits.
+    let last: u8 = if rtl { 2 } else { 1 }
+    for i in 0..n {
+        if kinds[i] == 1 || kinds[i] == 2 { last = kinds[i] }
+        if kinds[i] == 3 && last == 2 { kinds[i] = 4 }
+    }
+    for i in 0..n {
+        if kinds[i] == 5 { kinds[i] = if i > 0 && i + 1 < n && kinds[i - 1] == kinds[i + 1] && (kinds[i - 1] == 3 || kinds[i - 1] == 4) { kinds[i - 1] } else { 0 } }
+    }
+    let base: u8 = if rtl { 2 } else { 1 }
+    // A pair of brackets takes one direction: the paragraph's if anything inside has it, else
+    // that of the words before it.
+    let open: Vec<(u64, u32)> = []
+    for m in marks {
+        if m.1 == 0x28 || m.1 == 0x5B || m.1 == 0x7B { open.push(m); continue }
+        let want = if m.1 == 0x29 { 0x28 } else { m.1 - 2 }
+        let k = open.len()
+        while k > 0 && open[k - 1].1 != want { k -= 1 }
+        if k == 0 { continue }
+        let o = open[k - 1].0
+        open.truncate(k - 1)
+        let own = false
+        let other = false
+        for q in o + 1..m.0 { if kinds[q] != 0 { if side(kinds[q]) == base { own = true } else { other = true } } }
+        if !own && !other { continue }
+        let v = base
+        if !own {
+            let q = o
+            while q > 0 && kinds[q - 1] == 0 { q -= 1 }
+            if q > 0 && side(kinds[q - 1]) != base { v = 3 - base }
+        }
+        kinds[o] = v
+        kinds[m.0] = v
+    }
+    let i: u64 = 0
+    while i < n {
+        if kinds[i] != 0 { i += 1; continue }
+        let j = i
+        while j < n && kinds[j] == 0 { j += 1 }
+        let l = if i > 0 { side(kinds[i - 1]) } else { base }
+        let r = if j < n { side(kinds[j]) } else { base }
+        let v = if l == r { l } else { base }
+        for k in i..j { kinds[k] = v }
+        i = j
+    }
+    for i in 0..n {
+        let k = kinds[i]
+        let lv: u8 = if rtl { if k == 2 { 1 } else { 2 } } else if k == 2 { 1 } else if k == 4 { 2 } else { 0 }
+        for _ in 0..sizes[i] { out.push(lv) }
+    }
+}
+
+priv fn side(k: u8) -> u8 { if k == 2 || k == 4 { 2 } else { 1 } }
+
+// ── Shaping ─────────────────────────────────────────────────────────────────────────────────
+
+@overflow(wrap)
+priv fn word_key(face: u8, s: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325 ^ (face.to_u64() * 0x9E3779B97F4A7C15)
+    for i in 0..s.len() { h = (h ^ s[i].to_u64()) * 0x100000001b3 }
+    h ^ (h >> 29)
+}
+
+const MAX_SHAPES: u64 = 12000
+
+/// Glyphs for one word in logical order, and their total width in ems.
+pub fn Fonts.shape(mut f: Fonts, face: u8, word: str) -> u64 {
+    let k = word_key(face, word)
+    if f.shapes.contains(k) { return k }
+    if f.shapes.len() > MAX_SHAPES { f.shapes.clear() }
+    let ink: Vec<Ink> = []
+    // Split where the font changes; joining is decided across the whole word.
+    let cs: Vec<u32> = []
+    let at: Vec<u64> = []
+    let p: u64 = 0
+    for ch in word.chars() {
+        let c: u32 = ch
+        cs.push(c)
+        at.push(p)
+        p += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    let forms = joined(cs)
+    let run: Vec<Glyph> = []
+    let cur: u8 = 255
+    let arabic = false
+    for i in 0..cs.len() {
+        let c = cs[i]
+        if c == 0xFE0F || c == 0x200D || c == 0x200C || c == 0x200E || c == 0x200F || c == 0xAD || c == 0xFEFF || c == 0x200B { continue }
+        let (fc, g) = if is_mark(c) && cur != 255 { let h = has(mut f, cur, c); if h != 0 { (cur, h) } else { pick(mut f, face, c) } } else { pick(mut f, face, c) }
+        if fc != cur && run.len() > 0 { flush(f, cur, arabic, mut run, mut ink) }
+        if fc != cur { arabic = false }
+        cur = fc
+        if c >= 0x600 && c < 0x900 { arabic = true }
+        run.push(Glyph { gid: g, at: at[i], adv: 0.0, dx: 0.0, dy: 0.0, form: forms[i], mark: is_mark(c) })
+    }
+    if run.len() > 0 { flush(f, cur, arabic, mut run, mut ink) }
+    let w: f32 = 0.0
+    for x in ink { w += x.adv }
+    f.shapes.insert(k, Shape { ink, w })
+    k
+}
+
+priv fn joined(cs: Vec<u32>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..cs.len() {
+        let t = joins(cs[i])
+        if t == 0 || t == 3 { out.push(ISOL); continue }
+        let l = i
+        let before: u8 = 0
+        while l > 0 { l -= 1; let b = joins(cs[l]); if b != 3 { before = b; break } }
+        let r = i + 1
+        let after: u8 = 0
+        while r < cs.len() { let b = joins(cs[r]); if b != 3 { after = b; break }; r += 1 }
+        let back = before == 2
+        let fore = t == 2 && after != 0
+        out.push(if back && fore { MEDI } else if back { FINA } else if fore { INIT } else { ISOL })
+    }
+    out
+}
+
+priv fn flush(f: Fonts, face: u8, arabic: bool, mut run: Vec<Glyph>, mut out: Vec<Ink>) {
+    if f.faces[face.to_u64()] is .Some(x) {
+        if arabic {
+            x.substitute(tag(b"ccmp"), 0, mut run)
+            x.substitute(tag(b"init"), INIT, mut run)
+            x.substitute(tag(b"medi"), MEDI, mut run)
+            x.substitute(tag(b"fina"), FINA, mut run)
+            x.substitute(tag(b"rlig"), 0, mut run)
+        }
+        if face != MONO && face != MONO_BOLD { x.substitute(tag(b"liga"), 0, mut run) }
+        for i in 0..run.len() { run[i].adv = if run[i].mark { 0.0 } else { x.advance(run[i].gid) } }
+        x.position(if arabic { tag(b"arab") } else { tag(b"latn") }, mut run)
+        for g in run { out.push(Ink { face, gid: g.gid.to_u16(), at: g.at.to_u32(), adv: g.adv / x.upem, dx: g.dx / x.upem, dy: g.dy / x.upem }) }
+    } else {
+        for g in run { out.push(Ink { face, gid: 0, at: g.at.to_u32(), adv: if g.mark { 0.0 } else { 0.55 }, dx: 0.0, dy: 0.0 }) }
+    }
+    run.clear()
+}
+
+pub fn Fonts.width(mut f: Fonts, face: u8, size: f32, word: str) -> f32 {
+    let k = f.shape(face, word)
+    if f.shapes.get_view(k) is .Some(s) { s.w * size } else { 0.0 }
+}
+
+pub fn Fonts.ascent(f: Fonts, face: u8) -> f32 { if f.faces[face.to_u64()] is .Some(x) { x.ascent / x.upem } else { 0.93 } }
+pub fn Fonts.descent(f: Fonts, face: u8) -> f32 { if f.faces[face.to_u64()] is .Some(x) { -x.descent / x.upem } else { 0.25 } }
+
+// ── Glyph bitmaps ───────────────────────────────────────────────────────────────────────────
+
+const INK_LIMIT: u64 = 1_500_000
+
+/// A quarter-pixel step keeps letter spacing even without hinting.
+pub fn Fonts.bitmap(mut f: Fonts, face: u8, gid: u16, size: f32, sub: u8) -> Bitmap {
+    let q = (size * 8.0 + 0.5).to_u64()
+    let k = (face.to_u64() << 48) | (gid.to_u64() << 32) | (q << 4) | sub.to_u64()
+    if f.bitmaps.lookup(k) is .Some(b) { return b }
+    if f.ink.len() > INK_LIMIT { f.ink.clear(); f.bitmaps.clear() }
+    let none = Bitmap { x: 0, y: 0, w: 0, h: 0, at: 0 }
+    if !f.ripe(face, gid.to_u64()) { return none }
+    f.path.clear()
+    if f.faces[face.to_u64()] is .Some(x) { x.outline(gid.to_u64(), size / x.upem, sub.to_f32() * 0.25, 0.0, mut f.path) }
+    let b = f.path.bounds(0.0)
+    if f.path.ends.len() == 0 || b.w > 600 || b.h > 600 { f.bitmaps.insert(k, none); return none }
+    f.raster.reset(b)
+    f.path.fill(mut f.raster)
+    let at = f.ink.len()
+    f.raster.finish(mut f.ink)
+    let m = Bitmap { x: b.x.to_i32(), y: b.y.to_i32(), w: b.w.to_u32(), h: b.h.to_u32(), at }
+    f.bitmaps.insert(k, m)
+    m
+}
+
+/// Draws one glyph with its origin at `x, y`.
+pub fn Fonts.draw(mut f: Fonts, mut s: Surface, clip: Box, face: u8, gid: u16, size: f32, x: f32, y: f32, c: u32) {
+    if face == SYS_EMOJI {
+        let layers = if f.faces[face.to_u64()] is .Some(e) { e.layers(gid.to_u64()) } else { [] }
+        if layers.len() > 0 {
+            for l in layers { f.draw_plain(mut s, clip, face, l.0.to_u16(), size, x, y, if l.1 == 0 { c } else { l.1 }) }
+            return
+        }
+    }
+    f.draw_plain(mut s, clip, face, gid, size, x, y, c)
+}
+
+priv fn Fonts.draw_plain(mut f: Fonts, mut s: Surface, clip: Box, face: u8, gid: u16, size: f32, x: f32, y: f32, c: u32) {
+    let fx = std.f32.floor(x)
+    let sub = vein.within32((x - fx) * 4.0, 0.0, 3.0).to_u8()
+    let b = f.bitmap(face, gid, size, sub)
+    if b.w == 0 { return }
+    s.mask(clip, fx.to_i64() + b.x.to_i64(), std.f32.floor(y + 0.5).to_i64() + b.y.to_i64(), b.w.to_u64(), b.h.to_u64(), f.ink.view_of()[b.at..b.at + b.w.to_u64() * b.h.to_u64()], c)
+}
+
+test "letters join by their neighbours" {
+    // beh alef beh: initial, final, isolated.
+    let f = joined([0x628, 0x627, 0x628])
+    assert f[0] == INIT && f[1] == FINA && f[2] == ISOL
+    let g = joined([0x645, 0x64F, 0x62D, 0x645])
+    assert g[0] == INIT && g[2] == MEDI && g[3] == FINA
+}
+
+test "mixed text gets its levels" {
+    let v: Vec<u8> = []
+    levels("abc", false, mut v)
+    assert v == [0, 0, 0]
+    // Latin, Hebrew, a number: the number stays readable inside the right-to-left run.
+    levels("a אב 12", false, mut v)
+    assert v[0] == 0 && v[2] == 1 && v[5] == 1 && v[7] == 2 && v[8] == 2
+    levels("אב a", true, mut v)
+    assert v[0] == 1 && v[4] == 1 && v[5] == 2 && is_rtl("12 אב a") && !is_rtl("12 a אב")
+    // Brackets stay with the words they belong to.
+    levels("אב a (b)", true, mut v)
+    assert v[7] == 2 && v[9] == 2
+    levels("אב (b)", true, mut v)
+    assert v[5] == 1 && v[7] == 1
+}
+
+/// UTF-16, as documents and Windows want it.
+pub fn wide16(s: str) -> Vec<u16> {
+    let o: Vec<u16> = Vec.with_capacity(s.len())
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c >= 0x10000 { let v = c - 0x10000; o.push((0xD800 + (v >> 10)).to_u16()); o.push((0xDC00 + (v & 0x3FF)).to_u16()) } else { o.push(c.to_u16()) }
+    }
+    o
+}

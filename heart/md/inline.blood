@@ -1,0 +1,788 @@
+/// Inline Markdown. Text is copied into a scratch buffer as HTML while runs of `*`, `_`, `~` and
+/// `=` are only recorded; once the whole span is read they are paired by CommonMark's rules and
+/// written out as tags.
+namespace atrium.md
+
+pub struct Run { ch: u8, at: u64, left: u64, orig: u64, open: bool, close: bool, before: str = "", after: str = "" }
+
+/// One matched pair: `n` delimiter bytes at `a` open a `tag` that `n` bytes at `b` close.
+pub struct Pair { a: u64, b: u64, n: u64, tag: str }
+
+pub fn inline(mut c: Ctx, s: [u8]) {
+    if c.depth >= MAX_DEPTH + 8 { return }
+    c.depth += 1
+    let o = std.bytes.Bytes.with_capacity(s.len() + 32)
+    let runs: Vec<Run> = []
+    scan(mut c, s, mut o, mut runs)
+    if runs.len() == 0 {
+        c.out.push_bytes(o)
+    } else {
+        let _ = pair(mut runs)
+        weave(mut c.out, o, runs)
+    }
+    c.depth -= 1
+}
+
+/// The same, returned instead of written: link labels and titles need it.
+priv fn inline_str(mut c: Ctx, s: [u8]) -> str {
+    let keep = std.mem.replace(mut c.out, std.bytes.Bytes.new())
+    inline(mut c, s)
+    let got = std.mem.replace(mut c.out, move keep)
+    atrium.txt.lossy(got)
+}
+
+priv fn special(b: u8) -> bool {
+    b == '\\' || b == '`' || b == '$' || b == '<' || b == '&' || b == '>' || b == '"' || b == '[' || b == '!' || b == '^' || b == '#' || b == '%' || b == '\n' || b == 'h' || b == 'w' || b == '*' || b == '_' || b == '~' || b == '='
+}
+
+priv fn scan(mut c: Ctx, s: [u8], mut o: std.bytes.Bytes, mut runs: Vec<Run>) {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s[i]
+        if !special(b) {
+            let from = i
+            while i < n && !special(s[i]) { i += 1 }
+            o.push_bytes(s[from..i])
+            continue
+        }
+        let prev: u8 = if i > 0 { s[i - 1] } else { ' ' }
+        if b == '\\' {
+            if i + 1 < n && atrium.txt.is_punct(s[i + 1]) {
+                atrium.txt.esc(mut o, s[i + 1..i + 2])
+                i += 2
+                continue
+            }
+            if i + 1 < n && s[i + 1] == '\n' { o.push_str("<br>"); i += 2; continue }
+        } else if b == '`' {
+            let k = ticks(s, i)
+            let e = close_ticks(s, i + k, k)
+            if e is .Some(z) {
+                code_span(mut o, s[i + k..z])
+                i = z + k
+                continue
+            }
+            o.push_bytes(s[i..i + k])
+            i += k
+            continue
+        } else if b == '$' {
+            if math_span(s, i) is .Some(m) {
+                o.push_str(if m.1 { "<span class=\"math block\">" } else { "<span class=\"math\">" })
+                let w: u64 = if m.1 { 2 } else { 1 }
+                atrium.txt.esc(mut o, s[i + w..m.0])
+                o.push_str("</span>")
+                i = m.0 + w
+                continue
+            }
+        } else if b == '<' {
+            if angle(mut o, s, i) is .Some(e) { i = e; continue }
+            o.push_str("&lt;")
+            i += 1
+            continue
+        } else if b == '&' {
+            if entity(s, i) is .Some(e) { o.push_bytes(s[i..e]) ; i = e; continue }
+            o.push_str("&amp;")
+            i += 1
+            continue
+        } else if b == '>' || b == '"' {
+            atrium.txt.esc(mut o, s[i..i + 1])
+            i += 1
+            continue
+        } else if b == '!' && i + 1 < n && s[i + 1] == '[' {
+            if embed(mut c, mut o, s, i) is .Some(e) { i = e; continue }
+        } else if b == '[' {
+            if link(mut c, mut o, s, i) is .Some(e) { i = e; continue }
+        } else if b == '^' {
+            if i + 1 < n && s[i + 1] == '[' {
+                let e = close_bracket(s, i + 1)
+                if e < n {
+                    cite(mut c, mut o, "\n${atrium.txt.lossy(s[i + 2..e])}")
+                    i = e + 1
+                    continue
+                }
+            }
+            // A block id at the end of a line is an address, not text.
+            if atrium.txt.is_space(prev) || i == 0 {
+                let e = block_id(s, i)
+                if e > i + 1 && (e == n || s[e] == '\n') {
+                    o.push_str("<a class=\"bid\" id=\"^")
+                    atrium.txt.esc(mut o, s[i + 1..e])
+                    o.push_str("\"></a>")
+                    i = e
+                    continue
+                }
+            }
+        } else if b == '#' && !atrium.txt.is_word(prev) && prev != '#' && prev != '/' && prev != '&' {
+            let e = tag_end(s, i)
+            if e > i + 1 {
+                o.push_str("<a class=\"tag\" data-tag=\"")
+                atrium.txt.esc(mut o, s[i + 1..e])
+                o.push_str("\">")
+                atrium.txt.esc(mut o, s[i..e])
+                o.push_str("</a>")
+                i = e
+                continue
+            }
+        } else if b == '%' && i + 1 < n && s[i + 1] == '%' {
+            let e = atrium.txt.find_seq(s, i + 2, n, b"%%")
+            if e < n { i = e + 2; continue }
+        } else if b == '\n' {
+            // Two trailing spaces always break; a bare newline does too, as in Obsidian.
+            while o.len() > 0 && o.byte(o.len() - 1) == ' ' { let k = o.len() - 1; o.truncate(k) }
+            let hard = i >= 2 && s[i - 1] == ' ' && s[i - 2] == ' '
+            o.push_str(if hard || c.opts.soft_breaks { "<br>" } else { "\n" })
+            i += 1
+            continue
+        } else if (b == 'h' || b == 'w') && !atrium.txt.is_word(prev) {
+            let e = url_end(s, i)
+            if e > i {
+                o.push_str("<a class=\"ext\" href=\"")
+                if b == 'w' { o.push_str("https://") }
+                atrium.txt.esc(mut o, s[i..e])
+                o.push_str("\">")
+                atrium.txt.esc(mut o, s[i..e])
+                o.push_str("</a>")
+                i = e
+                continue
+            }
+        } else if b == '*' || b == '_' || b == '~' || b == '=' {
+            let e = i
+            while e < n && s[e] == b { e += 1 }
+            let k = e - i
+            if (b == '~' || b == '=') && k != 2 {
+                o.push_bytes(s[i..e])
+            } else {
+                let (l, r) = flank(s, i, e)
+                let open = if b == '_' { l && (!r || atrium.txt.is_punct(prev)) } else { l }
+                let close = if b == '_' { r && (!l || (e < n && atrium.txt.is_punct(s[e]))) } else { r }
+                runs.push(Run { ch: b, at: o.len(), left: k, orig: k, open, close })
+            }
+            i = e
+            continue
+        }
+        o.push_byte(b)
+        i += 1
+    }
+}
+
+/// Left- and right-flanking, from the characters either side of a delimiter run.
+pub fn flank(s: [u8], a: u64, e: u64) -> (bool, bool) {
+    let p: u8 = if a > 0 { s[a - 1] } else { ' ' }
+    let q: u8 = if e < s.len() { s[e] } else { ' ' }
+    let ps = atrium.txt.is_space(p)
+    let qs = atrium.txt.is_space(q)
+    let pp = atrium.txt.is_punct(p)
+    let qp = atrium.txt.is_punct(q)
+    (!qs && (!qp || ps || pp), !ps && (!pp || qs || qp))
+}
+
+pub fn pair(mut r: Vec<Run>) -> Vec<Pair> {
+    let hits: Vec<Pair> = []
+    let k: u64 = 0
+    while k < r.len() {
+        if !r[k].close { k += 1; continue }
+        let j = k
+        let found = false
+        while j > 0 {
+            j -= 1
+            if r[j].ch != r[k].ch || !r[j].open || r[j].left == 0 { continue }
+            if r[j].ch == '*' || r[j].ch == '_' {
+                // The rule of three keeps `a***b**c*` unambiguous.
+                let odd = (r[j].close || r[k].open) && (r[j].orig + r[k].orig) % 3 == 0 && !(r[j].orig % 3 == 0 && r[k].orig % 3 == 0)
+                if odd { continue }
+            }
+            found = true
+            break
+        }
+        if !found { k += 1; continue }
+        let ch = r[k].ch
+        let use: u64 = if ch == '~' || ch == '=' { 2 } else if r[j].left >= 2 && r[k].left >= 2 { 2 } else { 1 }
+        let tag = if ch == '~' { "s" } else if ch == '=' { "mark" } else if use == 2 { "strong" } else { "em" }
+        let opened = "<$tag>${r[j].after}"
+        r[j].after = opened
+        // An opener is eaten from its inner end, a closer from its outer.
+        hits.push(Pair { a: r[j].at + r[j].left - use, b: r[k].at + (r[k].orig - r[k].left), n: use, tag: tag.clone() })
+        r[k].before.push("</$tag>")
+        r[j].left -= use
+        r[k].left -= use
+        for m in j + 1..k { r[m].open = false }
+        if r[k].left == 0 { k += 1 }
+    }
+    hits
+}
+
+priv fn weave(mut out: std.bytes.Bytes, o: std.bytes.Bytes, r: Vec<Run>) {
+    let from: u64 = 0
+    let v = o.view_of()
+    for x in r {
+        out.push_bytes(v[from..x.at])
+        from = x.at
+        out.push_str(x.before)
+        for _ in 0..x.left { out.push_byte(x.ch) }
+        out.push_str(x.after)
+    }
+    out.push_bytes(v[from..v.len()])
+}
+
+pub fn ticks(s: [u8], i: u64) -> u64 {
+    let k: u64 = 0
+    while i + k < s.len() && s[i + k] == '`' { k += 1 }
+    k
+}
+
+pub fn close_ticks(s: [u8], from: u64, k: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s[i] == '`' {
+            let m = ticks(s, i)
+            if m == k { return .Some(i) }
+            i += m
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn code_span(mut o: std.bytes.Bytes, s: [u8]) {
+    let a: u64 = 0
+    let b = s.len()
+    let (p, q) = atrium.txt.trim(s)
+    if b >= 2 && s[0] == ' ' && s[b - 1] == ' ' && p < q { a = 1; b -= 1 }
+    o.push_str("<code>")
+    atrium.txt.esc(mut o, s[a..b])
+    o.push_str("</code>")
+}
+
+/// The closing `$` of maths that opens at `i`, and whether it is display maths.
+pub fn math_span(s: [u8], i: u64) -> Option<(u64, bool)> {
+    let n = s.len()
+    if i + 1 < n && s[i + 1] == '$' {
+        let e = atrium.txt.find_seq(s, i + 2, n, b"$$")
+        if e < n && e > i + 2 { return .Some((e, true)) }
+        return .None
+    }
+    if i + 1 >= n || atrium.txt.is_space(s[i + 1]) { return .None }
+    let e = i + 1
+    while e < n {
+        if s[e] == '\\' { e += 2; continue }
+        if s[e] == '$' {
+            if atrium.txt.is_space(s[e - 1]) { return .None }
+            // `$5 and $6` is money.
+            if e + 1 < n && atrium.txt.is_digit(s[e + 1]) { return .None }
+            return .Some((e, false))
+        }
+        e += 1
+    }
+    .None
+}
+
+pub fn tag_end(s: [u8], i: u64) -> u64 {
+    let e = i + 1
+    let letter = false
+    while e < s.len() && atrium.txt.is_tag(s[e]) {
+        // General punctuation such as a dash or curly quote ends a tag.
+        if s[e] == 0xE2 && e + 1 < s.len() && s[e + 1] == 0x80 { break }
+        if !atrium.txt.is_digit(s[e]) { letter = true }
+        e += 1
+    }
+    while e > i + 1 && s[e - 1] == '/' { e -= 1 }
+    if letter { e } else { i }
+}
+
+pub fn block_id(s: [u8], i: u64) -> u64 {
+    let e = i + 1
+    while e < s.len() && (atrium.txt.is_alnum(s[e]) || s[e] == '-') { e += 1 }
+    e
+}
+
+/// The end of a bare `http://`, `https://` or `www.` address, or `i`.
+pub fn url_end(s: [u8], i: u64) -> u64 {
+    let k: u64 = if atrium.txt.starts(s, i, b"https://") { 8 } else if atrium.txt.starts(s, i, b"http://") { 7 } else if atrium.txt.starts(s, i, b"www.") { 4 } else { 0 }
+    if k == 0 || i + k >= s.len() || !atrium.txt.is_word(s[i + k]) { return i }
+    let e = i + k
+    let depth: u64 = 0
+    while e < s.len() && !atrium.txt.is_space(s[e]) && s[e] != '<' && s[e] != '"' && s[e] != '`' && s[e] != '|' && s[e] != '\\' {
+        if s[e] == '(' { depth += 1 }
+        if s[e] == ')' {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        if s[e] == ']' { break }
+        e += 1
+    }
+    while e > i && (s[e - 1] == '.' || s[e - 1] == ',' || s[e - 1] == ':' || s[e - 1] == ';' || s[e - 1] == '!' || s[e - 1] == '?' || s[e - 1] == '\'' || s[e - 1] == '*' || s[e - 1] == '_' || s[e - 1] == '~') { e -= 1 }
+    e
+}
+
+priv fn entity(s: [u8], i: u64) -> Option<u64> {
+    let e = i + 1
+    if e < s.len() && s[e] == '#' { e += 1 }
+    let from = e
+    while e < s.len() && atrium.txt.is_alnum(s[e]) && e - from < 32 { e += 1 }
+    if e > from && e < s.len() && s[e] == ';' { .Some(e + 1) } else { .None }
+}
+
+/// The `]` that closes the `[` at `i`, skipping code and escapes, or the end.
+pub fn close_bracket(s: [u8], i: u64) -> u64 {
+    let depth: u64 = 0
+    let e = i
+    while e < s.len() {
+        let b = s[e]
+        if b == '\\' { e += 2; continue }
+        if b == '`' {
+            let k = ticks(s, e)
+            if close_ticks(s, e + k, k) is .Some(z) { e = z + k } else { e += k }
+            continue
+        }
+        if b == '[' { depth += 1 }
+        if b == ']' {
+            depth -= 1
+            if depth == 0 { return e }
+        }
+        e += 1
+    }
+    s.len()
+}
+
+/// Addresses a page may point at. Everything else is shown as text.
+pub fn safe_url(u: str) -> bool {
+    let b: [u8] = u
+    let i: u64 = 0
+    while i < b.len() && b[i] != ':' && b[i] != '/' && b[i] != '?' && b[i] != '#' { i += 1 }
+    if i >= b.len() || b[i] != ':' { return true }
+    for ok in SCHEMES { if atrium.txt.starts_ci(b, 0, ok) { return true } }
+    false
+}
+
+priv const SCHEMES: [str; 8] = ["http:", "https:", "mailto:", "tel:", "obsidian:", "zotero:", "file:", "onenote:"]
+
+@derive(Copy)
+pub struct Wiki { target: atrium.txt.Span, label: atrium.txt.Span, end: u64 }
+
+/// `[[target|label]]` whose first bracket is at `i`.
+pub fn wiki_at(s: [u8], i: u64) -> Option<Wiki> {
+    if !atrium.txt.starts(s, i, b"[[") { return .None }
+    let e = i + 2
+    let bar: u64 = 0
+    while e + 1 < s.len() {
+        if s[e] == ']' && s[e + 1] == ']' {
+            if e == i + 2 { return .None }
+            let t = if bar > 0 { bar } else { e }
+            // Inside a table the bar is written `\|`.
+            let tt = if t > i + 2 && bar > 0 && s[t - 1] == '\\' { t - 1 } else { t }
+            let l = if bar > 0 { atrium.txt.Span { a: bar + 1, b: e } } else { atrium.txt.Span { a: e, b: e } }
+            return .Some(Wiki { target: atrium.txt.Span { a: i + 2, b: tt }, label: l, end: e + 2 })
+        }
+        if s[e] == '\n' || s[e] == '[' { return .None }
+        if s[e] == '|' && bar == 0 { bar = e }
+        e += 1
+    }
+    .None
+}
+
+priv fn wiki(mut c: Ctx, mut o: std.bytes.Bytes, s: [u8], w: Wiki) {
+    let t = atrium.txt.trimmed(s[w.target.a..w.target.b])
+    let lost = c.opts.targets.get_view(t) is .Some(p) && p.is_empty()
+    o.push_str(if lost { "<a class=\"wl lost\" data-to=\"" } else { "<a class=\"wl\" data-to=\"" })
+    atrium.txt.esc(mut o, t)
+    o.push_str("\">")
+    if w.label.a < w.label.b {
+        o.push_str(inline_str(mut c, s[w.label.a..w.label.b]))
+    } else {
+        // `Note#Heading` reads better as `Note > Heading`.
+        let tb: [u8] = t
+        let k: u64 = 0
+        let from: u64 = 0
+        while k < tb.len() {
+            if tb[k] == '#' {
+                atrium.txt.esc(mut o, tb[from..k])
+                if k > 0 { o.push_str(" › ") }
+                from = k + 1
+            }
+            k += 1
+        }
+        // `#page=12` is a page of a PDF or a slide.
+        if from > 0 && t[from..t.len()].starts_with("page=") { o.push_str("page "); from += 5 }
+        atrium.txt.esc(mut o, tb[from..tb.len()])
+    }
+    o.push_str("</a>")
+}
+
+pub struct Paren { href: str, title: str, end: u64 }
+
+/// `(url "title")` or `[ref]` after a label that closes at `e`.
+priv fn target_after(c: Ctx, s: [u8], i: u64, e: u64) -> Option<Paren> {
+    let n = s.len()
+    if e + 1 < n && s[e + 1] == '(' {
+        let k = e + 2
+        let depth: u64 = 1
+        let angle = false
+        while k < n {
+            if s[k] == '\\' { k += 2; continue }
+            if s[k] == '<' { angle = true }
+            if s[k] == '>' { angle = false }
+            if !angle && s[k] == '(' { depth += 1 }
+            if !angle && s[k] == ')' {
+                depth -= 1
+                if depth == 0 { break }
+            }
+            k += 1
+        }
+        if k >= n { return .None }
+        let (a, b) = atrium.txt.trim(s[e + 2..k])
+        let inner = s[e + 2 + a..e + 2 + b]
+        // Obsidian writes unescaped spaces into image paths; take the whole of it when no title follows.
+        let spaced = inner.len() > 0 && inner[0] != '<' && atrium.txt.find(inner, 0, inner.len(), '"') == inner.len() && atrium.txt.find(inner, 0, inner.len(), ' ') < inner.len()
+        if spaced { return .Some(Paren { href: atrium.txt.lossy(inner), title: "", end: k + 1 }) }
+        let (href, title) = dest(inner)
+        return .Some(Paren { href, title, end: k + 1 })
+    }
+    let label = atrium.txt.lossy(s[i + 1..e])
+    let end = e + 1
+    if e + 1 < n && s[e + 1] == '[' {
+        let z = close_bracket(s, e + 1)
+        if z >= n { return .None }
+        if z > e + 2 { label = atrium.txt.lossy(s[e + 2..z]) }
+        end = z + 1
+    }
+    match c.refs.get_view(std.text.lower(label)) {
+        .Some(r) => .Some(Paren { href: r.href.clone(), title: r.title.clone(), end }),
+        .None => .None,
+    }
+}
+
+priv fn cite(mut c: Ctx, mut o: std.bytes.Bytes, move id: str) {
+    let at = c.used.find_index { x => x == id } ?? c.used.len()
+    if at == c.used.len() { c.used.push(move id) }
+    let n = at + 1
+    o.push_str("<sup class=\"fn\"><a id=\"fnr-$n\" href=\"#fn-$n\">$n</a></sup>")
+}
+
+priv fn link(mut c: Ctx, mut o: std.bytes.Bytes, s: [u8], i: u64) -> Option<u64> {
+    if wiki_at(s, i) is .Some(w) { wiki(mut c, mut o, s, w); return .Some(w.end) }
+    let e = close_bracket(s, i)
+    if e >= s.len() { return .None }
+    if i + 1 < e && s[i + 1] == '^' {
+        let id = std.text.lower(atrium.txt.lossy(s[i + 2..e]))
+        if c.notes.contains(id) { cite(mut c, mut o, move id); return .Some(e + 1) }
+        return .None
+    }
+    let .Some(p) = target_after(c, s, i, e) else { return .None }
+    let href = atrium.txt.unpercent(p.href)
+    if !safe_url(p.href) {
+        o.push_str(inline_str(mut c, s[i + 1..e]))
+        return .Some(p.end)
+    }
+    let outside = atrium.txt.find_seq(p.href, 0, p.href.len(), b":") < p.href.len()
+    if outside {
+        o.push_str("<a class=\"ext\" href=\"")
+        atrium.txt.esc(mut o, p.href)
+    } else {
+        let lost = c.opts.targets.get_view(href) is .Some(q) && q.is_empty()
+        o.push_str(if lost { "<a class=\"wl lost\" data-to=\"" } else { "<a class=\"wl\" data-to=\"" })
+        atrium.txt.esc(mut o, href)
+    }
+    if !p.title.is_empty() {
+        o.push_str("\" title=\"")
+        atrium.txt.esc(mut o, p.title)
+    }
+    o.push_str("\">")
+    o.push_str(inline_str(mut c, s[i + 1..e]))
+    o.push_str("</a>")
+    .Some(p.end)
+}
+
+priv fn embed(mut c: Ctx, mut o: std.bytes.Bytes, s: [u8], i: u64) -> Option<u64> {
+    if wiki_at(s, i + 1) is .Some(w) {
+        let t = atrium.txt.trimmed(s[w.target.a..w.target.b])
+        let size = atrium.txt.trimmed(s[w.label.a..w.label.b])
+        let path = c.opts.targets.get_cloned(t) ?? ""
+        media(mut c, mut o, t, path, size, "")
+        return .Some(w.end)
+    }
+    let e = close_bracket(s, i + 1)
+    if e >= s.len() { return .None }
+    let .Some(p) = target_after(c, s, i + 1, e) else { return .None }
+    if !safe_url(p.href) { return .Some(p.end) }
+    let alt = atrium.txt.lossy(s[i + 2..e])
+    // `![alt|300](...)` sets a width.
+    let size: str = ""
+    let ab: [u8] = alt
+    let bar = std.text.rfind(alt, "|") ?? ab.len()
+    if bar < ab.len() && bar + 1 < ab.len() && atrium.txt.is_digit(ab[bar + 1]) {
+        size = alt[bar + 1..alt.len()].clone()
+        alt = alt[0..bar].clone()
+    }
+    if atrium.txt.starts_ci(p.href, 0, b"http") {
+        if video_id(p.href) is .Some(id) {
+            o.push_str("<div class=\"tube\"><iframe loading=\"lazy\" allowfullscreen title=\"YouTube video\" src=\"https://www.youtube-nocookie.com/embed/")
+            atrium.txt.esc(mut o, id)
+            o.push_str("\"></iframe></div>")
+            return .Some(p.end)
+        }
+        image(mut o, p.href, alt, size)
+        return .Some(p.end)
+    }
+    let href = atrium.txt.unpercent(p.href)
+    let path = c.opts.targets.get_cloned(href) ?? ""
+    media(mut c, mut o, href, path, size, alt)
+    .Some(p.end)
+}
+
+priv fn image(mut o: std.bytes.Bytes, src: str, alt: str, size: str) {
+    o.push_str("<img loading=\"lazy\" src=\"")
+    atrium.txt.esc(mut o, src)
+    o.push_str("\" alt=\"")
+    atrium.txt.esc(mut o, alt)
+    o.push_str("\"")
+    let b: [u8] = size
+    let x = atrium.txt.find(b, 0, b.len(), 'x')
+    if b.len() > 0 && all_digits(b[0..x]) {
+        o.push_str(" width=\"")
+        o.push_bytes(b[0..x])
+        o.push_str("\"")
+        if x + 1 < b.len() && all_digits(b[x + 1..b.len()]) {
+            o.push_str(" height=\"")
+            o.push_bytes(b[x + 1..b.len()])
+            o.push_str("\"")
+        }
+    }
+    o.push_str(">")
+}
+
+priv fn all_digits(b: [u8]) -> bool {
+    for i in 0..b.len() { if !atrium.txt.is_digit(b[i]) { return false } }
+    b.len() > 0
+}
+
+/// The eleven-character id in a YouTube address.
+pub fn video_id(u: str) -> Option<str> {
+    let b: [u8] = u
+    let n = b.len()
+    let at: u64 = n
+    if atrium.txt.find_seq(b, 0, n, b"youtube.com/") < n {
+        let v = atrium.txt.find_seq(b, 0, n, b"v=")
+        let em = atrium.txt.find_seq(b, 0, n, b"/embed/")
+        at = if v < n { v + 2 } else if em < n { em + 7 } else { n }
+    } else {
+        let y = atrium.txt.find_seq(b, 0, n, b"youtu.be/")
+        if y < n { at = y + 9 }
+    }
+    if at + 11 > n { return .None }
+    for i in at..at + 11 { if !atrium.txt.is_alnum(b[i]) && b[i] != '-' && b[i] != '_' { return .None } }
+    .Some(atrium.txt.lossy(b[at..at + 11]))
+}
+
+pub enum Media { Image, Video, Audio, Pdf, Slides, Note, Canvas, Other }
+
+pub fn media_of(ext: str) -> Media {
+    match ext {
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "bmp" | "avif" | "ico" => .Image,
+        "mp4" | "webm" | "ogv" | "mov" | "mkv" => .Video,
+        "mp3" | "wav" | "m4a" | "ogg" | "flac" | "3gp" | "opus" => .Audio,
+        "pdf" => .Pdf,
+        "pptx" | "ppsx" | "pptm" | "ppsm" | "potx" | "potm" => .Slides,
+        "md" => .Note,
+        "canvas" => .Canvas,
+        _ => .Other,
+    }
+}
+
+/// Whether a file is shown page by page.
+pub fn paged(ext: str) -> bool { media_of(ext) is .Pdf | .Slides }
+
+/// Where the shell serves files of the open corpus from.
+pub fn asset(path: str) -> str { "corpus://body/${atrium.txt.percent(path)}" }
+
+priv fn media(mut c: Ctx, mut o: std.bytes.Bytes, t: str, path: str, size: str, alt: str) {
+    if path.is_empty() {
+        o.push_str("<a class=\"wl lost embed-lost\" data-to=\"")
+        atrium.txt.esc(mut o, t)
+        o.push_str("\">")
+        atrium.txt.esc(mut o, t)
+        o.push_str("</a>")
+        return
+    }
+    let src = asset(path)
+    match media_of(atrium.txt.ext(path)) {
+        .Image => image(mut o, src, if alt.is_empty() { atrium.txt.stem(path) } else { alt.clone() }, size),
+        .Video => o.push_str("<video controls preload=\"metadata\" src=\"$src\"></video>"),
+        .Audio => o.push_str("<audio controls preload=\"metadata\" src=\"$src\"></audio>"),
+        .Note => {
+            o.push_str("<div class=\"embed\"><a class=\"wl et\" data-to=\"")
+            atrium.txt.esc(mut o, t)
+            o.push_str("\">")
+            atrium.txt.esc(mut o, t.replace("#^", " › ").replace("#", " › "))
+            o.push_str("</a>")
+            o.push_str(c.opts.embeds.get_cloned(t) ?? "")
+            o.push_str("</div>")
+        },
+        // One page of a PDF or one slide, with its name over it. `#page=3` names the page.
+        .Pdf | .Slides => {
+            let h = std.text.find(t, "#") ?? t.len()
+            let page: u64 = 1
+            let tail = if h < t.len() { t[h + 1..t.len()].clone() } else { "" }
+            if !tail.is_empty() { for q in tail.split("&") { if q.starts_with("page=") { page = std.num.max(std.num.parse_u64(q[5..q.len()].clone()) ?? 1, 1) } } }
+            o.push_str("<div class=\"sheet\" data-page=\"$page\" data-to=\"")
+            atrium.txt.esc(mut o, t)
+            o.push_str("\" data-path=\"")
+            atrium.txt.esc(mut o, path)
+            o.push_str("\"></div>")
+        },
+        _ => {
+            o.push_str("<a class=\"wl card\" data-to=\"")
+            atrium.txt.esc(mut o, t)
+            o.push_str("\"><svg class=\"i\"><use href=\"#i-file\"/></svg>")
+            atrium.txt.esc(mut o, atrium.txt.base(path))
+            o.push_str("</a>")
+        },
+    }
+}
+
+/// `<https://…>`, `<me@x.y>` or an allowed HTML tag at `i`.
+priv fn angle(mut o: std.bytes.Bytes, s: [u8], i: u64) -> Option<u64> {
+    let n = s.len()
+    if atrium.txt.starts(s, i, b"<!--") {
+        let e = atrium.txt.find_seq(s, i + 4, n, b"-->")
+        return if e < n { .Some(e + 3) } else { .None }
+    }
+    let e = atrium.txt.find(s, i, n, '>')
+    if e >= n { return .None }
+    let inner = s[i + 1..e]
+    let at = atrium.txt.find(inner, 0, inner.len(), '@')
+    let http = atrium.txt.starts_ci(inner, 0, b"http://") || atrium.txt.starts_ci(inner, 0, b"https://")
+    if (http || at < inner.len()) && atrium.txt.find(inner, 0, inner.len(), ' ') == inner.len() {
+        o.push_str(if http { "<a class=\"ext\" href=\"" } else { "<a class=\"ext\" href=\"mailto:" })
+        atrium.txt.esc(mut o, inner)
+        o.push_str("\">")
+        atrium.txt.esc(mut o, inner)
+        o.push_str("</a>")
+        return .Some(e + 1)
+    }
+    tag(mut o, s, i)
+}
+
+priv const TAGS: [str; 58] = ["a", "abbr", "article", "aside", "audio", "b", "bdi", "bdo", "blockquote", "br", "caption", "center", "cite", "code", "col", "colgroup", "dd", "del", "details", "dfn", "div", "dl", "dt", "em", "figcaption", "figure", "font", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "i", "iframe", "img", "ins", "kbd", "li", "mark", "ol", "p", "pre", "q", "s", "section", "small", "span", "strong", "sub", "summary", "sup", "table", "tbody", "td", "th", "u"]
+priv const TAGS2: [str; 11] = ["tfoot", "thead", "time", "tr", "ul", "var", "video", "wbr", "ruby", "rt", "rp"]
+priv const ATTRS: [str; 22] = ["href", "src", "alt", "title", "width", "height", "align", "class", "id", "style", "open", "colspan", "rowspan", "start", "controls", "color", "size", "dir", "lang", "datetime", "loop", "muted"]
+
+/// Copies one tag through an allow-list of names and attributes. Nothing that can run survives.
+priv fn tag(mut o: std.bytes.Bytes, s: [u8], i: u64) -> Option<u64> {
+    let n = s.len()
+    let k = i + 1
+    let closing = k < n && s[k] == '/'
+    if closing { k += 1 }
+    let from = k
+    while k < n && atrium.txt.is_alnum(s[k]) { k += 1 }
+    if k == from { return .None }
+    let name = std.text.ascii_lower_str(atrium.txt.lossy(s[from..k]))
+    let known = false
+    for t in TAGS { if t == name { known = true } }
+    for t in TAGS2 { if t == name { known = true } }
+    let e = k
+    let quote: u8 = 0
+    while e < n {
+        if quote != 0 { if s[e] == quote { quote = 0 } } else if s[e] == '"' || s[e] == '\'' { quote = s[e] } else if s[e] == '>' { break }
+        e += 1
+    }
+    if e >= n { return .None }
+    if !known {
+        atrium.txt.esc(mut o, s[i..e + 1])
+        return .Some(e + 1)
+    }
+    if closing {
+        o.push_str("</$name>")
+        return .Some(e + 1)
+    }
+    o.push_str("<$name")
+    while k < e {
+        while k < e && (atrium.txt.is_space(s[k]) || s[k] == '/') { k += 1 }
+        let a0 = k
+        while k < e && s[k] != '=' && !atrium.txt.is_space(s[k]) && s[k] != '/' { k += 1 }
+        if k == a0 { k += 1; continue }
+        let an = std.text.ascii_lower_str(atrium.txt.lossy(s[a0..k]))
+        let val: str = ""
+        let has = false
+        if k < e && s[k] == '=' {
+            has = true
+            k += 1
+            if k < e && (s[k] == '"' || s[k] == '\'') {
+                let q = s[k]
+                let z = atrium.txt.find(s, k + 1, e, q)
+                val = atrium.txt.lossy(s[k + 1..z])
+                k = std.num.min(z + 1, e)
+            } else {
+                let z = k
+                while z < e && !atrium.txt.is_space(s[z]) { z += 1 }
+                val = atrium.txt.lossy(s[k..z])
+                k = z
+            }
+        }
+        if !attr_ok(name, an, val) { continue }
+        o.push_str(" ")
+        o.push_str(an)
+        if has {
+            o.push_str("=\"")
+            quoted(mut o, val)
+            o.push_str("\"")
+        }
+    }
+    if name == "iframe" { o.push_str(" loading=\"lazy\" sandbox=\"allow-scripts allow-same-origin allow-popups allow-presentation\"") }
+    o.push_str(">")
+    .Some(e + 1)
+}
+
+/// An attribute value may already hold entities, so only quotes and angles are escaped again.
+priv fn quoted(mut o: std.bytes.Bytes, v: str) {
+    let b: [u8] = v
+    for i in 0..b.len() {
+        if b[i] == '"' { o.push_str("&quot;") } else if b[i] == '<' { o.push_str("&lt;") } else if b[i] == '>' { o.push_str("&gt;") } else { o.push_byte(b[i]) }
+    }
+}
+
+priv fn attr_ok(tag: str, name: str, val: str) -> bool {
+    let known = false
+    for a in ATTRS { if a == name { known = true } }
+    if !known { return false }
+    let v: [u8] = val
+    if name == "href" || name == "src" {
+        // Entities and control bytes could hide a scheme from the check below.
+        for i in 0..v.len() { if v[i] < 33 && v[i] != ' ' { return false } }
+        let amp = atrium.txt.find(v, 0, v.len(), '&')
+        let colon = atrium.txt.find(v, 0, v.len(), ':')
+        if amp < colon && colon < v.len() { return false }
+        let (a, _) = atrium.txt.trim(v)
+        let clean = atrium.txt.lossy(v[a..v.len()])
+        if tag == "iframe" { return clean.starts_with("https://") }
+        if name == "src" && atrium.txt.starts_ci(v, a, b"data:image/") { return true }
+        return safe_url(clean)
+    }
+    if name == "style" {
+        let low = std.text.ascii_lower_str(val)
+        return !low.contains("url(") && !low.contains("position") && !low.contains("expression") && !low.contains("\\") && !low.contains("@import")
+    }
+    true
+}
+
+/// Raw HTML blocks go through the same allow-list; text between the tags is kept, Markdown inside
+/// it is not read, as in Obsidian.
+pub fn html(mut c: Ctx, s: [u8]) {
+    let o = std.bytes.Bytes.with_capacity(s.len() + 16)
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '<' {
+            if atrium.txt.starts(s, i, b"<!--") {
+                let e = atrium.txt.find_seq(s, i + 4, s.len(), b"-->")
+                i = std.num.min(e + 3, s.len())
+                continue
+            }
+            if tag(mut o, s, i) is .Some(e) { i = e; continue }
+            o.push_str("&lt;")
+        } else {
+            o.push_byte(s[i])
+        }
+        i += 1
+    }
+    c.out.push_bytes(o)
+}

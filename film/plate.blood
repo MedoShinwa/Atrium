@@ -1,0 +1,180 @@
+/// Pictures made of light: words and shapes with colours that may be brighter than white, and the
+/// same picture as it looks through something cloudy.
+namespace film
+
+pub struct Plate { pub w: u64, pub h: u64, pub px: Vec<V3>, pub haze: Vec<Plate> }
+
+pub fn Plate.new(w: u64, h: u64) -> Plate { Plate { w, h, px: Vec.filled(w * h, NONE), haze: [] } }
+
+pub fn Plate.clear(mut p: Plate) { for i in 0..p.px.len() { p.px[i] = NONE } }
+
+/// Between the four nearest points; nothing outside.
+@inline @overflow(wrap)
+pub fn Plate.at(p: Plate, u: f32, v: f32) -> V3 {
+    let x = u * p.w.to_f32() - 0.5
+    let y = v * p.h.to_f32() - 0.5
+    if !(x > 0.0 && y > 0.0) { return NONE }
+    let (xi, yi) = (x.to_u64(), y.to_u64())
+    if xi + 1 >= p.w || yi + 1 >= p.h { return NONE }
+    let (fx, fy) = (x - xi.to_f32(), y - yi.to_f32())
+    let i = yi * p.w + xi
+    let (a, b, c, d) = (p.px[i], p.px[i + 1], p.px[i + p.w], p.px[i + p.w + 1])
+    a.mix(b, fx).mix(c.mix(d, fx), fy)
+}
+
+/// A smaller copy, each point the mean of `by` by `by`.
+pub fn Plate.small(p: Plate, by: u64) -> Plate {
+    let (w, h) = (p.w / by, p.h / by)
+    let o: Vec<V3> = Vec.with_capacity(w * h)
+    let k = 1.0 / (by * by).to_f32()
+    for y in 0..h { for x in 0..w {
+        let s = NONE
+        for j in 0..by { let at = (y * by + j) * p.w + x * by; for i in 0..by { s = s.add(p.px[at + i]) } }
+        o.push(s.scale(k))
+    } }
+    Plate { w, h, px: o, haze: [] }
+}
+
+/// Three passes of a mean, along and down: as good as a soft brush.
+pub fn Plate.blur(mut p: Plate, r: u64) {
+    let (w, h) = (p.w, p.h)
+    let tmp: Vec<V3> = Vec.filled(w * h, NONE)
+    let k = 1.0 / (2 * r + 1).to_f32()
+    for _ in 0..3u8 {
+        for y in 0..h {
+            let at = y * w
+            let s = NONE
+            for i in 0..std.num.min(r, w) { s = s.add(p.px[at + i]) }
+            for x in 0..w {
+                if x + r < w { s = s.add(p.px[at + x + r]) }
+                tmp[at + x] = s.scale(k)
+                if x >= r { s = s.sub(p.px[at + x - r]) }
+            }
+        }
+        // Down, a whole row at a time, which is what memory likes.
+        let sums: Vec<V3> = Vec.filled(w, NONE)
+        for y in 0..std.num.min(r, h) { for x in 0..w { sums[x] = sums[x].add(tmp[y * w + x]) } }
+        for y in 0..h {
+            if y + r < h { for x in 0..w { sums[x] = sums[x].add(tmp[(y + r) * w + x]) } }
+            for x in 0..w { p.px[y * w + x] = sums[x].scale(k) }
+            if y >= r { for x in 0..w { sums[x] = sums[x].sub(tmp[(y - r) * w + x]) } }
+        }
+    }
+}
+
+/// Lets a picture end softly before its edge.
+fn Plate.fade(mut p: Plate, part: f32) {
+    for y in 0..p.h { for x in 0..p.w {
+        let u = (x.to_f32() + 0.5) / p.w.to_f32()
+        let v = (y.to_f32() + 0.5) / p.h.to_f32()
+        let k = soft(0.0, part * p.h.to_f32() / p.w.to_f32(), lo(u, 1.0 - u)) * soft(0.0, part, lo(v, 1.0 - v))
+        let i = y * p.w + x
+        p.px[i] = p.px[i].scale(k)
+    } }
+}
+
+/// How the picture looks from under a finger's depth of blood, a hand's and an arm's.
+pub fn Plate.cloud(mut p: Plate) {
+    let a = p.small(4)
+    a.blur(2)
+    let b = a.small(2)
+    b.blur(7)
+    let c = b.small(2)
+    c.blur(16)
+    // Nothing may end at the edge of the plate.
+    b.fade(0.10)
+    c.fade(0.42)
+    p.haze = [a, b, c]
+}
+
+/// The hands that write: fonts, an outline and a mask, kept between words.
+pub struct Pen { f: vein.Fonts, r: vein.Raster, p: vein.Path, m: Vec<u8> }
+
+pub const TITLE: u8 = 5
+pub const PLAIN: u8 = 0
+pub const STRONG: u8 = 1
+
+pub fn Pen.new() -> Pen needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = vein.Fonts.new()
+    let _ = f.load(TITLE, std.sys.Fs.read("film/fonts/display.ttf")?)
+    let _ = f.load(PLAIN, std.sys.Fs.read("fonts/soft-r.ttf")?)
+    let _ = f.load(STRONG, std.sys.Fs.read("fonts/soft-b.ttf")?)
+    Pen { f, r: vein.Raster.new(), p: vein.Path.new(), m: [] }
+}
+
+/// What a line of words looks like: how large, how narrow, how far apart, and its colour from the
+/// top of a capital to its foot.
+@derive(Copy)
+pub struct Hand { pub face: u8, pub size: f32, pub thin: f32, pub gap: f32, pub top: V3, pub foot: V3 }
+
+pub fn Hand.new(face: u8, size: f32, c: V3) -> Hand { Hand { face, size, thin: 1.0, gap: 0.0, top: c, foot: c } }
+
+pub fn Pen.width(mut n: Pen, k: Hand, s: str) -> f32 {
+    let c = s.char_count().to_f32()
+    n.f.width(k.face, k.size, s) * k.thin + k.gap * k.size * std.f32.max(c - 1.0, 0.0)
+}
+
+/// Writes a line. `x` is its left edge, its middle or its right edge for `lean` 0, 0.5 and 1.
+pub fn Pen.write(mut n: Pen, mut to: Plate, k: Hand, s: str, x: f32, base: f32, lean: f32) -> f32 {
+    let w = n.width(k, s)
+    let q = n.f.shape(k.face, s)
+    n.p.clear()
+    let at = x - w * lean
+    let ink: Vec<vein.Ink> = if n.f.shapes.get_view(q) is .Some(v) { v.ink.clone() } else { [] }
+    for g in ink {
+        if n.f.faces[g.face.to_u64()] is .Some(f) {
+            let e = k.size / f.upem
+            f.outline_in(g.gid.to_u64(), [e * k.thin, 0.0, 0.0, -e, at + g.dx * k.size * k.thin, base - g.dy * k.size], mut n.p)
+        }
+        at += g.adv * k.size * k.thin + k.gap * k.size
+    }
+    n.lay(mut to, k.top, k.foot, base - k.size * 0.7, base)
+    w
+}
+
+/// Paints the outline that was drawn last.
+pub fn Pen.lay(mut n: Pen, mut to: Plate, top: V3, foot: V3, y0: f32, y1: f32) {
+    let all = vein.Box { x: 0, y: 0, w: to.w.to_i64(), h: to.h.to_i64() }
+    let b = n.p.bounds(1.0).cut(all)
+    if b.empty() { return }
+    n.r.reset(b)
+    n.p.fill(mut n.r)
+    n.m.clear()
+    n.r.finish(mut n.m)
+    let bw = b.w.to_u64()
+    for y in 0..b.h.to_u64() {
+        let gy = b.y.to_u64() + y
+        let c = top.mix(foot, sat((gy.to_f32() + 0.5 - y0) / std.f32.max(y1 - y0, 1.0)))
+        for x in 0..bw {
+            let m = n.m[y * bw + x]
+            if m == 0 { continue }
+            let i = gy * to.w + b.x.to_u64() + x
+            to.px[i] = to.px[i].mix(c, m.to_f32() / 255.0)
+        }
+    }
+}
+
+/// A bar with round ends.
+pub fn Pen.bar(mut n: Pen, mut to: Plate, x: f32, y: f32, w0: f32, h: f32, a: V3, b: V3) {
+    let w = w0
+    let r = std.f32.min(w, h) / 2.0
+    n.p.clear()
+    let k = r * 0.5523
+    let (x1, y1) = (x + w, y + h)
+    n.p.point(x + r, y)
+    n.p.point(x1 - r, y)
+    n.p.cubic(x1 - r, y, x1 - r + k, y, x1, y + r - k, x1, y + r)
+    n.p.cubic(x1, y + r, x1, y + r + k, x1 - r + k, y1, x1 - r, y1)
+    n.p.point(x + r, y1)
+    n.p.cubic(x + r, y1, x + r - k, y1, x, y + r + k, x, y + r)
+    n.p.cubic(x, y + r, x, y + r - k, x + r - k, y, x + r, y)
+    n.p.end(true)
+    n.lay(mut to, a, b, y, y1)
+}
+
+/// An outline from the mark, in its own 64 by 64 grid.
+pub fn Pen.mark(mut n: Pen, mut to: Plate, d: str, x: f32, y: f32, k: f32, a: V3, b: V3) {
+    n.p.clear()
+    n.p.svg(d, k, x, y)
+    n.lay(mut to, a, b, y, y + 64.0 * k)
+}

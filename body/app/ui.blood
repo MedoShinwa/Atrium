@@ -1,0 +1,499 @@
+/// Drawing and touch in one pass. Every frame the page is described afresh; whatever can be
+/// pressed leaves a zone behind, and the pointer talks to the zones of the last frame.
+namespace atrium.ui
+
+/// What a zone does when it is pressed.
+pub enum Hit {
+    None
+    Tap(atrium.app.Msg)
+    /// Index of a text field in `Ui.slots`.
+    Slot(u64)
+    Slide { key: str, lo: f64, hi: f64, step: f64 }
+    /// Edge of the left (0) or right (1) panel.
+    Grip(u8)
+    /// The line between two panes, by number.
+    Wall(u64)
+    /// The thumb of a scroll area.
+    Bar(str)
+    /// Text of the editor with this tab id.
+    Edit(u64)
+    Handle(u8)
+    Graph(u8)
+    Board
+    /// Pages of a PDF, and a cell that is being read.
+    Film
+    Read(str)
+    /// A link or box inside a rendered page.
+    Act(u64)
+    /// The part of the title bar that moves the window, and its three buttons.
+    Caption
+    Win(u8)
+    /// Stops the pointer from reaching what lies below.
+    Block
+}
+
+pub struct Zone { x: f32, y: f32, w: f32, h: f32, hit: Hit, menu: atrium.app.Msg, tip: str, drag: str, drop: Option<str>, order: u64 }
+
+pub struct Slot { key: str, val: str, hint: str, input: atrium.app.Msg, enter: atrium.app.Msg, blur: atrium.app.Msg, escape: atrium.app.Msg, face: u8, size: f32, x: f32, y: f32, w: f32, h: f32 }
+
+/// The one single-line field that has the caret.
+pub struct Input { key: str, text: str, a: u64, b: u64, first: str, shift: f32, slot: Slot }
+
+pub struct Scroll { key: str, at: f32, v: f32, goal: f32, page: f32, all: f32, x: f32, y: f32, w: f32, h: f32, seen: u64, layer: u8 = 0 }
+
+/// A rendered page on screen, for its links.
+pub struct Live { act: atrium.doc.Act, path: str, tab: u64 }
+
+pub struct Ui {
+    l: vein.List
+    f: vein.Fonts
+    s: atrium.skin.Skin
+    w: f32
+    h: f32
+    k: f32
+    zones: Vec<Zone>
+    old: Vec<Zone>
+    slots: Vec<Slot>
+    acts: Vec<Live>
+    input: Option<Input>
+    /// A field that should take the caret as soon as it appears.
+    want: str
+    scrolls: Vec<Scroll>
+    px: f32
+    py: f32
+    over: bool
+    touch: bool
+    /// Rectangle of the zone under the pointer, and whether it is held down.
+    hot: Option<(f32, f32, f32, f32)>
+    down: bool
+    frame: u64
+    lw: f32
+    rw: f32
+    now: f64
+    drag: str
+    dragging: bool
+    /// When the next frame is wanted, in milliseconds; 0 for never.
+    due: f64
+    seq: u64
+    /// Places with words, which drifting cells keep clear of.
+    quiet: Vec<(f32, f32, f32, f32)>
+    /// Pictures that are on show, for the menu each has.
+    hung: Vec<(f32, f32, f32, f32, str)>
+    /// Everyday names instead of the names of the body.
+    plain: bool
+    /// 0 for the page, higher for what lies over it: the wheel only reaches the topmost.
+    layer: u8 = 0
+}
+
+pub fn Ui.new() -> Ui {
+    Ui {
+        l: vein.List.new(), f: vein.Fonts.new(), s: atrium.skin.named("oxblood", 0.0), w: 1200.0, h: 800.0, k: 1.0, zones: [], old: [], slots: [], acts: [], input: .None, want: "", scrolls: [],
+        px: -1.0, py: -1.0, over: false, touch: false, hot: .None, down: false, frame: 0, lw: 272.0, rw: 290.0, now: 0.0, drag: "", dragging: false, due: 0.0, seq: 0, quiet: [], hung: [], plain: false,
+    }
+}
+
+pub fn Ui.begin(mut u: Ui, w: u64, h: u64) {
+    u.w = w.to_f32() / u.k
+    u.h = h.to_f32() / u.k
+    u.l.k = u.k
+    u.l.ox = 0.0
+    u.l.oy = 0.0
+    u.l.begin(w, h)
+    u.frame += 1
+    u.layer = 0
+    std.mem.swap(mut u.zones, mut u.old)
+    u.zones.clear()
+    u.slots.clear()
+    u.acts.clear()
+    u.quiet.clear()
+    u.hung.clear()
+    u.hot = .None
+    if u.over && !u.dragging { if at(u.old, u.px, u.py) is .Some(i) { let z = u.old[i]; u.hot = .Some((z.x, z.y, z.w, z.h)) } }
+}
+
+/// The topmost zone under a point that answers a press.
+pub fn at(z: Vec<Zone>, x: f32, y: f32) -> Option<u64> {
+    let i = z.len()
+    while i > 0 {
+        i -= 1
+        if inside(z[i], x, y) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn inside(z: Zone, x: f32, y: f32) -> bool { x >= z.x && y >= z.y && x < z.x + z.w && y < z.y + z.h }
+
+/// The frame asks to be drawn again in `ms`.
+pub fn Ui.wake(mut u: Ui, ms: f64) { let t = u.now + ms; if u.due == 0.0 || t < u.due { u.due = t } }
+
+/// Zones are cut to the clip, so nothing hidden can be pressed.
+pub fn Ui.zone(mut u: Ui, x: f32, y: f32, w: f32, h: f32, move hit: Hit) -> bool {
+    let c = u.l.clip
+    let b = u.l.device(x, y, w, h).cut(c)
+    if b.empty() { return false }
+    let (zx, zy, zw, zh) = (b.x.to_f32() / u.k, b.y.to_f32() / u.k, b.w.to_f32() / u.k, b.h.to_f32() / u.k)
+    let is_hot = u.hot is .Some(q) && near(q.0, zx) && near(q.1, zy) && near(q.2, zw) && near(q.3, zh)
+    u.zones.push(Zone { x: zx, y: zy, w: zw, h: zh, hit, menu: .Nothing, tip: "", drag: "", drop: .None, order: 0 })
+    is_hot
+}
+
+priv fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 1.5 }
+
+pub fn Ui.tap(mut u: Ui, x: f32, y: f32, w: f32, h: f32, move m: atrium.app.Msg) -> bool { u.zone(x, y, w, h, .Tap(m)) }
+
+/// Adds to the zone made last.
+pub fn Ui.menu(mut u: Ui, move m: atrium.app.Msg) { let n = u.zones.len(); if n > 0 { u.zones[n - 1].menu = m } }
+/// A hint in the app's own words.
+pub fn Ui.tip(mut u: Ui, t: str) { let s = u.say(t); u.tip_as(s) }
+/// A hint that is somebody's own text: a name, an address.
+pub fn Ui.tip_as(mut u: Ui, t: str) { let n = u.zones.len(); if n > 0 { u.zones[n - 1].tip = t.clone() } }
+/// A text of the app in the names that are in force.
+pub fn Ui.say(u: Ui, t: str) -> str { if u.plain { atrium.app.plainly(t) } else { t.clone() } }
+pub fn Ui.carry(mut u: Ui, path: str) { let n = u.zones.len(); if n > 0 { u.zones[n - 1].drag = path.clone() } }
+pub fn Ui.takes(mut u: Ui, dir: str) { let n = u.zones.len(); if n > 0 { u.zones[n - 1].drop = .Some(dir.clone()) } }
+
+// ── Words ───────────────────────────────────────────────────────────────────────────────────
+
+pub fn Ui.measure(mut u: Ui, face: u8, size: f32, s: str) -> f32 { u.f.width(face, size, s) }
+
+/// One line of text whose middle is at `y`; cut with an ellipsis at `max`. Answers its width.
+/// Right-to-left text keeps to the right of `max` when `free` is false.
+pub fn Ui.word(mut u: Ui, face: u8, size: f32, s: str, x: f32, y: f32, max: f32, c: u32) -> f32 {
+    if s.is_empty() || max <= 4.0 { return 0.0 }
+    let base = y + size * 0.345
+    let w = u.f.width(face, size, s)
+    if w <= max { return u.l.word(mut u.f, face, size, s, x, base, c) }
+    let t = vein.lay(mut u.f, s, [vein.Span.text(0, s.len(), vein.Sty.new(face, size, c))], vein.How { wrap: false, rtl: 0, ..vein.How.new(1.0e6) })
+    let cut = std.text.floor_char_boundary(s, t.hit(s, max - size * 0.9, 1.0))
+    u.l.word(mut u.f, face, size, "${s[0..cut].trim_end()}…", x, base, c)
+}
+
+/// The same, ending at `x`.
+pub fn Ui.word_end(mut u: Ui, face: u8, size: f32, s: str, x: f32, y: f32, c: u32) -> f32 {
+    let w = u.f.width(face, size, s)
+    let _ = u.l.word(mut u.f, face, size, s, x - w, y + size * 0.345, c)
+    w
+}
+
+pub fn Ui.word_mid(mut u: Ui, face: u8, size: f32, s: str, x: f32, y: f32, c: u32) {
+    let w = u.f.width(face, size, s)
+    let _ = u.l.word(mut u.f, face, size, s, x - w / 2.0, y + size * 0.345, c)
+}
+
+/// A wrapped paragraph; answers its height.
+pub fn Ui.para(mut u: Ui, face: u8, size: f32, s: str, x: f32, y: f32, w: f32, c: u32) -> f32 { u.para_in(face, size, s, x, y, w, c, vein.START) }
+
+pub fn Ui.para_in(mut u: Ui, face: u8, size: f32, s: str, x: f32, y: f32, w: f32, c: u32, align: u8) -> f32 {
+    if s.is_empty() { return 0.0 }
+    let t = vein.lay(mut u.f, s, [vein.Span.text(0, s.len(), vein.Sty.new(face, size, c))], vein.How { align, lead: 1.45, ..vein.How.new(w) })
+    u.l.text(t, x, y)
+    t.h
+}
+
+/// Text with some byte ranges in another colour, on at most `lines` lines.
+pub fn Ui.marked(mut u: Ui, size: f32, s: str, marks: Vec<atrium.txt.Span>, x: f32, y: f32, w: f32, c: u32, hot: u32, lines: u64) -> f32 {
+    let spans: Vec<vein.Span> = []
+    let st = vein.Sty.new(vein.SOFT, size, c)
+    let from: u64 = 0
+    for m in marks {
+        if m.a < from || m.b > s.len() || m.b <= m.a { continue }
+        if m.a > from { spans.push(vein.Span.text(from, m.a, st)) }
+        spans.push(vein.Span.text(m.a, m.b, vein.Sty { face: vein.SOFT_BOLD, color: hot, ..st }))
+        from = m.b
+    }
+    if from < s.len() { spans.push(vein.Span.text(from, s.len(), st)) }
+    if spans.len() == 0 { return 0.0 }
+    let t = vein.lay(mut u.f, s, spans, vein.How { lead: 1.42, wrap: lines > 1, ..vein.How.new(w) })
+    if t.lines.len() > lines { t.lines.truncate(lines) }
+    let h: f32 = 0.0
+    for k in t.lines { h += k.h }
+    if x + w > x { u.l.clip_to(x, y - 2.0, w, h + 4.0); u.l.text(t, x, y); u.l.pop_clip() }
+    h
+}
+
+pub fn Ui.icon(mut u: Ui, name: str, x: f32, y: f32, size: f32, c: u32) {
+    if name.is_empty() { return }
+    let d = atrium.icon.path(name)
+    if d.is_empty() { return }
+    u.l.icon(d, x, y, size, if size < 15.0 { 1.3 } else { 1.55 }, c)
+}
+
+// ── Pieces used everywhere ──────────────────────────────────────────────────────────────────
+
+pub fn Ui.lit(u: Ui, on: bool, hot: bool) -> u32 { if on { u.s.lift } else if hot { (u.s.ink & 0xFFFFFF) | 0x14000000 } else { 0 } }
+
+/// Side of a square button: big enough for a thumb on touch.
+pub fn Ui.unit(u: Ui) -> f32 { if u.touch { 40.0 } else { 28.0 } }
+
+/// An icon button whose top left is at `x, y`.
+pub fn Ui.button(mut u: Ui, ic: str, tip: str, x: f32, y: f32, size: f32, on: bool, move m: atrium.app.Msg) {
+    let hot = u.tap(x, y, size, size, move m)
+    u.tip(tip)
+    let back = u.lit(on, hot)
+    u.l.round(x + 1.0, y + 1.0, size - 2.0, size - 2.0, 6.0, back)
+    let g: f32 = if size > 34.0 { 19.0 } else { 16.0 }
+    let c = if on { u.s.art } else if hot { u.s.ink } else { u.s.soft }
+    u.icon(ic, x + (size - g) / 2.0, y + (size - g) / 2.0, g, c)
+}
+
+pub fn Ui.idle_button(mut u: Ui, ic: str, x: f32, y: f32, size: f32) {
+    let g: f32 = if size > 34.0 { 19.0 } else { 16.0 }
+    let c = vein.fade(u.s.faint, 130)
+    u.icon(ic, x + (size - g) / 2.0, y + (size - g) / 2.0, g, c)
+}
+
+/// A button with words. `main` is the one thing the screen is for. Answers its width.
+pub fn Ui.words(mut u: Ui, label0: str, x: f32, y: f32, main: bool, move m: atrium.app.Msg) -> f32 {
+    let label = u.say(label0)
+    let h: f32 = if u.touch { 42.0 } else { 34.0 }
+    let w = u.measure(vein.SOFT_BOLD, 13.5, label) + 30.0
+    let hot = u.tap(x, y, w, h, move m)
+    if main {
+        u.l.round(x, y, w, h, h / 2.0, if hot { vein.blend(u.s.art, u.s.ink, 0.16) } else { u.s.art })
+    } else {
+        u.l.round(x, y, w, h, h / 2.0, u.lit(false, hot))
+        u.l.ring(x, y, w, h, h / 2.0, 1.0, u.s.line)
+    }
+    let c = if main { u.s.on_art } else { u.s.ink }
+    let _ = u.word(vein.SOFT_BOLD, 13.5, label, x + 15.0, y + h / 2.0, w, c)
+    w
+}
+
+pub fn Ui.small(mut u: Ui, label0: str, right: f32, y: f32, move m: atrium.app.Msg) -> f32 {
+    let label = u.say(label0)
+    let h: f32 = if u.touch { 34.0 } else { 24.0 }
+    let w = u.measure(vein.SOFT_BOLD, 12.0, label) + 20.0
+    let hot = u.tap(right - w, y, w, h, move m)
+    u.l.round(right - w, y, w, h, h / 2.0, if hot { u.s.art } else { u.s.lift })
+    let c = if hot { u.s.on_art } else { u.s.ink }
+    let _ = u.word(vein.SOFT_BOLD, 12.0, label, right - w + 10.0, y + h / 2.0, w, c)
+    w
+}
+
+/// One of several: a row of words in a common shell. Answers its width.
+pub fn Ui.choose(mut u: Ui, opts: Vec<(str, bool, atrium.app.Msg)>, right: f32, y: f32) -> f32 {
+    let h: f32 = if u.touch { 36.0 } else { 28.0 }
+    let ls: Vec<str> = [u.say(o.0) for o in opts]
+    let ws: Vec<f32> = [u.f.width(vein.SOFT, 12.5, s) + 22.0 for s in ls]
+    let all: f32 = 0.0
+    for w in ws { all += w }
+    let x = right - all
+    u.l.round(x - 2.0, y - 2.0, all + 4.0, h + 4.0, 8.0, u.s.side)
+    u.l.ring(x - 2.0, y - 2.0, all + 4.0, h + 4.0, 8.0, 1.0, u.s.line)
+    for i in 0..opts.len() {
+        let on = opts[i].1
+        let hot = u.tap(x, y, ws[i], h, opts[i].2.clone())
+        u.l.round(x, y, ws[i], h, 6.0, if on { u.s.art } else { u.lit(false, hot) })
+        let c = if on { u.s.on_art } else { u.s.soft }
+        u.word_mid(vein.SOFT, 12.5, ls[i], x + ws[i] / 2.0, y + h / 2.0, c)
+        x += ws[i]
+    }
+    all + 4.0
+}
+
+/// A switch shaped like a valve: open lets blood through.
+pub fn Ui.valve(mut u: Ui, label0: str, x: f32, y: f32, w: f32, on: bool, move m: atrium.app.Msg) -> f32 {
+    let label = u.say(label0)
+    let h: f32 = if u.touch { 44.0 } else { 30.0 }
+    let hot = u.tap(x, y, w, h, move m)
+    u.l.round(x, y, w, h, 6.0, u.lit(false, hot))
+    let c = u.s.ink
+    let _ = u.word(vein.SOFT, 13.0, label, x + 8.0, y + h / 2.0, w - 60.0, c)
+    let vx = x + w - 44.0
+    let vy = y + h / 2.0 - 9.0
+    u.l.round(vx, vy, 36.0, 18.0, 9.0, if on { u.s.art } else { u.s.line })
+    u.l.cell(if on { vx + 27.0 } else { vx + 9.0 }, vy + 9.0, 7.0, 0.0, if on { u.s.on_art } else { u.s.soft })
+    h
+}
+
+pub fn Ui.slide(mut u: Ui, key: str, val: f64, lo: f64, hi: f64, step: f64, x: f32, y: f32, w: f32) {
+    let h: f32 = if u.touch { 44.0 } else { 28.0 }
+    let t = vein.within64((val - lo) / (hi - lo), 0.0, 1.0).to_f32()
+    let mid = y + h / 2.0
+    let hot = u.zone(x - 8.0, y, w + 16.0, h, .Slide { key: key.clone(), lo, hi, step })
+    u.l.round(x, mid - 2.0, w, 4.0, 2.0, u.s.line)
+    u.l.round(x, mid - 2.0, w * t, 4.0, 2.0, u.s.art)
+    u.l.cell(x + w * t, mid, if hot { 9.0 } else { 8.0 }, 0.0, u.s.art)
+}
+
+// ── Text fields ─────────────────────────────────────────────────────────────────────────────
+
+pub fn slot(key: str, val: str, hint: str) -> Slot {
+    Slot { key: key.clone(), val: val.clone(), hint: hint.clone(), input: .Nothing, enter: .Nothing, blur: .Nothing, escape: .Nothing, face: vein.SOFT, size: 13.5, x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+/// A single-line field without a frame. Whoever holds the caret shows its own text.
+pub fn Ui.field(mut u: Ui, move s: Slot, x: f32, y: f32, w: f32, h: f32) {
+    s.x = x
+    s.y = y
+    s.w = w
+    s.h = h
+    let key = s.key.clone()
+    if u.want == key {
+        u.want = ""
+        let v = s.val.clone()
+        u.input = .Some(Input { key: key.clone(), text: v.clone(), a: 0, b: v.len(), first: v, shift: 0.0, slot: s.clone() })
+    }
+    let n = u.slots.len()
+    let _ = u.zone(x, y, w, h, .Slot(n))
+    let live = false
+    let t = s.val.clone()
+    let (a, b, shift): (u64, u64, f32) = (0, 0, 0.0)
+    if u.input is .Some(i) { if i.key == key { live = true; t = i.text.clone(); a = i.a; b = i.b; shift = i.shift } }
+    let mid = y + h / 2.0
+    let line = s.size * 1.45
+    u.l.clip_to(x, y, w, h)
+    if t.is_empty() {
+        let c = u.s.faint
+        let hint = u.say(s.hint)
+        let _ = u.word(s.face, s.size, hint, x, mid, w, c)
+        if live { caret(mut u, x, mid - line / 2.0, line) }
+    } else {
+        let laid = line_of(mut u.f, t, s.face, s.size, u.s.ink)
+        let rtl = laid.rtl
+        let x0 = if rtl { x + w - laid.w - 2.0 } else { x }
+        if live {
+            let (cx, _, _) = laid.caret(b)
+            // Keep the caret in sight.
+            if laid.w > w - 4.0 {
+                if cx - shift > w - 6.0 { shift = cx - w + 6.0 }
+                if cx - shift < 0.0 { shift = std.f32.max(cx - 6.0, 0.0) }
+                if rtl { x0 = x }
+            } else { shift = 0.0 }
+            if a != b {
+                let r: Vec<(f32, f32, f32, f32)> = []
+                laid.ranges(std.num.min(a, b), std.num.max(a, b), mut r)
+                for q in r { u.l.round(x0 + q.0 - shift, mid - line / 2.0, q.2, line, 2.0, u.s.sel) }
+            }
+            u.l.text(laid, x0 - shift, mid - laid.h / 2.0)
+            caret(mut u, x0 + cx - shift, mid - line / 2.0, line)
+        } else if laid.w > w {
+            u.l.text(laid, if rtl { x + w - laid.w } else { x }, mid - laid.h / 2.0)
+        } else {
+            u.l.text(laid, x0, mid - laid.h / 2.0)
+        }
+    }
+    u.l.pop_clip()
+    if live { if u.input is .Some(i) { u.input = .Some(Input { shift, slot: s.clone(), ..i.clone() }) } }
+    u.slots.push(s)
+}
+
+pub fn line_of(mut f: vein.Fonts, t: str, face: u8, size: f32, c: u32) -> vein.Laid {
+    vein.lay(mut f, t, [vein.Span.text(0, t.len(), vein.Sty.new(face, size, c))], vein.How { wrap: false, rtl: if vein.is_rtl(t) { 1 } else { 0 }, ..vein.How.new(1.0) })
+}
+
+/// The caret is a drop's thickness of red.
+pub fn caret(mut u: Ui, x: f32, y: f32, h: f32) { u.l.rect(x - 0.5, y, 2.0, h, u.s.art) }
+
+/// Byte in the open field nearest to `px`.
+pub fn Ui.field_hit(mut u: Ui, px: f32) -> u64 {
+    let .Some(i) = u.input else { return 0 }
+    if i.text.is_empty() { return 0 }
+    let laid = line_of(mut u.f, i.text, i.slot.face, i.slot.size, 0xFF000000)
+    let x0 = if laid.rtl && laid.w < i.slot.w - 4.0 { i.slot.x + i.slot.w - laid.w - 2.0 } else { i.slot.x }
+    laid.hit(i.text, px - x0 + i.shift, 1.0)
+}
+
+/// A framed field with an icon, as used for searching.
+pub fn Ui.search(mut u: Ui, ic: str, move s: Slot, x: f32, y: f32, w: f32) -> f32 {
+    let h: f32 = if u.touch { 42.0 } else { 32.0 }
+    let live = u.input is .Some(i) && i.key == s.key
+    u.l.round(x, y, w, h, h / 2.0, u.s.lift)
+    u.l.ring(x, y, w, h, h / 2.0, 1.0, if live { u.s.art } else { u.s.line })
+    u.icon(ic, x + 11.0, y + h / 2.0 - 8.0, 16.0, u.s.soft)
+    u.field(move s, x + 35.0, y + 1.0, w - 48.0, h - 2.0)
+    h
+}
+
+// ── Scrolling ───────────────────────────────────────────────────────────────────────────────
+
+pub fn Ui.scroll_of(mut u: Ui, key: str) -> u64 {
+    if u.scrolls.find_index({ s => s.key == key }) is .Some(i) { return i }
+    u.scrolls.push(Scroll { key: key.clone(), at: 0.0, v: 0.0, goal: -1.0, page: 0.0, all: 0.0, x: 0.0, y: 0.0, w: 0.0, h: 0.0, seen: 0 })
+    u.scrolls.len() - 1
+}
+
+/// Opens a scroll area of the given size and answers how far down it is. The caller draws at
+/// `y - at` and closes it with the height it used.
+pub fn Ui.open(mut u: Ui, key: str, x: f32, y: f32, w: f32, h: f32) -> f32 {
+    let i = u.scroll_of(key)
+    u.scrolls[i].x = x
+    u.scrolls[i].y = y
+    u.scrolls[i].w = w
+    u.scrolls[i].h = h
+    u.scrolls[i].page = h
+    u.scrolls[i].seen = u.frame
+    u.scrolls[i].layer = u.layer
+    let most = std.f32.max(u.scrolls[i].all - h, 0.0)
+    if u.scrolls[i].at > most { u.scrolls[i].at = most }
+    u.l.clip_to(x, y, w, h)
+    u.scrolls[i].at
+}
+
+pub fn Ui.close(mut u: Ui, key: str, all: f32) {
+    u.l.pop_clip()
+    let i = u.scroll_of(key)
+    u.scrolls[i].all = all
+    let s = u.scrolls[i].clone()
+    if all <= s.h + 1.0 { u.scrolls[i].at = 0.0; return }
+    // The bar is a thin vessel; it widens under the pointer.
+    let len = std.f32.max(s.h * s.h / all, 28.0)
+    let t = vein.within32(s.at / (all - s.h), 0.0, 1.0)
+    let by = s.y + 2.0 + (s.h - 4.0 - len) * t
+    let near_it = u.over && u.px > s.x + s.w - 18.0 && u.px <= s.x + s.w && u.py >= s.y && u.py < s.y + s.h
+    if !u.touch { let _ = u.zone(s.x + s.w - 12.0, by - 2.0, 12.0, len + 4.0, .Bar(key.clone())) }
+    let bw: f32 = if near_it && !u.touch { 7.0 } else { 3.0 }
+    u.l.round(s.x + s.w - bw - 2.0, by, bw, len, bw / 2.0, if near_it { u.s.soft } else { vein.fade(u.s.faint, 150) })
+}
+
+pub fn Ui.scroll_to(mut u: Ui, key: str, at: f32) { let i = u.scroll_of(key); u.scrolls[i].at = std.f32.max(at, 0.0); u.scrolls[i].v = 0.0; u.scrolls[i].goal = -1.0 }
+
+/// Moves an area by `d`; answers whether it had room.
+pub fn Ui.scroll_by(mut u: Ui, i: u64, d: f32) -> bool {
+    let most = std.f32.max(u.scrolls[i].all - u.scrolls[i].page, 0.0)
+    let to = vein.within32(u.scrolls[i].at + d, 0.0, most)
+    let went = std.f32.abs(to - u.scrolls[i].at) > 0.01
+    u.scrolls[i].at = to
+    went
+}
+
+/// A turn of the wheel: `d` further than wherever the page was already going.
+pub fn Ui.wheel(mut u: Ui, i: u64, d: f32) {
+    let most = std.f32.max(u.scrolls[i].all - u.scrolls[i].page, 0.0)
+    let from = if u.scrolls[i].goal >= 0.0 { u.scrolls[i].goal } else { u.scrolls[i].at }
+    u.scrolls[i].goal = vein.within32(from + d, 0.0, most)
+    u.scrolls[i].v = 0.0
+}
+
+/// The innermost scroll area on screen under a point.
+pub fn Ui.scroll_at(u: Ui, x: f32, y: f32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let small: f32 = 1.0e12
+    for i in 0..u.scrolls.len() {
+        let s = u.scrolls[i]
+        if s.seen != u.frame || s.layer < u.layer || x < s.x || y < s.y || x >= s.x + s.w || y >= s.y + s.h { continue }
+        if s.w * s.h < small { small = s.w * s.h; best = .Some(i) }
+    }
+    best
+}
+
+/// Coasting after a flick. True while something still moves.
+pub fn Ui.coast(mut u: Ui, dt: f32) -> bool {
+    let more = false
+    for i in 0..u.scrolls.len() {
+        let goal = u.scrolls[i].goal
+        if goal >= 0.0 {
+            // The wheel sets a place to go; the page closes most of the distance every frame.
+            let d = goal - u.scrolls[i].at
+            let step = d * (1.0 - std.f32.exp(-dt * 22.0))
+            if std.f32.abs(d) < 0.8 || !u.scroll_by(i, step) { let _ = u.scroll_by(i, d); u.scrolls[i].goal = -1.0 } else { more = true }
+            continue
+        }
+        let v = u.scrolls[i].v
+        if v == 0.0 { continue }
+        if !u.scroll_by(i, v * dt) || std.f32.abs(v) < 12.0 { u.scrolls[i].v = 0.0; continue }
+        u.scrolls[i].v = v * std.f32.exp(-dt * 3.2)
+        more = true
+    }
+    more
+}

@@ -1,0 +1,377 @@
+/// What a formatting button or key does to the text. Each command answers one replacement and
+/// where the selection lands, so the editor can apply it as a single undo step.
+namespace atrium.edit
+
+pub struct Change { from: u64, to: u64, put: str, a: u64, b: u64 }
+
+pub fn run(cmd: str, arg: str, text: str, a0: u64, b0: u64) -> Option<Change> {
+    let a = std.num.min(std.num.min(a0, b0), text.len())
+    let b = std.num.min(std.num.max(a0, b0), text.len())
+    match cmd {
+        "bold" => .Some(wrap(text, a, b, "**")),
+        "italic" => .Some(wrap(text, a, b, "*")),
+        "strike" => .Some(wrap(text, a, b, "~~")),
+        "mark" => .Some(wrap(text, a, b, "==")),
+        "code" => .Some(wrap(text, a, b, "`")),
+        "math" => .Some(wrap(text, a, b, "$$")),
+        "comment" => .Some(wrap(text, a, b, "%%")),
+        "wiki" => .Some(around(text, a, b, "[[", "]]")),
+        "link" => .Some(link(text, a, b)),
+        "heading" => .Some(prefix(text, a, b, .Heading(std.num.parse_u64(arg) ?? 0))),
+        "bullet" => .Some(prefix(text, a, b, .Bullet)),
+        "number" => .Some(prefix(text, a, b, .Number)),
+        "task" => .Some(prefix(text, a, b, .Task)),
+        "quote" => .Some(prefix(text, a, b, .Quote)),
+        "indent" => .Some(prefix(text, a, b, .Indent)),
+        "outdent" => .Some(prefix(text, a, b, .Outdent)),
+        "tick" => tick(text, std.num.parse_u64(arg) ?? 0, a, b),
+        "enter" => enter(text, a, b),
+        "erase" => erase(text, a, b),
+        "rule" => .Some(block(text, a, b, "---\n", 4)),
+        "fence" => .Some(fence(text, a, b, "```", "```")),
+        "formula" => .Some(fence(text, a, b, "$$$$", "$$$$")),
+        "table" => .Some(block(text, a, b, "| Column | Column |\n| ------ | ------ |\n|        |        |\n", 2)),
+        "callout" => .Some(block(text, a, b, "> [!${if arg.is_empty() { "note" } else { arg }}] \n> \n", 6 + if arg.is_empty() { 4 } else { arg.len() })),
+        "insert" => .Some(Change { from: a, to: b, put: arg.clone(), a: a + arg.len(), b: a + arg.len() }),
+        "footnote" => .Some(footnote(text, a, b)),
+        _ => .None,
+    }
+}
+
+/// Puts `w` on both sides, or takes it off when it is already there.
+priv fn wrap(text: str, a: u64, b: u64, w: str) -> Change {
+    let s: [u8] = text
+    let n = w.len()
+    let x = a
+    let y = b
+    if a == b {
+        // Nothing selected: the word under the cursor is meant.
+        while x > 0 && (atrium.txt.is_word(s[x - 1]) || s[x - 1] == '_') { x -= 1 }
+        while y < s.len() && (atrium.txt.is_word(s[y]) || s[y] == '_') { y += 1 }
+    }
+    let single = n == 1 && w != "`" && w != "$$"
+    let out = x >= n && atrium.txt.starts(s, x - n, w) && atrium.txt.starts(s, y, w) && !(single && lone(s, x, y, w))
+    if out {
+        return Change { from: x - n, to: y + n, put: text[x..y].clone(), a: a - n, b: b - n }
+    }
+    if y - x >= 2 * n && atrium.txt.starts(s, x, w) && atrium.txt.starts(s, y - n, w) && !(single && y - x > 3 && s[x + 1] == s[x]) {
+        return Change { from: x, to: y, put: text[x + n..y - n].clone(), a: x, b: y - 2 * n }
+    }
+    // Leading and trailing spaces would stop the marks from working, so they stay outside.
+    while x < y && s[x] == ' ' { x += 1 }
+    while y > x && s[y - 1] == ' ' { y -= 1 }
+    let ca = if a == b { a + n } else { x + n }
+    let cb = if a == b { a + n } else { y + n }
+    Change { from: x, to: y, put: "$w${text[x..y]}$w", a: ca, b: cb }
+}
+
+/// Whether a one-character mark next to the selection is really half of a two-character one.
+priv fn lone(s: [u8], x: u64, y: u64, w: str) -> bool {
+    let c = std.text.byte(w, 0)
+    let l: u64 = 0
+    while x > l && s[x - 1 - l] == c { l += 1 }
+    let r: u64 = 0
+    while y + r < s.len() && s[y + r] == c { r += 1 }
+    l == 2 && r == 2
+}
+
+priv fn around(text: str, a: u64, b: u64, l: str, r: str) -> Change {
+    let s: [u8] = text
+    if a >= l.len() && atrium.txt.starts(s, a - l.len(), l) && atrium.txt.starts(s, b, r) {
+        return Change { from: a - l.len(), to: b + r.len(), put: text[a..b].clone(), a: a - l.len(), b: b - l.len() }
+    }
+    Change { from: a, to: b, put: "$l${text[a..b]}$r", a: a + l.len(), b: b + l.len() }
+}
+
+priv fn link(text: str, a: u64, b: u64) -> Change {
+    let sel = text[a..b].clone()
+    if sel.starts_with("http://") || sel.starts_with("https://") {
+        return Change { from: a, to: b, put: "[]($sel)", a: a + 1, b: a + 1 }
+    }
+    let at = a + sel.len() + 3
+    Change { from: a, to: b, put: "[$sel]()", a: at, b: at }
+}
+
+enum Pre { Heading(u64), Bullet, Number, Task, Quote, Indent, Outdent }
+
+/// Changes the start of every line the selection touches.
+priv fn prefix(text: str, a: u64, b: u64, what: Pre) -> Change {
+    let s: [u8] = text
+    let x = a
+    while x > 0 && s[x - 1] != '\n' { x -= 1 }
+    let y = atrium.txt.find(s, b, s.len(), '\n')
+    // A selection that ends at the start of a line does not mean that line.
+    if b > a && b > x && s[b - 1] == '\n' { y = b - 1 }
+    let body = s[x..y]
+    let ls = atrium.txt.lines(body)
+    let all = true
+    for sp in ls {
+        let l = body[sp.a..sp.b]
+        if ls.len() > 1 && atrium.md.indent(l).at >= l.len() { continue }
+        if !has(l, what) { all = false }
+    }
+    let out: str = ""
+    let na = a
+    let nb = b
+    let num: u64 = 0
+    for k in 0..ls.len() {
+        let l = body[ls[k].a..ls[k].b]
+        if k > 0 { out.push("\n") }
+        let p = atrium.md.indent(l)
+        let lead = atrium.txt.lossy(l[0..p.at])
+        let skip = ls.len() > 1 && p.at >= l.len()
+        if skip { out.push(lead); continue }
+        num += 1
+        let rest = p.at
+        let new: str = lead.clone()
+        match what {
+            .Heading(n) => {
+                let h = atrium.md.heading_at(l, p.at)
+                if h > 0 { rest = p.at + h; while rest < l.len() && l[rest] == ' ' { rest += 1 } }
+                if n > 0 && !(all && h == n) { new = "${std.text.repeat("#", n)} " } else { new = "" }
+            },
+            .Bullet | .Number | .Task => {
+                rest = bare(l, p.at)
+                if !all {
+                    match what {
+                        .Bullet => new.push("- "),
+                        .Number => new.push("$num. "),
+                        _ => new.push("- [ ] "),
+                    }
+                }
+            },
+            .Quote => {
+                if all {
+                    rest = p.at + 1
+                    if rest < l.len() && l[rest] == ' ' { rest += 1 }
+                } else {
+                    new = "> $lead"
+                }
+            },
+            .Indent => new = "\t$lead",
+            .Outdent => {
+                let cut: u64 = if p.at > 0 && l[0] == '\t' { 1 } else { std.num.min(p.at, 4) }
+                new = lead[cut..lead.len()].clone()
+            },
+        }
+        // The selection keeps its place in the words, whatever happens before them.
+        let start = x + ls[k].a
+        let d = new.len().to_i64() - rest.to_i64()
+        if a >= start + rest || (a >= start && k == 0) { na = shift(if a < start + rest { start + rest } else { a }, d) } else if a >= start { na = start }
+        if b >= start + rest || (b >= start && k + 1 == ls.len()) { nb = shift(if b < start + rest { start + rest } else { b }, d + (out.len().to_i64() - ls[k].a.to_i64())) }
+        if a >= start && k > 0 { na = shift(na, out.len().to_i64() - ls[k].a.to_i64()) }
+        out.push(new)
+        out.push(atrium.txt.lossy(l[rest..l.len()]))
+    }
+    let end = x + out.len()
+    Change { from: x, to: y, put: out, a: std.num.min(na, end), b: std.num.min(std.num.max(nb, na), end) }
+}
+
+priv fn shift(x: u64, d: i64) -> u64 {
+    let v = x.to_i64() + d
+    if v < 0 { 0 } else { v.to_u64() }
+}
+
+/// Past any list marker and task box.
+priv fn bare(l: [u8], at: u64) -> u64 {
+    if atrium.md.marker_at(l, at) is .Some(m) {
+        if atrium.md.task_at(l, m.body) is .Some(_) { return std.num.min(m.body + 4, l.len()) }
+        return std.num.min(m.body, l.len())
+    }
+    at
+}
+
+priv fn has(l: [u8], what: Pre) -> bool {
+    let p = atrium.md.indent(l).at
+    match what {
+        .Heading(n) => atrium.md.heading_at(l, p) == n && n > 0,
+        .Quote => p < l.len() && l[p] == '>',
+        .Bullet => atrium.md.marker_at(l, p) is .Some(m) && !m.ordered && !(atrium.md.task_at(l, m.body) is .Some(_)),
+        .Number => atrium.md.marker_at(l, p) is .Some(m) && m.ordered,
+        .Task => atrium.md.marker_at(l, p) is .Some(m) && atrium.md.task_at(l, m.body) is .Some(_),
+        .Indent | .Outdent => false,
+    }
+}
+
+/// Flips the box on a line of the source.
+priv fn tick(text: str, n: u64, a: u64, b: u64) -> Option<Change> {
+    let s: [u8] = text
+    let ls = atrium.txt.lines(s)
+    if n >= ls.len() { return .None }
+    let l = s[ls[n].a..ls[n].b]
+    let p = atrium.scan.strip(l)
+    let .Some(m) = atrium.md.marker_at(l, p) else { return .None }
+    let .Some(c) = atrium.md.task_at(l, m.body) else { return .None }
+    let at = ls[n].a + m.body + 1
+    let w = 1 + if c >= 128 { 0 } else { 0 }
+    .Some(Change { from: at, to: at + w, put: if c == ' ' { "x" } else { " " }, a, b })
+}
+
+/// Enter inside a list, task or quote starts the next one; on an empty item it ends the list.
+priv fn enter(text: str, a: u64, b: u64) -> Option<Change> {
+    if a != b { return .None }
+    let s: [u8] = text
+    let x = a
+    while x > 0 && s[x - 1] != '\n' { x -= 1 }
+    let y = atrium.txt.find(s, a, s.len(), '\n')
+    let l = s[x..y]
+    let p = atrium.md.indent(l)
+    let quote: u64 = p.at
+    while quote < l.len() && l[quote] == '>' {
+        quote += 1
+        if quote < l.len() && l[quote] == ' ' { quote += 1 }
+    }
+    let lead = quote
+    while lead < l.len() && (l[lead] == ' ' || l[lead] == '\t') { lead += 1 }
+    if atrium.md.marker_at(l, lead) is .Some(m) {
+        let body = bare(l, lead)
+        if a < x + m.end { return .None }
+        if m.body >= l.len() && m.end >= l.len() { return .None }
+        if atrium.txt.trimmed(l[body..l.len()]).is_empty() {
+            // An empty nested item steps out one level; an empty top one leaves the list.
+            let start = if quote == p.at { 0 } else { quote }
+            let cut = if lead > start { if l[start] == '\t' { 1 } else { std.num.min(lead - start, 4) } } else { 0 }
+            if cut > 0 { return .Some(Change { from: x + start, to: x + start + cut, put: "", a: a - cut, b: a - cut }) }
+            return .Some(Change { from: x + start, to: y, put: "", a: x + start, b: x + start })
+        }
+        let next = atrium.txt.lossy(l[0..lead])
+        if m.ordered { next.push("${m.num + 1}${atrium.txt.lossy([m.ch])} ") } else { next.push("${atrium.txt.lossy([m.ch])} ") }
+        if atrium.md.task_at(l, m.body) is .Some(_) { next.push("[ ] ") }
+        let at = a + 1 + next.len()
+        return .Some(Change { from: a, to: a, put: "\n$next", a: at, b: at })
+    }
+    if quote > p.at {
+        if atrium.txt.trimmed(l[quote..l.len()]).is_empty() && !atrium.txt.starts(l, quote, b"[!") {
+            return .Some(Change { from: x, to: y, put: "", a: x, b: x })
+        }
+        if a < x + quote { return .None }
+        let next = atrium.txt.lossy(l[0..quote])
+        let at = a + 1 + next.len()
+        return .Some(Change { from: a, to: a, put: "\n$next", a: at, b: at })
+    }
+    .None
+}
+
+/// Backspace right after a marker removes the marker (or one level of indent) in one go.
+priv fn erase(text: str, a: u64, b: u64) -> Option<Change> {
+    if a != b || a == 0 { return .None }
+    let s: [u8] = text
+    let x = a
+    while x > 0 && s[x - 1] != '\n' { x -= 1 }
+    let y = atrium.txt.find(s, a, s.len(), '\n')
+    let l = s[x..y]
+    let p = atrium.md.indent(l)
+    let h = atrium.md.heading_at(l, p.at)
+    if h > 0 && a > x + h && atrium.txt.trimmed(l[p.at + h..a - x]).is_empty() {
+        return .Some(Change { from: x, to: a, put: "", a: x, b: x })
+    }
+    if atrium.md.marker_at(l, p.at) is .Some(_) {
+        let body = bare(l, p.at)
+        if a != x + body || a == x { return .None }
+        if p.at > 0 {
+            let cut: u64 = if l[0] == '\t' { 1 } else { std.num.min(p.at, 4) }
+            return .Some(Change { from: x, to: x + cut, put: "", a: a - cut, b: a - cut })
+        }
+        return .Some(Change { from: x, to: a, put: "", a: x, b: x })
+    }
+    .None
+}
+
+priv fn block(text: str, a: u64, b: u64, put: str, cur: u64) -> Change {
+    let s: [u8] = text
+    let y = atrium.txt.find(s, b, s.len(), '\n')
+    let x = a
+    while x > 0 && s[x - 1] != '\n' { x -= 1 }
+    let blank = atrium.txt.trimmed(s[x..y]).is_empty()
+    if blank {
+        let pre = if x >= 2 && s[x - 2] != '\n' { "\n" } else { "" }
+        let at = x + pre.len() + cur
+        return Change { from: x, to: y, put: "$pre$put", a: at, b: at }
+    }
+    let at = y + 2 + cur
+    Change { from: y, to: y, put: "\n\n$put", a: at, b: at }
+}
+
+priv fn fence(text: str, a: u64, b: u64, l: str, r: str) -> Change {
+    let sel = text[a..b].clone()
+    let s: [u8] = text
+    let nl = if a > 0 && s[a - 1] != '\n' { "\n" } else { "" }
+    let at = a + nl.len() + l.len()
+    let end = if b < s.len() && s[b] == '\n' { "" } else { "\n" }
+    let cur = if l == "```" { at } else { at + 1 }
+    Change { from: a, to: b, put: "$nl$l\n$sel\n$r$end", a: cur, b: cur }
+}
+
+priv fn footnote(text: str, a: u64, b: u64) -> Change {
+    let n: u64 = 1
+    while text.contains("[^$n]") { n += 1 }
+    let tail = text[b..text.len()].clone()
+    let sep = if text.ends_with("\n") { "\n" } else { "\n\n" }
+    let put = "[^$n]$tail$sep[^$n]: "
+    let at = a + put.len()
+    Change { from: b, to: text.len(), put, a: at + (b - a), b: at + (b - a) }
+}
+
+/// Applies a change the way the editor will.
+pub fn apply(text: str, c: Change) -> str { "${text[0..c.from]}${c.put}${text[c.to..text.len()]}" }
+
+fn go(cmd: str, arg: str, t: str) -> str {
+    // `|` marks the selection's ends in and out.
+    let a = std.text.find(t, "|") ?? 0
+    let clean = "${t[0..a]}${t[a + 1..t.len()]}"
+    let b = std.text.find_from(clean, "|", a) catch { NotFound { .. } => a }
+    if clean.contains("|") { clean = "${clean[0..b]}${clean[b + 1..clean.len()]}" }
+    let .Some(c) = run(cmd, arg, clean, a, b) else { return "none" }
+    let o = apply(clean, c)
+    if c.a == c.b { "${o[0..c.a]}|${o[c.a..o.len()]}" } else { "${o[0..c.a]}|${o[c.a..c.b]}|${o[c.b..o.len()]}" }
+}
+
+test "wrapping toggles" {
+    assert go("bold", "", "a |word| b") == "a **|word|** b" && go("bold", "", "a **|word|** b") == "a |word| b"
+    assert go("bold", "", "a wo|rd b") == "a **wo|rd** b" && go("italic", "", "**|x|**") == "***|x|***"
+    assert go("bold", "", "|**x**|") == "|x|" && go("mark", "", "|x |y") == "==|x|== y"
+    assert go("code", "", "|") == "`|`" && go("link", "", "see |this|") == "see [this](|)" && go("wiki", "", "|A|") == "[[|A|]]"
+}
+
+test "line prefixes toggle and convert" {
+    assert go("bullet", "", "a|b") == "- a|b" && go("bullet", "", "- a|b") == "a|b" && go("task", "", "- a|b") == "- [ ] a|b"
+    assert go("heading", "2", "# a|b") == "## a|b" && go("heading", "2", "## a|b") == "a|b" && go("heading", "0", "### a|") == "a|"
+    assert go("number", "", "|a\n\nb|") == "1. |a\n\n2. b|" && go("quote", "", "|a\nb|") == "> |a\n> b|" && go("quote", "", "> |a\n> b|") == "|a\nb|"
+    assert go("indent", "", "- a|") == "\t- a|" && go("outdent", "", "\t- a|") == "- a|" && go("outdent", "", "a|") == "a|"
+}
+
+test "enter continues lists and quotes" {
+    assert go("enter", "", "- a|") == "- a\n- |" && go("enter", "", "9. a|") == "9. a\n10. |" && go("enter", "", "- [x] a|") == "- [x] a\n- [ ] |"
+    assert go("enter", "", "- a\n- |") == "- a\n|" && go("enter", "", "- a\n\t- |") == "- a\n- |" && go("enter", "", "> a|") == "> a\n> |"
+    assert go("enter", "", "plain|") == "none" && go("enter", "", "> - x|") == "> - x\n> - |"
+}
+
+test "backspace eats a marker whole" {
+    assert go("erase", "", "- |a") == "|a" && go("erase", "", "- [ ] |a") == "|a" && go("erase", "", "\t- |a") == "- |a"
+    assert go("erase", "", "## |a") == "|a" && go("erase", "", "- a|") == "none"
+}
+
+test "boxes tick by line" {
+    assert go("tick", "1", "x\n- [ ] a|") == "x\n- [x] a|" && go("tick", "0", "> 1. [x] a|") == "> 1. [ ] a|" && go("tick", "0", "x|") == "none"
+}
+
+test "inserted blocks" {
+    assert go("fence", "", "|x|") == "```|\nx\n```\n" && go("callout", "tip", "|") == "> [!tip] |\n> \n"
+    assert go("footnote", "", "a| b") == "a[^1] b\n\n[^1]: |"
+}
+
+test "no command traps on scrambled text" {
+    let cmds: [str; 24] = ["bold", "italic", "strike", "code", "math", "wiki", "link", "bullet", "number", "task", "quote", "indent", "outdent", "tick", "enter", "erase", "rule", "fence", "formula", "table", "callout", "footnote", "mark", "heading"]
+    let alpha: [str; 14] = ["a", " ", "\n", "#", "*", "- ", "[ ] ", "> ", "\t", "é", "1. ", "`", "[[", "~~"]
+    let x: u64 = 777172645463325252
+    for n in 0..4000 {
+        let s: str = ""
+        for _ in 0..atrium.txt.roll(mut x, 24) { s.push(alpha[atrium.txt.roll(mut x, 14)]) }
+        let a = std.text.floor_char_boundary(s, atrium.txt.roll(mut x, s.len() + 1))
+        let b = std.text.floor_char_boundary(s, atrium.txt.roll(mut x, s.len() + 1))
+        if run(cmds[n % 24], "2", s, a, b) is .Some(c) {
+            let o = apply(s, c)
+            assert c.a <= c.b && c.b <= o.len() && o.is_char_boundary(c.a) && o.is_char_boundary(c.b)
+        }
+    }
+}

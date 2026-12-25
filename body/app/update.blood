@@ -1,0 +1,639 @@
+/// One message in, one changed state out.
+namespace atrium.app
+
+pub fn set_pref(mut a: App, k: str, v: str) {
+    a.prefs.insert(k.clone(), v.clone())
+    if k == "sort" { a.rows_rev = 0 }
+    if k == "keys" { push_keys(mut a) }
+    fx(mut a, "prefs", [map_json(a.prefs)])
+    fx(mut a, "look", [])
+}
+
+pub fn set_conf(mut a: App, k: str, v: str) {
+    a.conf.insert(k.clone(), v.clone())
+    fx(mut a, "config", ["vitals", map_json(a.conf)])
+    if k == "hand_fold" { fx(mut a, "look", []) }
+    if k == "hand_stems" { fx(mut a, "hand-list", [v.clone()]) }
+}
+
+/// `val` is what the control held when the message was sent: a text box's text, a key's name.
+pub fn on(mut a: App, move m: Msg, val: str) {
+    match m {
+        .Nothing => (),
+        .Pick(kind) => fx(mut a, "pick", [kind.clone()]),
+        .OpenCorpus(p) => { save_all(mut a); fx(mut a, "open", [p.clone()]) },
+        .Forget(p) => { let gone = p.clone(); a.recents.retain { r => r.path != gone }; fx(mut a, "forget", [p.clone()]) },
+        .Leave => { save_all(mut a); fx(mut a, "leave", []); a.modal = .None; a.menu = .None },
+        .Left(t) => if a.left && a.left_tab == t { a.left = false; remember(mut a) } else { left(mut a, t); if t == "assay" { fx(mut a, "focus", ["assay"]) } },
+        .Right(t) => right(mut a, t),
+        .HideLeft => { a.left = false; remember(mut a) },
+        .HideRight => { a.right = false; remember(mut a) },
+        .Dismiss => dismiss(mut a),
+        .Open { path, how } => { a.pal = .None; open(mut a, path, how) },
+        .OpenAt { path, line } => { open(mut a, path, HERE); go_line(mut a, path, line) },
+        .Fold(p) => { if a.open_dirs.remove(p) is .None { a.open_dirs.insert(p.clone(), true) }; a.rows_rev = 0; remember(mut a) },
+        .FoldAll => { a.open_dirs.clear(); a.rows_rev = 0; a.menu = .None },
+        .SortTree(s) => { a.menu = .None; set_pref(mut a, "sort", s) },
+        .NewCell(d) => { a.menu = .None; if !d.is_empty() { a.open_dirs.insert(d.clone(), true) }; new_cell(mut a, d, HERE) },
+        .NewVessel(d) => { a.menu = .None; new_vessel(mut a, d) },
+        .NewDish(d) => { a.menu = .None; new_dish(mut a, d, HERE) },
+        .MenuFile(p) => file_menu(mut a, p, val),
+        .MenuDir(p) => dir_menu(mut a, p, val),
+        .MenuTab { g, i } => tab_menu(mut a, g, i, val),
+        .MenuSort => sort_menu(mut a, val),
+        .Rename(p) => { a.menu = .None; a.renaming = p.clone(); a.left = true; a.left_tab = "tree"; fx(mut a, "focus", ["rename"]) },
+        .Renamed(p) => renamed(mut a, p, val),
+        .CancelRename => a.renaming = "",
+        .Delete(p) => { a.menu = .None; discard(mut a, p) },
+        .DeleteDir(p) => {
+            a.menu = .None
+            let n: u64 = 0
+            for f in a.ix.files { if f.alive && f.path.starts_with("$p/") { n += 1 } }
+            if n == 0 { discard(mut a, p) } else {
+                a.modal = .Some(.Ask { title: "Delete ${atrium.txt.base(p)}?", text: "It holds ${atrium.txt.plural(n, "file", "files")}. They go ${if pref(a, "trash") == "spleen" { if is_plain(a) { "to the trash, where you can bring them back" } else { "to the Spleen, where you can bring them back" } } else { "to the Recycle Bin" }}.", yes: "Delete vessel", msg: .Discard(p.clone()), danger: true })
+            }
+        },
+        .Discard(p) => { a.modal = .None; discard(mut a, p) },
+        .Duplicate(p) => { a.menu = .None; duplicate(mut a, p) },
+        .MoveTo(p) => { a.menu = .None; palette(mut a, .Folder(p.clone())) },
+        .MoveInto { path, dir } => { a.pal = .None; move_path(mut a, path, atrium.txt.join(dir, atrium.txt.base(path))) },
+        .DropOn(d) => if !val.is_empty() && atrium.txt.dir(val) != d && val != d { move_path(mut a, val, atrium.txt.join(d, atrium.txt.base(val))) },
+        .CopyFile(p) => { a.menu = .None; save(mut a, p); fx(mut a, "clipfile", [p.clone()]) },
+        .CopyPath(p) => {
+            let m = a.menu.clone()
+            let at = if m is .Some(q) { "${q.x},${q.y}" } else { val.clone() }
+            menu(mut a, at, "Copy path", [it("From the top of the corpus", "body", .CopyText(p.clone())), it("The whole path", "folder", .CopyFull(p.clone()))])
+        },
+        .CopyFull(p) => { a.menu = .None; fx(mut a, "copy", ["${a.root}/$p".replace("/", "\\")]); drip(mut a, "Copied.", false) },
+        .OpenOut(p) => { a.menu = .None; save(mut a, p); fx(mut a, "outside", [p.clone()]) },
+        .ShowInTree(p) => { a.menu = .None; a.left = true; a.left_tab = "tree"; if a.narrow { a.right = false }; unfold(mut a, p); remember(mut a) },
+        .Pulse(p) => { a.menu = .None; pulse(mut a, p) },
+        .Reveal(p) => { a.menu = .None; fx(mut a, "show", [p.clone()]) },
+        .CopyLink(p) => {
+            a.menu = .None
+            if atrium.index.find(a.ix, p) is .Some(i) { fx(mut a, "copy", ["[[${atrium.index.link_text(a.ix, i, "")}]]"]); drip(mut a, "Link copied.", false) }
+        },
+        .CopyText(t) => { a.menu = .None; fx(mut a, "copy", [t.clone()]); drip(mut a, "Copied.", false) },
+        .ShowTab { g, i } => if g < a.groups.len() && i < a.groups[g].tabs.len() { a.active = g; a.groups[g].at = i; arrived(mut a) },
+        .CloseTab { g, i } => { a.menu = .None; save_all(mut a); drop_tab(mut a, g, i); tidy(mut a) },
+        .CloseOthers { g, i } => {
+            a.menu = .None
+            if g < a.groups.len() && i < a.groups[g].tabs.len() {
+                let id = a.groups[g].tabs[i].id
+                keep_tabs(mut a.groups[g].tabs, id)
+                a.groups[g].at = a.groups[g].tabs.find_index { t => t.id == id } ?? 0
+                remember(mut a)
+            }
+        },
+        .PinTab { g, i } => { a.menu = .None; if g < a.groups.len() && i < a.groups[g].tabs.len() { a.groups[g].tabs[i].pinned = !a.groups[g].tabs[i].pinned; remember(mut a) } },
+        .NewTab(g) => {
+            if g < a.groups.len() { a.active = g }
+            let t = blank_tab(mut a)
+            a.groups[a.active].tabs.push(move t)
+            a.groups[a.active].at = a.groups[a.active].tabs.len() - 1
+        },
+        .MoveTab { id, to, at } => { a.menu = .None; move_tab(mut a, id, to, at) },
+        .SplitTab { id, to, side } => { a.menu = .None; split_tab(mut a, id, to, side) },
+        .OpenAmong { path, to, at } => {
+            if a.groups.find_index({ q => q.id == to }) is .Some(g) {
+                a.active = g
+                open(mut a, path, TAB)
+                if tab_of(a) is .Some(t) { let id = t.id; move_tab(mut a, id, to, at) }
+            }
+        },
+        .OpenBeside { path, to, side } => {
+            if a.groups.find_index({ q => q.id == to }) is .Some(g) { if atrium.index.find(a.ix, path) is .Some(_) { a.active = g; if beside(mut a, to, side) { open(mut a, path, HERE) } } }
+        },
+        .SplitCopy { g, i, side } => {
+            a.menu = .None
+            if g < a.groups.len() && i < a.groups[g].tabs.len() {
+                let (at, mode, to) = (a.groups[g].tabs[i].at.clone(), a.groups[g].tabs[i].mode, a.groups[g].id)
+                if beside(mut a, to, side) { let k = a.active; a.groups[k].tabs[0].at = at; a.groups[k].tabs[0].mode = mode; arrived(mut a) }
+            }
+        },
+        .Split => run(mut a, "split"),
+        .Back => travel(mut a, true),
+        .Fore => travel(mut a, false),
+        .SetMode(k) => {
+            let g = a.active
+            let i = a.groups[g].at
+            if i < a.groups[g].tabs.len() { a.groups[g].tabs[i].mode = k; remember(mut a) }
+        },
+        .FlipRead => {
+            let read = tab_of(a) is .Some(t) && t.mode is .Read
+            on(mut a, .SetMode(if read { .Live } else { .Read }), "")
+        },
+        .Reflex => palette(mut a, .Reflex),
+        .Finder => palette(mut a, .Finder),
+        .PalType => { if a.pal is .Some(p) { a.pal = .Some(Palette { q: val.clone(), at: 0, ..p.clone() }) }; refill(mut a) },
+        .PalPick(i) => pick(mut a, i, val == "shift", val == "mod"),
+        .Do(id) => { a.menu = .None; a.pal = .None; do_it(mut a, id, val) },
+        .AssayType => { a.assay = val.clone(); fx(mut a, "timer", ["160", "assay"]) },
+        .AssayFor(q) => { a.pal = .None; a.assay = q.clone(); a.folded.clear(); left(mut a, "assay"); assay(mut a); fx(mut a, "value", ["assay", q.clone()]) },
+        .AssayFold(p) => if a.folded.remove(p) is .None { a.folded.insert(p.clone(), true) },
+        .AssayClear => { a.assay = ""; a.found = []; a.found_bad = ""; fx(mut a, "value", ["assay", ""]); fx(mut a, "focus", ["assay"]) },
+        .MarkerType => a.marker_q = val.clone(),
+        .MoreLinks => a.more_links = !a.more_links,
+        .LinkMention { file, line, name } => link_mention(mut a, file, line, name),
+        .Prop { path, key, kind, i } => prop_edit(mut a, path, key, kind, i, val),
+        .PropKind { path, key } => kind_menu(mut a, path, key, val),
+        .PropAs { path, key, kind } => prop_as(mut a, path, key, kind),
+        .PropDrop { path, key } => { a.menu = .None; prop_put(mut a, path, key, .Text, [], true) },
+        .PropAdd(p) => prop_add(mut a, p, val),
+        .PropPart { path, key, i } => prop_part(mut a, path, key, i),
+        .PropMore { path, key } => prop_more(mut a, path, key, val),
+        .Daily => daily(mut a, clock(a)),
+        .DrawOn(d) => { let (y, mo, da) = atrium.clock.civil(d); daily(mut a, atrium.clock.on(clock(a), y, mo, da)) },
+        .Month(d) => a.month = if d == 0 { 0 } else { a.month + d },
+        .Stem(p) => stem(mut a, p),
+        .Edit { cmd, arg } => fx(mut a, "edit", [cmd.clone(), arg.clone()]),
+        .CircOpt(k) => {
+            match k { "markers" => a.circ_opts.markers = !a.circ_opts.markers, "files" => a.circ_opts.files = !a.circ_opts.files, "lost" => a.circ_opts.lost = !a.circ_opts.lost, "lone" => a.circ_opts.lone = !a.circ_opts.lone, _ => a.circ_opts.flow = !a.circ_opts.flow }
+            if k != "flow" { a.circ.rev = 0 }
+        },
+        .CircType => { a.circ_q = val.clone(); fx(mut a, "timer", ["260", "circ"]) },
+        .CircFit => a.circ.fitted = false,
+        .CircPanel => a.circ_panel = !a.circ_panel,
+        .CapsDepth(d) => { a.caps_depth = std.num.clamp(d, 1, 4); a.caps_of = "" },
+        .Dish(c) => dish_do(mut a, c),
+        .DishText(id) => dish_text(mut a, id, val),
+        .DishInk(c) => { if dish_here(a) is .Some(k) { atrium.board.paint(mut a.boards[k], c); dish_changed(mut a, k) } },
+        .Pdf(c) => pdf_do(mut a, c, val),
+        .Present(p) => { a.menu = .None; present(mut a, p) },
+        .Show(c) => { a.menu = .None; fx(mut a, "show-do", [c.clone()]) },
+        .Vitals(t) => { a.modal = .Some(.Vitals(t.clone())); if t == "pros" { fx(mut a, "hand-list", [conf(a, "hand_stems")]) } },
+        .Set { key, val: v } => set_pref(mut a, key, v),
+        .SetType(k) => set_pref(mut a, k, val),
+        .Conf(k) => set_conf(mut a, k, val.trim()),
+        .ConfSet { key, val: v } => set_conf(mut a, key, v),
+        // These are carried out by the layer that knows the talks.
+        .Ai { .. } => (),
+        .HandPage(p) => { a.menu = .None; hand_page(mut a, p) },
+        .HandGo => hand_go(mut a),
+        .HandSet { key, val: v } => hand_set(mut a, key, v),
+        .HandType(k) => hand_set(mut a, k, val),
+        .HandTo { what, path } => { a.pal = .None; hand_to(mut a, what, path) },
+        .HandFav(n) => set_conf(mut a, "hand_fav", n),
+        .HandDrop(n) => { if conf(a, "hand_fav") == n { set_conf(mut a, "hand_fav", "blank.pdf") }; fx(mut a, "hand-drop", [n.clone(), conf(a, "hand_stems")]) },
+        .Bind(id) => { a.binding = id.clone(); fx(mut a, "bind", [id.clone()]) },
+        .Unbind(id) => { a.keys.insert(id.clone(), ""); keys_saved(mut a) },
+        .Preset(k) => { a.keys.clear(); set_pref(mut a, "keys", k); keys_saved(mut a) },
+        .Revive(p) => fx(mut a, "revive", [p.clone()]),
+        .AskEmpty => a.modal = .Some(.Ask { title: say(a, "Empty the Spleen?"), text: "${atrium.txt.plural(a.trash.len(), "file", "files")} will be gone for good.", yes: "Empty the Spleen", msg: .EmptySpleen, danger: true }),
+        .EmptySpleen => { a.modal = .None; a.trash = []; fx(mut a, "empty", []) },
+        .Bank(p) => { a.menu = .None; save_all(mut a); a.modal = .Some(.Bank { path: p.clone(), stamps: [], at: "", text: "" }); fx(mut a, "bank", [p.clone()]) },
+        .BankShow(s) => if a.modal is .Some(.Bank { path, .. }) { fx(mut a, "bankread", [path.clone(), s.clone()]) },
+        .BankBack => if a.modal is .Some(.Bank { path, text, at, .. }) {
+            if !at.is_empty() {
+                let p = path.clone()
+                let t = text.clone()
+                a.modal = .None
+                rewrite(mut a, p, move t)
+                drip(mut a, say(a, "The earlier version is back. The one it replaced is in the Blood bank too."), false)
+            }
+        },
+        .Tourniquet => run(mut a, "tourniquet"),
+        .Url(u) => { a.menu = .None; fx(mut a, "url", [u.clone()]) },
+        .DripGone(id) => a.drips.retain { d => d.id != id },
+        .DripAct(id) => {
+            let act: Option<Msg> = .None
+            for d in a.drips { if d.id == id { act = d.act.clone() } }
+            a.drips.retain { d => d.id != id }
+            if act is .Some(x) { on(mut a, x.clone(), "") }
+        },
+        .Window(w) => fx(mut a, "window", [w.clone()]),
+        .Print => run(mut a, "print"),
+        .Save => run(mut a, "save"),
+    }
+}
+
+/// Commands that carry a value after a colon, then the plain ones.
+priv fn do_it(mut a: App, id: str, val: str) {
+    if id.starts_with("make:") { make(mut a, id[5..id.len()].clone()); return }
+    if id.starts_with("outside:") { fx(mut a, "outside", [id[8..id.len()].clone()]); return }
+    if id.starts_with("title:") {
+        let p = id[6..id.len()].clone()
+        a.renaming = p.clone()
+        renamed(mut a, p, val)
+        // A refused name leaves the box showing what the file is really called.
+        fx(mut a, "names", [])
+        return
+    }
+    if id == "title-done" { fx(mut a, "focus", ["editor"]); return }
+    if id == "papers" { fx(mut a, "hand-show", [conf(a, "hand_stems")]); return }
+    // The form stays open behind the palette.
+    if id == "hand-dir" { palette(mut a, .HandDir("form")); return }
+    if id == "hand-pick" { palette(mut a, .HandPdf); return }
+    if id.starts_with("go:") {
+        let x = id[3..id.len()].clone()
+        follow(mut a, x, "", HERE)
+        return
+    }
+    run(mut a, id)
+}
+
+priv fn keep_tabs(mut v: Vec<Tab>, id: u64) { v.retain { t => t.id == id || t.pinned } }
+
+/// Escape and taps outside: the topmost thing closes first.
+pub fn dismiss(mut a: App) {
+    if a.menu is .Some(_) { a.menu = .None; return }
+    if a.pal is .Some(_) { a.pal = .None; fx(mut a, "focus", ["editor"]); return }
+    if !a.binding.is_empty() { a.binding = ""; return }
+    if a.modal is .Some(_) { a.modal = .None; return }
+    if !a.renaming.is_empty() { a.renaming = ""; return }
+    if a.narrow && (a.left || a.right) { a.left = false; a.right = false; return }
+    if a.focus { a.focus = false; fx(mut a, "window", ["unfull"]); return }
+    if dish_here(a) is .Some(k) { a.boards[k].picked = []; a.boards[k].editing = "" }
+}
+
+priv fn travel(mut a: App, back: bool) {
+    let g = a.active
+    let i = a.groups[g].at
+    if i >= a.groups[g].tabs.len() { return }
+    loop {
+        let n = if back { a.groups[g].tabs[i].back.len() } else { a.groups[g].tabs[i].fore.len() }
+        if n == 0 { return }
+        let to = if back { a.groups[g].tabs[i].back[n - 1].clone() } else { a.groups[g].tabs[i].fore[n - 1].clone() }
+        if back { a.groups[g].tabs[i].back.truncate(n - 1) } else { a.groups[g].tabs[i].fore.truncate(n - 1) }
+        if to is .File(p) { if atrium.index.find(a.ix, p) is .None { continue } }
+        let was = std.mem.replace(mut a.groups[g].tabs[i].at, move to)
+        if back { a.groups[g].tabs[i].fore.push(was) } else { a.groups[g].tabs[i].back.push(was) }
+        arrived(mut a)
+        return
+    }
+}
+
+priv fn renamed(mut a: App, p: str, val: str) {
+    if a.renaming != p { return }
+    a.renaming = ""
+    let t = val.trim()
+    let e = ext_of(p)
+    let shown = e == "md" || e == "canvas"
+    let old = if shown { atrium.txt.stem(p) } else { atrium.txt.base(p) }
+    if t == old || t.is_empty() { return }
+    let bad = bad_name(t)
+    if !bad.is_empty() { drip(mut a, bad, true); return }
+    let name = if shown && !is_dir(a, p) { "$t.$e" } else { t }
+    move_path(mut a, p, atrium.txt.join(atrium.txt.dir(p), name))
+}
+
+priv fn make(mut a: App, name: str) {
+    let h = here(a)
+    let t = clean_path(name)
+    if t.is_empty() { drip(mut a, "That can't be a name. Use letters or digits.", true); return }
+    follow(mut a, t, h, HERE)
+}
+
+priv fn pick(mut a: App, i: u64, make_it: bool, aside: bool) {
+    let .Some(p) = a.pal else { return }
+    let q = p.q.trim()
+    if make_it && p.kind is .Finder && !q.is_empty() { a.pal = .None; make(mut a, q); return }
+    if i >= p.list.len() { return }
+    let m = p.list[i].msg.clone()
+    a.pal = .None
+    if m is .Open { path, .. } { open(mut a, path, if aside { TAB } else { HERE }); fx(mut a, "focus", ["editor"]); return }
+    on(mut a, move m, "")
+}
+
+/// Keys the palette itself wants.
+pub fn pal_key(mut a: App, k: str) {
+    let .Some(p) = a.pal else { return }
+    let n = p.list.len()
+    let at = p.at
+    match k {
+        "up" => at = if at > 0 { at - 1 } else if n > 0 { n - 1 } else { 0 },
+        "down" => at = if at + 1 < n { at + 1 } else { 0 },
+        "enter" => { pick(mut a, at, false, false); return },
+        "make" => { pick(mut a, at, true, false); return },
+        "aside" => { pick(mut a, at, false, true); return },
+        _ => return,
+    }
+    a.pal = .Some(Palette { at, ..p.clone() })
+    fx(mut a, "into", ["pal-$at"])
+}
+
+pub fn assay(mut a: App) {
+    let q = atrium.search.parse(a.assay)
+    a.found_bad = q.bad.clone()
+    let f = atrium.search.run(a.ix, q, 1000)
+    let ix: view atrium.index.Index = a.ix
+    f.sort_by { x, y => cmp_f(ix.files[y.file].mtime, ix.files[x.file].mtime) }
+    a.found = f
+}
+
+pub fn cmp_f(x: f64, y: f64) -> Ordering { if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+
+// ── Menus ───────────────────────────────────────────────────────────────────────────────────
+
+priv fn it(label: str, icon: str, move msg: Msg) -> Item { Item { label: label.clone(), icon: icon.clone(), msg } }
+priv fn bar(move i: Item) -> Item { i.line = true; i }
+priv fn red(move i: Item) -> Item { i.danger = true; i }
+
+priv fn menu(mut a: App, at: str, title: str, move items: Vec<Item>) {
+    let c = std.text.find(at, ",") ?? 0
+    let x = std.num.parse_f64(at[0..c].clone()) ?? 100.0
+    let y = std.num.parse_f64(if c > 0 { at[c + 1..at.len()].clone() } else { "100" }) ?? 100.0
+    a.menu = .Some(Menu { x, y, title: title.clone(), items })
+}
+
+priv fn file_menu(mut a: App, p: str, at: str) {
+    let marked = a.pulses.contains(p)
+    let e = ext_of(p)
+    let v: Vec<Item> = [
+        it("Open in a new tab", "file-plus", .Open { path: p.clone(), how: TAB }),
+        it("Open in a second column", "split", .Open { path: p.clone(), how: SIDE }),
+        bar(it("Copy link", "link", .CopyLink(p.clone()))),
+        bar(it("Copy", "copy", .CopyFile(p.clone()))),
+        it("Duplicate", "plus", .Duplicate(p.clone())),
+        bar(it("Rename…", "rename", .Rename(p.clone()))),
+        it("Move to…", "move", .MoveTo(p.clone())),
+        it(if marked { "Remove pulse point" } else { "Add pulse point" }, "pulse", .Pulse(p.clone())),
+    ]
+    if e == "md" || e == "canvas" { v.push(it("Earlier versions", "bank", .Bank(p.clone()))) }
+    if e == "pdf" && hand_on(a) { v.push(it("Add a page", "leaf-plus", .HandPage(p.clone()))) }
+    // Printing takes the page that is open, so it is offered only for that one.
+    if atrium.md.paged(e) { v.push(it("Present on the whole screen", "present", .Present(p.clone()))) }
+    if (e == "md" || atrium.md.paged(e)) && tab_of(a) is .Some(t) && t.at is .File(q) && q == p { v.push(it("Print or save as PDF", "print", .Do("print"))) }
+    v.push(bar(it("Copy path…", "clip", .CopyPath(p.clone()))))
+    v.push(it("Show in the tree", "show", .ShowInTree(p.clone())))
+    v.push(bar(it("Open in default app", "out", .OpenOut(p.clone()))))
+    v.push(it("Show in Explorer", "reveal", .Reveal(p.clone())))
+    v.push(red(bar(it("Delete", "trash", .Delete(p.clone())))))
+    menu(mut a, at, atrium.txt.base(p), move v)
+}
+
+priv fn dir_menu(mut a: App, p: str, at: str) {
+    let v: Vec<Item> = [
+        it("New cell here", "cell-plus", .NewCell(p.clone())),
+        it("New vessel here", "vessel-plus", .NewVessel(p.clone())),
+        it("New Petri dish here", "dish", .NewDish(p.clone())),
+    ]
+    if !p.is_empty() {
+        v.push(bar(it("Rename", "rename", .Rename(p.clone()))))
+        v.push(it("Move to…", "move", .MoveTo(p.clone())))
+        v.push(it("Search in this vessel", "search", .AssayFor("path:\"$p/\" ")))
+        v.push(bar(it("Copy path…", "clip", .CopyPath(p.clone()))))
+    }
+    v.push(it("Show in Explorer", "reveal", .Reveal(p.clone())))
+    if !p.is_empty() { v.push(red(bar(it("Delete", "trash", .DeleteDir(p.clone()))))) }
+    menu(mut a, at, if p.is_empty() { a.name.clone() } else { atrium.txt.base(p) }, move v)
+}
+
+priv fn tab_menu(mut a: App, g: u64, i: u64, at: str) {
+    if g >= a.groups.len() || i >= a.groups[g].tabs.len() { return }
+    let pinned = a.groups[g].tabs[i].pinned
+    let v: Vec<Item> = [
+        it("Close", "x", .CloseTab { g, i }),
+        it("Close the others", "x", .CloseOthers { g, i }),
+        it(if pinned { "Unpin" } else { "Pin" }, "pin", .PinTab { g, i }),
+    ]
+    let t: str = "Tab"
+    if a.groups[g].tabs[i].at is .File(p) {
+        t = atrium.txt.base(p)
+        v.push(bar(it("Split to the right", "split", .SplitCopy { g, i, side: RIGHT })))
+        v.push(it("Split downwards", "split-down", .SplitCopy { g, i, side: DOWN }))
+        v.push(bar(it("Copy link", "link", .CopyLink(p.clone()))))
+        v.push(it("Copy", "copy", .CopyFile(p.clone())))
+        v.push(bar(it("Rename…", "rename", .Rename(p.clone()))))
+        v.push(it("Move to…", "move", .MoveTo(p.clone())))
+        v.push(bar(it("Copy path…", "clip", .CopyPath(p.clone()))))
+        v.push(it("Show in the tree", "show", .ShowInTree(p.clone())))
+        v.push(bar(it("Open in default app", "out", .OpenOut(p.clone()))))
+        v.push(it("Show in Explorer", "reveal", .Reveal(p.clone())))
+    } else {
+        v.push(bar(it("Split to the right", "split", .SplitCopy { g, i, side: RIGHT })))
+        v.push(it("Split downwards", "split-down", .SplitCopy { g, i, side: DOWN }))
+    }
+    menu(mut a, at, t, move v)
+}
+
+priv fn sort_menu(mut a: App, at: str) {
+    let s = pref(a, "sort")
+    let v: Vec<Item> = []
+    for o in SORTS { v.push(Item { label: o.1.clone(), icon: "", msg: .SortTree(o.0.clone()), on: s == o.0 }) }
+    v.push(bar(it("Fold every vessel", "fold", .FoldAll)))
+    menu(mut a, at, "Sort by", move v)
+}
+
+priv const SORTS: [(str, str); 6] = [("name", "Name, A to Z"), ("name-", "Name, Z to A"), ("new", "Last edited first"), ("old", "First edited first"), ("made", "Newest first"), ("made-", "Oldest first")]
+
+/// Menu entries for a link or picture under the pointer.
+pub fn link_menu(mut a: App, to: str, from: str, at: str) {
+    if to.contains("://") || to.starts_with("mailto:") {
+        menu(mut a, at, to, [it("Open in the browser", "link", .Url(to.clone())), it("Copy address", "copy", .CopyText(to.clone()))])
+        return
+    }
+    let h = std.text.find(to, "#") ?? to.len()
+    if atrium.index.resolve(a.ix, to[0..h].clone(), from) is .Some(i) { let p = a.ix.files[i].path.clone(); file_menu(mut a, p, at) }
+}
+
+// ── Properties ──────────────────────────────────────────────────────────────────────────────
+
+pub const KINDS: [(str, str, str); 6] = [("text", "Text", "text"), ("list", "List", "bullet"), ("check", "Checkbox", "task"), ("number", "Number", "number"), ("date", "Date", "date"), ("time", "Date and time", "clock")]
+
+pub fn kind_code(k: atrium.scan.Kind) -> u8 { match k { .Text => 0, .List => 1, .Check => 2, .Number => 3, .Date => 4, .DateTime => 5 } }
+pub fn kind_from(c: u8) -> atrium.scan.Kind { match c { 1 => .List, 2 => .Check, 3 => .Number, 4 => .Date, 5 => .DateTime, _ => .Text } }
+
+pub fn prop_put(mut a: App, p: str, key: str, kind: atrium.scan.Kind, vals: Vec<str>, drop: bool) {
+    let .Some(i) = atrium.index.find(a.ix, p) else { return }
+    let t = atrium.scan.set_prop(a.ix.files[i].text, key, kind, vals, drop)
+    if t != a.ix.files[i].text { rewrite(mut a, p, move t) }
+}
+
+priv fn prop_now(a: App, p: str, key: str) -> Option<atrium.scan.Prop> {
+    let .Some(i) = atrium.index.find(a.ix, p) else { return .None }
+    for x in a.ix.files[i].meta.props { if x.key == key { return .Some(x.clone()) } }
+    .None
+}
+
+priv fn prop_edit(mut a: App, p: str, key: str, kind: u8, i: u64, val: str) {
+    let .Some(x) = prop_now(a, p, key) else { return }
+    let v = x.vals.clone()
+    if kind == 1 { if i < v.len() { if val.trim().is_empty() { let _ = v.remove(i) catch { NotFound { .. } => return } } else { v[i] = val.trim() } } } else { v = [val.trim()] }
+    prop_put(mut a, p, key, kind_from(kind), v, false)
+}
+
+priv fn prop_part(mut a: App, p: str, key: str, i: u64) {
+    let .Some(x) = prop_now(a, p, key) else { return }
+    let v = x.vals.clone()
+    if i < v.len() { let _ = v.remove(i) catch { NotFound { .. } => return } }
+    prop_put(mut a, p, key, .List, v, false)
+}
+
+priv fn prop_more(mut a: App, p: str, key: str, val: str) {
+    let .Some(x) = prop_now(a, p, key) else { return }
+    let v = x.vals.clone()
+    for part in val.split(",") {
+        let t = part.trim()
+        let t2 = if key == "tags" && t.starts_with("#") { t[1..t.len()].clone() } else { t }
+        if !t2.is_empty() && !v.contains(t2) { v.push(t2) }
+    }
+    prop_put(mut a, p, key, .List, v, false)
+    fx(mut a, "value", ["more:$key", ""])
+}
+
+priv fn prop_add(mut a: App, p: str, val: str) {
+    let k = val.trim()
+    if k.is_empty() { return }
+    if k.contains(":") || k.contains("\n") { drip(mut a, "A property name can't contain a colon.", true); return }
+    fx(mut a, "value", ["prop-new", ""])
+    if prop_now(a, p, k) is .Some(_) { drip(mut a, "\"$k\" is already there.", false); return }
+    let low = std.text.lower(k)
+    let list = low == "tags" || low == "aliases" || low == "cssclasses"
+    prop_put(mut a, p, k, if list { .List } else { .Text }, [], false)
+    fx(mut a, "focus", ["${if list { "more" } else { "prop" }}:$k"])
+}
+
+priv fn kind_menu(mut a: App, p: str, key: str, at: str) {
+    let now: u8 = if prop_now(a, p, key) is .Some(x) { kind_code(x.kind) } else { 0 }
+    let v: Vec<Item> = []
+    for i in 0..KINDS.len() { v.push(Item { label: KINDS[i].1.clone(), icon: KINDS[i].2.clone(), msg: .PropAs { path: p.clone(), key: key.clone(), kind: i.to_u8() }, on: i.to_u8() == now }) }
+    v.push(red(bar(it("Remove", "trash", .PropDrop { path: p.clone(), key: key.clone() }))))
+    menu(mut a, at, key, move v)
+}
+
+priv fn prop_as(mut a: App, p: str, key: str, kind: u8) {
+    a.menu = .None
+    let .Some(x) = prop_now(a, p, key) else { return }
+    let first = if x.vals.len() > 0 { x.vals[0].clone() } else { "" }
+    let n = clock(a)
+    let v: Vec<str> = match kind {
+        1 => x.vals.clone(),
+        2 => [if first == "true" { "true" } else { "false" }],
+        3 => [if atrium.scan.guess(first) is .Number { first } else { "0" }],
+        4 => [if atrium.scan.date_at(first) { first[0..10].clone() } else { atrium.clock.format(n, "YYYY-MM-DD") }],
+        5 => [if atrium.scan.guess(first) is .DateTime { first } else if atrium.scan.guess(first) is .Date { "${first}T00:00" } else { atrium.clock.format(n, "YYYY-MM-DD[T]HH:mm") }],
+        _ => [std.text.join(x.vals, ", ")],
+    }
+    prop_put(mut a, p, key, kind_from(kind), v, false)
+}
+
+// ── Links and stems ─────────────────────────────────────────────────────────────────────────
+
+/// Turns the first bare mention of `name` on a line into a link.
+priv fn link_mention(mut a: App, file: str, line: u64, name: str) {
+    let .Some(i) = atrium.index.find(a.ix, file) else { return }
+    let s: [u8] = a.ix.files[i].text
+    let ls = atrium.txt.lines(s)
+    if line >= ls.len() { return }
+    let at = std.text.find_fold_from(a.ix.files[i].text, name, ls[line].a) catch { NotFound { .. } => return }
+    let e = at + name.len()
+    if e > ls[line].b { return }
+    let said = atrium.txt.lossy(s[at..e])
+    let put = if said == name { "[[$name]]" } else { "[[$name|$said]]" }
+    let t = "${atrium.txt.lossy(s[0..at])}$put${atrium.txt.lossy(s[e..s.len()])}"
+    rewrite(mut a, file, move t)
+}
+
+priv fn stem(mut a: App, p: str) {
+    a.pal = .None
+    let h = here(a)
+    if ext_of(h) != "md" { drip(mut a, say(a, "Open a cell first, then insert a stem cell into it."), false); return }
+    let .Some(i) = atrium.index.find(a.ix, p) else { return }
+    let (t, _) = atrium.clock.fill(a.ix.files[i].text, atrium.txt.stem(h), clock(a), conf(a, "date"), conf(a, "time"))
+    // A stem's own front matter joins the cell's instead of landing in the middle of it.
+    let cut = atrium.md.front_end(t)
+    let props = atrium.scan.scan(t).props
+    if cut > 0 { for x in props { prop_put(mut a, h, x.key, x.kind, x.vals, false) } }
+    fx(mut a, "insert", [t[cut..t.len()].clone()])
+}
+
+// ── Dishes and film ─────────────────────────────────────────────────────────────────────────
+
+pub fn dish_here(a: App) -> Option<u64> {
+    let p = here(a)
+    if ext_of(p) != "canvas" { return .None }
+    a.boards.find_index { b => b.path == p }
+}
+
+priv fn dish_do(mut a: App, c: str) {
+    a.menu = .None
+    let .Some(k) = dish_here(a) else { return }
+    let seed = a.now.to_u64()
+    let (x, y) = (a.boards[k].cx, a.boards[k].cy)
+    match c {
+        "text" => { let id = atrium.board.add(mut a.boards[k], .Text, "", x, y, 260.0, 120.0, seed); a.boards[k].editing = id; fx(mut a, "focus", ["card"]) },
+        "group" => {
+            let b = a.boards[k].clone()
+            if b.picked.len() > 1 {
+                let (x0, y0, x1, y1): (f64, f64, f64, f64) = (1.0e18, 1.0e18, -1.0e18, -1.0e18)
+                for q in b.cards { if b.picked.contains(q.id) { x0 = std.f64.min(x0, q.x); y0 = std.f64.min(y0, q.y); x1 = std.f64.max(x1, q.x + q.w); y1 = std.f64.max(y1, q.y + q.h) } }
+                let _ = atrium.board.add(mut a.boards[k], .Group, "Group", (x0 + x1) / 2.0, (y0 + y1) / 2.0, x1 - x0 + 40.0, y1 - y0 + 40.0, seed)
+            } else {
+                let _ = atrium.board.add(mut a.boards[k], .Group, "Group", x, y, 420.0, 300.0, seed)
+            }
+        },
+        "file" => { a.boards[k].side = "pick"; palette(mut a, .Finder); return },
+        "delete" => if !atrium.board.remove(mut a.boards[k]) { return },
+        "undo" => if !atrium.board.undo(mut a.boards[k]) { return },
+        "redo" => if !atrium.board.redo(mut a.boards[k]) { return },
+        "fit" => { atrium.board.fit(mut a.boards[k]); return },
+        "in" => { let (w, h) = (a.boards[k].w, a.boards[k].h); atrium.board.zoom(mut a.boards[k], w / 2.0, h / 2.0, 1.25); return },
+        "out" => { let (w, h) = (a.boards[k].w, a.boards[k].h); atrium.board.zoom(mut a.boards[k], w / 2.0, h / 2.0, 0.8); return },
+        "edit" => { if a.boards[k].picked.len() == 1 { a.boards[k].editing = a.boards[k].picked[0].clone(); fx(mut a, "focus", ["card"]) }; return },
+        "open" => {
+            if a.boards[k].picked.len() == 1 {
+                let id = a.boards[k].picked[0].clone()
+                if atrium.board.index_of(a.boards[k], id) is .Some(i) {
+                    let q = a.boards[k].cards[i].clone()
+                    if q.kind is .File { let p = a.boards[k].path.clone(); follow(mut a, "${q.text}${q.sub}", p, TAB) }
+                    if q.kind is .Link { fx(mut a, "url", [q.text]) }
+                }
+            }
+            return
+        },
+        _ => return,
+    }
+    dish_changed(mut a, k)
+}
+
+pub fn dish_drop(mut a: App, path: str, x: f64, y: f64) {
+    let .Some(k) = dish_here(a) else { return }
+    let seed = a.now.to_u64()
+    if path.starts_with("http://") || path.starts_with("https://") {
+        let _ = atrium.board.add(mut a.boards[k], .Link, path, x, y, 400.0, 260.0, seed)
+    } else {
+        let tall = atrium.md.media_of(ext_of(path)) is .Note | .Image | .Pdf | .Slides
+        let _ = atrium.board.add(mut a.boards[k], .File, path, x, y, 340.0, if tall { 280.0 } else { 80.0 }, seed)
+    }
+    dish_changed(mut a, k)
+}
+
+priv fn dish_text(mut a: App, id: str, val: str) {
+    let .Some(k) = dish_here(a) else { return }
+    let .Some(i) = atrium.board.index_of(a.boards[k], id) else { return }
+    a.boards[k].editing = ""
+    if a.boards[k].cards[i].text != val {
+        atrium.board.mark(mut a.boards[k])
+        a.boards[k].cards[i].text = val.clone()
+        dish_changed(mut a, k)
+    }
+}
+
+pub fn pdf_of(a: App, p: str) -> Pdf {
+    for x in a.pdfs { if x.path == p { return x.clone() } }
+    Pdf { path: p.clone(), page: 1, pages: 0, scale: 0.0, thumbs: false }
+}
+
+priv fn pdf_do(mut a: App, c: str, val: str) {
+    let p = here(a)
+    if c == "thumbs" {
+        let x = pdf_of(a, p)
+        x.thumbs = !x.thumbs
+        a.pdfs.retain { q => q.path != p }
+        a.pdfs.push(x)
+        return
+    }
+    if c == "mark" {
+        let x = pdf_of(a, p)
+        let at = "$p#page=${x.page}"
+        pulse(mut a, at)
+        return
+    }
+    fx(mut a, "pdf", [p, c.clone(), val.clone()])
+}
+
+pub fn keys_saved(mut a: App) {
+    push_keys(mut a)
+    fx(mut a, "hotkeys", [map_json(a.keys)])
+}

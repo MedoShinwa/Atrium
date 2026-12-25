@@ -1,0 +1,346 @@
+/// The settings of the cyborgs: who answers, what models may do, and the server for models outside.
+namespace atrium.view
+
+priv fn part(mut u: atrium.ui.Ui, ic: str, t: str, x: f32, y: f32, w: f32) -> f32 {
+    let (ink, art, line) = (u.s.ink, u.s.art, u.s.line)
+    u.l.rect(x, y, w, 1.0, line)
+    u.icon(ic, x, y + 18.0, 17.0, art)
+    let _ = u.word(vein.SOFT_HEAVY, 15.5, u.say(t), x + 26.0, y + 27.0, w - 30.0, ink)
+    50.0
+}
+
+/// A setting with a field of its own. `secret` ones are never shown again.
+priv fn entry(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, key: str, name: str, help: str, hint: str, secret: bool) -> f32 {
+    let under = w < 460.0
+    let fw: f32 = if under { w } else { std.f32.min(w * 0.46, 280.0) }
+    let h = label(mut u, x, y, if under { w } else { w - fw - 16.0 }, name, help)
+    let fx = x + w - fw
+    let fy = if under { y + h - 12.0 } else { y + 4.0 }
+    let fh: f32 = if u.touch { 40.0 } else { 30.0 }
+    let has = secret && a.cyb.keyed.contains(key)
+    let iw = fw - (if has { fh } else { 0.0 })
+    let s = atrium.ui.slot("conf:ai:$key", if secret { "" } else { atrium.app.pref(a, key) }, if has { "A key is set" } else { hint })
+    let live = u.input is .Some(i) && i.key == s.key
+    s.blur = .Ai { cmd: if secret { "secret" } else { "pref" }, arg: key.clone() }
+    s.enter = s.blur.clone()
+    u.l.round(fx, fy, iw, fh, 6.0, u.s.bg)
+    u.l.ring(fx, fy, iw, fh, 6.0, 1.0, if live { u.s.art } else { u.s.line })
+    u.field(move s, fx + 10.0, fy + 1.0, iw - 20.0, fh - 2.0)
+    if has { u.button("trash", "Forget this key", fx + iw + 2.0, fy + 1.0, fh - 2.0, false, .Ai { cmd: "unkey", arg: key.clone() }) }
+    if under { h + fh } else { h }
+}
+
+/// A dot and a line that say how things stand.
+priv fn state(mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, ok: u8, say: str) -> f32 {
+    let c = match ok { 1 => u.s.good, 2 => u.s.warn, _ => u.s.faint }
+    u.l.cell(x + 6.0, y + 9.0, 4.0, 0.0, c)
+    let soft = u.s.soft
+    u.para(vein.SOFT, 12.5, u.say(say), x + 20.0, y, w - 20.0, soft)
+}
+
+fn cyborgs(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32 {
+    let cy = y
+    let (ink, soft) = (u.s.ink, u.s.soft)
+    let on = atrium.app.pref(a, "ai") == "on"
+    cy += choice(a, mut u, x, cy, w, "ai", "Cyborgs", "Talks with AI models, and a server that lets models use this corpus. Off takes away the button, the talks and the server, and nothing is sent anywhere.", [("on", "On"), ("off", "Off")])
+    if !on { return cy - y }
+    let (claude, gemini) = (atrium.app.pref(a, "ai_kind") == "claude", atrium.app.pref(a, "ai_kind") == "gemini")
+    cy += part(mut u, "chat-new", "Talk here, over an API", x, cy + 4.0, w) + 4.0
+    cy += choice(a, mut u, x, cy, w, "ai_kind", "Who answers", if claude { "Questions, and the pages that go with them, are sent to Anthropic." } else if gemini { "Questions, and the pages that go with them, are sent to Google. On the free plan Google may use them to improve its products." } else { "llama.cpp, Ollama, LM Studio, vLLM or anything else that speaks the OpenAI API." }, [("claude", "Claude"), ("gemini", "Gemini"), ("open", "Your own server")])
+    if claude { cy += entry(a, mut u, x, cy, w, "claude", "API key", "From platform.claude.com, under API keys. Windows keeps it encrypted for your account only.", "sk-ant-…", true) } else if gemini { cy += entry(a, mut u, x, cy, w, "gemini", "API key", "From aistudio.google.com/api-keys. Windows keeps it encrypted for your account only.", "AQ.… or AIza…", true) } else {
+        cy += entry(a, mut u, x, cy, w, "ai_url", "Address", "Of the computer the server runs on, with its port.", "http://192.168.1.20:8080", false)
+        cy += entry(a, mut u, x, cy, w, "open", "Key", "Only if the server asks for one.", "None", true)
+        cy += choice(a, mut u, x, cy, w, "ai_sees", "The model can look at pictures", if a.cyb.sees { "The server says it can." } else if a.cyb.models.len() > 0 { "The server says nothing about it. llama.cpp needs --mmproj for this." } else { "Auto asks the server." }, [("auto", "Auto"), ("on", "Yes"), ("off", "No")])
+    }
+    if (claude || gemini) && !a.cyb.keyed.contains(if claude { "claude" } else { "gemini" }) {
+        let _ = u.words(if claude { "Get a key at Anthropic" } else { "Get a key at Google AI Studio" }, x, cy, false, .Ai { cmd: "web", arg: if claude { "https://platform.claude.com/settings/keys" } else { "https://aistudio.google.com/api-keys" } })
+        cy += (if u.touch { 42.0 } else { 34.0 }) + 14.0
+    }
+    let c = a.cyb
+    let ready = if claude || gemini { c.keyed.contains(if claude { "claude" } else { "gemini" }) } else { !atrium.app.pref(a, "ai_url").is_empty() }
+    if ready {
+        let (ok, s): (u8, str) = if c.asking { (0, "Asking which models there are…") } else if !c.why.is_empty() { (2, c.why.clone()) } else if c.models.len() > 0 { (1, "Connected. ${atrium.txt.plural(c.models.len(), "model", "models")}${if c.llama { ", llama.cpp" } else { "" }}.") } else { (0, "Not asked yet.") }
+        let bw = u.measure(vein.SOFT_BOLD, 12.0, "Check") + 20.0
+        let sh = state(mut u, x, cy + 4.0, w - bw - 12.0, ok, s)
+        let _ = u.small("Check", x + w, cy, .Ai { cmd: "check", arg: "" })
+        cy += std.f32.max(sh, 24.0) + 12.0
+        // The models as rows: there are rarely many, and their names are long.
+        let now = atrium.app.pref(a, if claude { "ai_model" } else if gemini { "ai_model_gemini" } else { "ai_model_open" })
+        if c.models.len() > 0 {
+            let _ = u.word(vein.SOFT_BOLD, 14.0, "Model", x, cy + 12.0, w, ink)
+            cy += 28.0
+            let rh: f32 = if u.touch { 40.0 } else { 28.0 }
+            for i in 0..std.num.min(c.models.len(), 40) {
+                let m = c.models[i]
+                let mine = m.0 == now
+                let hot = u.tap(x, cy, w, rh, .Ai { cmd: "model", arg: m.0.clone() })
+                if hot || mine { u.l.round(x, cy, w, rh, 6.0, u.lit(mine, hot)) }
+                if mine { u.l.cell(x + 11.0, cy + rh / 2.0, 4.5, 0.0, u.s.art) } else { u.l.ring(x + 6.5, cy + rh / 2.0 - 4.5, 9.0, 9.0, 4.5, 1.0, u.s.faint) }
+                let tw = u.word(if mine { vein.SOFT_BOLD } else { vein.SOFT }, 13.0, if m.1.is_empty() { atrium.body.model_name(m.0) } else { m.1.clone() }, x + 26.0, cy + rh / 2.0, w - 60.0, ink)
+                if m.2 { u.icon("image", x + 34.0 + tw, cy + rh / 2.0 - 6.0, 12.0, u.s.faint) }
+                cy += rh
+            }
+            cy += 12.0
+        }
+    }
+    let own = !c.own.is_empty()
+    let ol = u.say(if own { "Open the cell" } else { "Write them" })
+    let ow = u.measure(vein.SOFT_BOLD, 12.0, ol) + 20.0
+    let lh = label(mut u, x, cy, w - ow - 16.0, "Your own instructions", if own { "Every talk begins with what is written in ${c.own}." } else { "A cell with what every cyborg should know or keep to: your subjects, how you like your summaries." })
+    let _ = u.small(ol, x + w, cy + 4.0, .Ai { cmd: "words", arg: "" })
+    cy += lh
+    cy += part(mut u, "squeeze", "What it keeps in mind", x, cy + 4.0, w) + 4.0
+    cy += state(mut u, x, cy, w, if c.ctx > 0 { 1 } else { 0 }, if c.ctx > 0 { "The model can keep ${atrium.txt.group(c.ctx)} tokens in mind${if claude || gemini { "" } else { ", as it was set where it runs" }}." } else { "How much the model can keep in mind is asked when it is loaded." }) + 14.0
+    cy += choice(a, mut u, x, cy, w, "ai_fold", "Make room by itself", "When a talk fills the memory, the model puts what came before into few words and goes on. You still see all of it.", [("on", "On"), ("off", "Off")])
+    if atrium.app.pref(a, "ai_fold") == "on" { cy += slider(a, mut u, x, cy, w, "ai_fold_at", "When it is this full", "", 40.0, 95.0, 5.0, "%") }
+    cy += slider(a, mut u, x, cy, w, "ai_fold_keep", "Latest steps that stay word for word", "Fewer when they are long.", 0.0, 20.0, 1.0, "")
+    if !claude {
+        cy += part(mut u, "vitals", "How it answers", x, cy + 4.0, w) + 2.0
+        cy += u.para(vein.SOFT, 12.5, u.say(if gemini { "Leave a field empty to use what Google has set for the model." } else { "Leave a field empty to use what the server is set to." }), x, cy, w, soft) + 12.0
+        for r in NUMBERS {
+            if gemini && r.3 != "temperature" && r.3 != "top_k" && r.3 != "top_p" && r.0 != "ai_most" { continue }
+            let hint = if gemini { "Set by Google" } else { "Set by the server" }
+            for q in c.usual { if q.0 == r.3 && !q.1.is_empty() { hint = "${q.1}, from the server" } }
+            cy += entry(a, mut u, x, cy, w, r.0, r.1, r.2, hint, false)
+        }
+        if gemini { cy += 6.0 }
+        if !gemini { cy += entry(a, mut u, x, cy, w, "ai_json", "More, as JSON", "Added to every request, for whatever else your server understands.", "{\"seed\": 1}", false)
+        cy += entry(a, mut u, x, cy, w, "ai_ear", "Model that listens", "Name of a model that turns speech into text. Empty takes one the server has.", "The first that can", false)
+        cy += entry(a, mut u, x, cy, w, "ai_lang", "Language you speak", "Two letters, such as en or ar. Empty lets the model find out.", "Any", false) }
+    }
+    if atrium.app.pref(a, "ai_tools") == "on" && atrium.app.pref(a, "ai_write") == "on" { cy += part(mut u, "film", "PDFs they make", x, cy + 4.0, w) + 4.0; cy += prints(a, mut u, x, cy, w) }
+    cy += part(mut u, "chat-new", "Talks", x, cy + 4.0, w) + 4.0
+    cy += choice(a, mut u, x, cy, w, "ai_title", "Names of talks", "The first line of your question, or a few words the model finds.", [("line", "First line"), ("model", "The model")])
+    cy += choice(a, mut u, x, cy, w, "ai_stats", "Numbers under answers", "Which model it was, how many tokens, and how fast.", [("on", "Show"), ("off", "Hide")])
+    cy += choice(a, mut u, x, cy, w, "ai_enter", "Enter", "With the other one, Ctrl + Enter sends.", [("on", "Sends"), ("off", "New line")])
+    cy - y
+}
+
+const NUMBERS: [(str, str, str, str); 8] = [
+    ("ai_temp", "Temperature", "Low keeps to the likely words, high wanders.", "temperature"),
+    ("ai_top_k", "Top K", "Only the K likeliest words are looked at.", "top_k"),
+    ("ai_top_p", "Top P", "Only the likeliest words that together reach P.", "top_p"),
+    ("ai_min_p", "Min P", "Words less likely than this part of the best one are left out.", "min_p"),
+    ("ai_repeat", "Against repeating", "Above 1 makes a word less likely each time it is used.", "repeat_penalty"),
+    ("ai_presence", "Presence penalty", "", "presence_penalty"),
+    ("ai_frequency", "Frequency penalty", "", "frequency_penalty"),
+    ("ai_most", "Longest answer", "In tokens.", ""),
+]
+
+/// The tools a model may use: Atrium's own, those of llama-server, and those of other servers.
+fn kin_page(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32 {
+    let cy = y
+    let (ink, soft, faint, line) = (u.s.ink, u.s.soft, u.s.faint, u.s.line)
+    let c = a.cyb
+    cy += choice(a, mut u, x, cy, w, "ai_tools", "Tools in talks", "With them a model can search and read this corpus while it answers. Without them it only knows what you attach.", [("on", "On"), ("off", "Off")])
+    if atrium.app.pref(a, "ai_tools") != "on" { return cy - y }
+    cy += choice(a, mut u, x, cy, w, "ai_ask", "Before a tool is used", "Auto asks for the tools of other servers until you allow them for good.", [("auto", "Auto"), ("ask", "Always ask"), ("free", "Never ask")])
+    cy += slider(a, mut u, x, cy, w, "ai_rounds", "Rounds of tools for one question", "After these it stops and you can let it go on.", 5.0, 200.0, 5.0, "")
+    cy += part(mut u, "server", "Other MCP servers", x, cy + 4.0, w) + 2.0
+    let rh: f32 = if u.touch { 60.0 } else { 50.0 }
+    let bh: f32 = if u.touch { 42.0 } else { 32.0 }
+    for k in c.kin {
+        let hot = u.tap(x, cy, w, rh, .Ai { cmd: "kin-open", arg: k.id.clone() })
+        u.l.round(x, cy, w, rh - 4.0, 9.0, if hot || k.open { u.lit(false, true) } else { u.s.bg })
+        u.l.ring(x, cy, w, rh - 4.0, 9.0, 1.0, line)
+        let mid = cy + (rh - 4.0) / 2.0
+        u.l.cell(x + 16.0, mid, 4.5, 0.0, match k.ok { 1 => u.s.good, 2 => u.s.warn, _ => faint })
+        let _ = u.word(vein.SOFT_BOLD, 14.0, k.title, x + 32.0, mid - 8.5, w - 150.0, ink)
+        let _ = u.word(vein.SOFT, 12.0, k.say.replace("\n", " "), x + 32.0, mid + 9.5, w - 150.0, if k.ok == 2 { u.s.warn } else { soft })
+        u.icon(if k.open { "down" } else { "chev" }, x + w - 24.0, mid - 7.0, 14.0, faint)
+        let _ = u.choose([("On", k.on, atrium.app.Msg.Ai { cmd: "kin-set", arg: "${k.id}|on|on" }), ("Off", !k.on, atrium.app.Msg.Ai { cmd: "kin-set", arg: "${k.id}|on|off" })], x + w - 34.0, mid - (if u.touch { 21.0 } else { 15.0 }))
+        cy += rh
+        if !k.open { continue }
+        let (ix, iw) = (x + 16.0, w - 16.0)
+        cy += 8.0
+        if k.ok == 2 { cy += u.para(vein.SOFT, 12.5, k.say, ix, cy, iw, u.s.warn) + 10.0 }
+        cy += line_for(mut u, ix, cy, iw, "kin:name:${k.id}", "Name", "", k.name, k.title, .Ai { cmd: "kin-set", arg: "${k.id}|name" })
+        cy += line_for(mut u, ix, cy, iw, "kin:link:${k.id}", "Address", "", k.url, "http://192.168.1.20:3000/mcp", .Ai { cmd: "kin-set", arg: "${k.id}|url" })
+        cy += line_for(mut u, ix, cy, iw, "kin:key:${k.id}", "Key or headers", "A key alone, or lines such as X-Api-Key: abc; more of them after a semicolon. Windows keeps it encrypted.", "", if k.keyed { "A key is set" } else { "None" }, .Ai { cmd: "secret", arg: if k.id == "pdf" { "pdf" } else { "srv-${k.id}" } })
+        if atrium.app.pref(a, "ai_kind") == "open" {
+            let ph = label(mut u, ix, cy, iw - 130.0, "Through llama-server", "For servers only that computer can reach. It has to be started with --ui-mcp-proxy.")
+            let _ = u.choose([("On", k.proxy, atrium.app.Msg.Ai { cmd: "kin-set", arg: "${k.id}|proxy|on" }), ("Off", !k.proxy, atrium.app.Msg.Ai { cmd: "kin-set", arg: "${k.id}|proxy|off" })], x + w - 2.0, cy + 6.0)
+            cy += ph
+        }
+        cy += tool_rows(mut u, ix, cy, iw, k.id, k.tools)
+        let dw = u.words("Remove this server", ix, cy + 4.0, false, .Ai { cmd: "kin-drop", arg: k.id.clone() })
+        let _ = u.words("Connect again", ix + dw + 8.0, cy + 4.0, false, .Ai { cmd: "kin-try", arg: k.id.clone() })
+        if k.keyed { let _ = u.words("Forget its key", ix + dw + 24.0 + u.measure(vein.SOFT_BOLD, 13.5, u.say("Connect again")) + 30.0, cy + 4.0, false, .Ai { cmd: "unkey", arg: if k.id == "pdf" { "pdf" } else { "srv-${k.id}" } }) }
+        cy += bh + 26.0
+    }
+    if c.kin.len() == 0 && !c.adding { cy += u.para(vein.SOFT, 13.0, "None yet. Any server that speaks MCP over HTTP can be added, such as the one that makes your PDFs.", x, cy + 2.0, w, soft) + 14.0 }
+    if c.adding {
+        let s = atrium.ui.slot("kin:url:", "", "http://192.168.1.20:3000/mcp")
+        s.enter = .Ai { cmd: "kin-made", arg: "" }
+        s.escape = .Ai { cmd: "kin-new", arg: "" }
+        let live = u.input is .Some(i) && i.key == s.key
+        let typed_ = if u.input is .Some(i) && i.key == s.key { i.text.clone() } else { "" }
+        let yw = u.measure(vein.SOFT_BOLD, 13.5, u.say("Add it")) + 30.0
+        u.l.round(x, cy + 4.0, w - yw - 8.0, bh, 7.0, u.s.bg)
+        u.l.ring(x, cy + 4.0, w - yw - 8.0, bh, 7.0, 1.0, if live { u.s.art } else { line })
+        u.field(move s, x + 12.0, cy + 5.0, w - yw - 32.0, bh - 2.0)
+        let _ = u.words("Add it", x + w - yw, cy + 3.0, true, .Ai { cmd: "kin-add", arg: typed_ })
+        cy += bh + 18.0
+    } else { let _ = u.words("Add a server", x, cy + 4.0, c.kin.len() == 0, .Ai { cmd: "kin-new", arg: "" }); cy += bh + 20.0 }
+    if c.house.len() > 0 {
+        cy += part(mut u, "cyborg", "Tools of llama-server", x, cy + 4.0, w) + 2.0
+        cy += u.para(vein.SOFT, 12.5, u.say("They work on the computer the model runs on."), x, cy, w, soft) + 8.0
+        cy += tool_rows(mut u, x, cy, w, "llama", c.house) + 6.0
+    }
+    cy += part(mut u, "heart", "Atrium's own tools", x, cy + 4.0, w) + 4.0
+    cy += may(a, mut u, x, cy, w)
+    cy += tool_rows(mut u, x, cy, w, "", c.own_tools)
+    cy - y
+}
+
+/// Tools as rows: whether they may be used, and for those of others whether they ask first.
+priv fn tool_rows(mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, of: str, v: Vec<(str, str, bool, bool)>) -> f32 {
+    let cy = y
+    let (ink, soft, faint) = (u.s.ink, u.s.soft, u.s.faint)
+    let rh: f32 = if u.touch { 50.0 } else { 40.0 }
+    for t in v {
+        let hot = u.tap(x, cy, w, rh - 2.0, .Ai { cmd: "tool-switch", arg: "$of|${t.0}" })
+        if hot { u.l.round(x, cy, w, rh - 2.0, 7.0, u.lit(false, true)) }
+        let mid = cy + rh / 2.0 - 1.0
+        let right = x + w - 8.0
+        u.l.round(right - 36.0, mid - 9.0, 36.0, 18.0, 9.0, if t.2 { u.s.art } else { u.s.line })
+        u.l.cell(if t.2 { right - 9.0 } else { right - 27.0 }, mid, 7.0, 0.0, if t.2 { u.s.on_art } else { soft })
+        right -= 48.0
+        if !of.is_empty() && t.2 { let sw = u.small(if t.3 { "Runs at once" } else { "Asks first" }, right, mid - (if u.touch { 17.0 } else { 12.0 }), .Ai { cmd: "tool-free", arg: "$of/${t.0}" }); right -= sw + 8.0 }
+        let _ = u.word(vein.SOFT_BOLD, 13.0, t.0, x + 8.0, mid - 8.0, right - x - 16.0, if t.2 { ink } else { faint })
+        let about = if atrium.http.spot(t.1, "\n") is .Some(i) { t.1[0..i].clone() } else { t.1.clone() }
+        let _ = u.word(vein.SOFT, 11.5, about, x + 8.0, mid + 8.0, right - x - 16.0, faint)
+        cy += rh
+    }
+    cy - y + 6.0
+}
+
+/// A name with a field beside it that isn't a preference.
+priv fn line_for(mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, key: str, name: str, help: str, val: str, hint: str, move m: atrium.app.Msg) -> f32 {
+    let under = w < 460.0
+    let fw: f32 = if under { w } else { std.f32.min(w * 0.6, 380.0) }
+    let h = label(mut u, x, y, if under { w } else { w - fw - 16.0 }, name, help)
+    let fh: f32 = if u.touch { 40.0 } else { 30.0 }
+    let (fx, fy) = (x + w - fw, if under { y + h - 12.0 } else { y + 2.0 })
+    let s = atrium.ui.slot(key, val, hint)
+    let live = u.input is .Some(i) && i.key == s.key
+    s.enter = m.clone()
+    s.blur = move m
+    u.l.round(fx, fy, fw, fh, 6.0, u.s.bg)
+    u.l.ring(fx, fy, fw, fh, 6.0, 1.0, if live { u.s.art } else { u.s.line })
+    u.field(move s, fx + 10.0, fy + 1.0, fw - 20.0, fh - 2.0)
+    if under { h + fh } else { h }
+}
+
+/// Settings that hold for talks here and for models outside alike.
+priv fn may(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32 {
+    let cy = y
+    cy += choice(a, mut u, x, cy, w, "ai_write", "Add to this corpus", "Save PDFs in a vessel, link them, write and change cells. They can never delete, and the Blood bank keeps what a cell was before.", [("on", "Allowed"), ("off", "Only look")])
+    cy += choice(a, mut u, x, cy, w, "ai_pages", "Read PDF pages as", "Auto takes the text, and a picture where a page has none. A model can ask for the other when it needs it.", [("auto", "Auto"), ("text", "Text"), ("image", "Pictures")])
+    cy += choice(a, mut u, x, cy, w, "ai_sharp", "Pictures of pages", "Larger ones show small print, and take more room in what a model can keep in mind.", [("small", "Small"), ("medium", "Medium"), ("large", "Large")])
+    cy - y
+}
+
+/// How PDFs are made. Any cyborg can, whoever answers.
+priv fn prints(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32 {
+    let cy = y
+    let far = a.cyb.kin.find_index({ k => k.tools.find_index({ t => t.0 == "create_pdf" }) is .Some(_) }) is .Some(_)
+    if far { cy += choice(a, mut u, x, cy, w, "ai_press", "Made by", "Atrium makes them on this computer and files them at once. The other server is the one you connected that makes PDFs.", [("own", "Atrium"), ("far", "The other server")]) } else { cy += u.para(vein.SOFT, 12.5, u.say("Ask any cyborg for a PDF. Atrium makes it on this computer, puts it in a vessel and links it in the cell you name."), x, cy, w, u.s.soft) + 14.0 }
+    cy += choice(a, mut u, x, cy, w, "pdf_letters", "Letters", "Arial, the soft ones Atrium is written in, or those of a book.", [("arial", "Arial"), ("soft", "Soft"), ("book", "Book")])
+    cy += choice(a, mut u, x, cy, w, "pdf_paper", "Paper", "", [("letter", "Letter"), ("a4", "A4")])
+    cy - y
+}
+
+fn server(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32 {
+    let cy = y
+    let (ink, soft, faint, line) = (u.s.ink, u.s.soft, u.s.faint, u.s.line)
+    if atrium.app.pref(a, "ai") != "on" {
+        cy += u.para(vein.SOFT, 14.0, u.say("Cyborgs are switched off, and this server with them."), x, cy, w, soft) + 14.0
+        let _ = u.words(u.say("Switch them on"), x, cy, true, .Set { key: "ai", val: "on" })
+        return cy - y + 50.0
+    }
+    let on = atrium.app.pref(a, "mcp") == "on"
+    let c = a.cyb
+    cy += choice(a, mut u, x, cy, w, "mcp", "MCP server", "Lets a model that runs elsewhere, for example in llama.cpp, look through this corpus with tools: list and find files, read chosen pages as text or pictures, and make PDFs that go straight into it.", [("on", "On"), ("off", "Off")])
+    if on {
+        let (ok, s): (u8, str) = if c.port != 0 { (1, "Listening on port ${c.port}.") } else if !c.deaf.is_empty() { (2, c.deaf.clone()) } else { (0, "Starting…") }
+        cy += state(mut u, x, cy, w, ok, s) + 14.0
+        if c.port != 0 {
+            let _ = u.word(vein.SOFT_BOLD, 14.0, "Address for the model's program", x, cy + 12.0, w, ink)
+            cy += 26.0
+            let list: Vec<(str, str)> = []
+            for q in c.homes { list.push(("http://$q:${c.port}/mcp/${c.key}", home_name(q))) }
+            list.push(("http://127.0.0.1:${c.port}/mcp/${c.key}", "Only from this computer"))
+            let rh: f32 = if u.touch { 54.0 } else { 46.0 }
+            for q in list {
+                u.l.round(x, cy, w, rh - 6.0, 8.0, u.s.bg)
+                u.l.ring(x, cy, w, rh - 6.0, 8.0, 1.0, line)
+                let bw = u.small("Copy", x + w - 8.0, cy + (rh - 6.0 - (if u.touch { 34.0 } else { 24.0 })) / 2.0, .Ai { cmd: "copy-text", arg: q.0.clone() })
+                let _ = u.word(vein.MONO, 12.0, q.0, x + 12.0, cy + (rh - 6.0) / 2.0 - 7.5, w - bw - 32.0, ink)
+                let _ = u.word(vein.SOFT, 11.5, q.1, x + 12.0, cy + (rh - 6.0) / 2.0 + 8.5, w - bw - 32.0, faint)
+                cy += rh
+            }
+            cy += u.para(vein.SOFT, 12.5, u.say("The last part of the address is the key. Who has it can read this corpus, so treat it like a password. Programs that have a field for a key can use the address up to /mcp and send it as a Bearer token."), x, cy + 2.0, w, soft) + 14.0
+        }
+        cy += choice(a, mut u, x, cy, w, "mcp_who", "Who can reach it", "My network is needed when the model runs on another computer. Windows may ask once whether Atrium may accept connections: allow private networks.", [("net", "My network"), ("here", "This computer")])
+        cy += entry(a, mut u, x, cy, w, "mcp_port", "Port", "Any free number.", "7400", false)
+        let kw = u.measure(vein.SOFT_BOLD, 12.0, "Make a new key") + 20.0
+        let kh = label(mut u, x, cy, w - kw - 16.0, "Key", "With a new key, the old address stops working.")
+        let _ = u.small("Make a new key", x + w, cy + 4.0, .Ai { cmd: "unkey", arg: "mcp" })
+        cy += kh
+        cy += part(mut u, "tool", "What they may do", x, cy + 4.0, w) + 4.0
+        cy += may(a, mut u, x, cy, w)
+        cy += part(mut u, "clock", "What they did", x, cy + 4.0, w) + 2.0
+        if c.log.len() == 0 { cy += u.para(vein.SOFT, 13.0, "Nothing yet. Every use of a tool is listed here.", x, cy, w, soft) + 16.0 }
+        let k = c.log.len()
+        let shown: u64 = 0
+        while k > 0 && shown < 30 {
+            k -= 1
+            shown += 1
+            let r = c.log[k]
+            let _ = u.word(vein.SOFT, 12.0, atrium.clock.format(atrium.clock.at(r.0, a.zone), "HH:mm:ss"), x, cy + 11.0, 60.0, faint)
+            let _ = u.word(vein.SOFT, 12.5, "${r.2}${if r.3 { " (didn't work)" } else { "" }}", x + 62.0, cy + 11.0, w - 62.0, if r.3 { u.s.warn } else { ink })
+            cy += 23.0
+        }
+        cy += 10.0
+    }
+    cy += part(mut u, "server", "With llama.cpp", x, cy + 4.0, w) + 2.0
+    for p in LLAMA { cy += u.para(vein.SOFT, 13.0, u.say(p), x, cy, w, soft) + 10.0 }
+    let mw = u.measure(vein.SOFT_BOLD, 12.0, "Copy") + 20.0
+    let mh = label(mut u, x, cy, w - mw - 16.0, "System message", "Tells the model how to find pages here, and how to write PDFs and file them. Paste it into the field for the system message in llama.cpp's settings.")
+    let _ = u.small("Copy", x + w, cy + 4.0, .Ai { cmd: "copy-text", arg: atrium.ai.OUTSIDE.clone() })
+    cy += mh
+    cy - y
+}
+
+/// Addresses that begin with 100.64 to 100.127 are Tailscale's.
+priv fn home_name(p: str) -> str {
+    let v = [std.num.parse_u64(q) ?? 0 for q in p.split(".")]
+    if v.len() == 4 && v[0] == 100 && v[1] >= 64 && v[1] < 128 { "Over Tailscale" } else if v.len() == 4 && v[0] == 172 && v[1] >= 17 && v[1] < 32 { "Another network of this computer" } else { "In your network" }
+}
+
+const LLAMA: [str; 3] = [
+    "Open the page of llama-server and choose MCP at the left, then Add New Server. Paste one of the addresses above as the Server URL and press Add. Take the one for your network or Tailscale, also when the page is open on this computer.",
+    "If the page can't connect, start llama-server with --ui-mcp-proxy --ui-mcp-proxy-allow-private-urls and switch on \"Use llama-server proxy\" for this server. Then llama-server makes the connection itself.",
+    "To look at pictures of pages, the model needs its --mmproj file.",
+]
+
+/// Which pages go along with a question.
+priv fn pages_form(mut u: atrium.ui.Ui, path: str, now: str, of: u64) {
+    let w = std.f32.min(u.w - 24.0, 420.0)
+    let h: f32 = if u.touch { 236.0 } else { 214.0 }
+    let x = (u.w - w) / 2.0
+    let y = std.f32.max((u.h - h) / 2.4, 10.0)
+    sheet(mut u, x, y, w, h, 14.0)
+    let cy = y + modal_head(mut u, "Which pages?", "${atrium.txt.base(path)}${if of > 0 { ", 1 to $of" } else { "" }}", x, y, w)
+    let fh: f32 = if u.touch { 42.0 } else { 34.0 }
+    let s = atrium.ui.slot("pages", now, "50-60, or 3, 7, 12-15; empty for all")
+    s.enter = .Ai { cmd: "pages", arg: "" }
+    s.escape = .Dismiss
+    u.l.round(x + 24.0, cy, w - 48.0, fh, 6.0, u.s.bg)
+    u.l.ring(x + 24.0, cy, w - 48.0, fh, 6.0, 1.0, u.s.line)
+    u.field(move s, x + 34.0, cy + 1.0, w - 68.0, fh - 2.0)
+    let yw = u.measure(vein.SOFT_BOLD, 13.5, "Add them") + 30.0
+    let _ = u.words("Add them", x + w - 24.0 - yw, y + h - 56.0, true, .Ai { cmd: "pages", arg: "" })
+    let _ = u.words("Cancel", x + w - 32.0 - yw - u.measure(vein.SOFT_BOLD, 13.5, "Cancel") - 30.0, y + h - 56.0, false, .Dismiss)
+}

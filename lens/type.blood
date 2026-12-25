@@ -1,0 +1,232 @@
+/// A PDF font as the page needs it: which outline each code draws, how far it moves the pen and
+/// which character it stands for.
+namespace lens
+
+pub struct Type {
+    tt: Option<vein.Face>
+    cff: Option<Cff>
+    t1: Option<Type1>
+    /// Codes of more than one byte, with the map that cuts them up.
+    two: bool
+    codes: Option<Codes>
+    said: Option<Codes>
+    /// Codes that are UTF-16 already.
+    plain: bool
+    w: Vec<f64>
+    wide: Map<u64, f64>
+    dw: f64
+    gid: Vec<u64>
+    names: Vec<str>
+    chars: Vec<u32>
+    c2g: Vec<u8>
+    from: Map<u64, u64>
+    /// The face that stands in when the file does not carry the font, and its lean.
+    slot: u8
+    lean: f64
+    drawn: Map<u64, (Shape, [f64; 6])>
+    procs: Vec<V>
+    procs_open: Map<u64, Vec<u8>>
+    fm: [f64; 6]
+    res: V
+    three: bool
+}
+
+fn Type.new() -> Type { Type { tt: .None, cff: .None, t1: .None, two: false, codes: .None, said: .None, plain: false, w: [], wide: Map.new(), dw: 0.0, gid: [], names: [], chars: [], c2g: [], from: Map.new(), slot: vein.PRINT_SANS, lean: 0.0, drawn: Map.new(), procs: [], procs_open: Map.new(), fm: [0.001, 0.0, 0.0, 0.001, 0.0, 0.0], res: .Null, three: false } }
+
+/// True when the file brought its own outlines.
+fn Type.own(t: Type) -> bool { t.tt is .Some(_) || t.cff is .Some(_) || t.t1 is .Some(_) }
+
+fn sfnt(d: [u8], tag: [u8]) -> Option<(u64, u64)> {
+    let n = vein.u16_at(d, 4)
+    for i in 0..n { let r = 12 + 16 * i; if starts(d, r, tag) { let a = vein.u32_at(d, r + 8); let l = vein.u32_at(d, r + 12); if a + l <= d.len() { return .Some((a, l)) } } }
+    .None
+}
+
+fn holds(s: str, any: Vec<str>) -> bool { for x in any { if s.contains(x) { return true } }; false }
+
+/// The nearest of the app's own faces, by name and by the flags of the descriptor.
+fn stand_in(name0: str, flags: u64) -> (u8, f64) {
+    let n = std.text.ascii_lower_str(name0)
+    let bold = holds(n, ["bold", "black", "heavy", "semibold", "demi", ",b", "-bd"]) || flags & 0x40000 != 0
+    let it = holds(n, ["italic", "oblique", "slanted", ",i"]) || flags & 64 != 0
+    let mono = holds(n, ["courier", "mono", "consol", "typewriter", "menlo", "cmtt", "fixed"]) || flags & 1 != 0
+    let sans = holds(n, ["arial", "helvet", "sans", "verdana", "tahoma", "calibri", "segoe", "gothic", "univers", "frutiger", "myriad", "roboto"])
+    let serif = !sans && (holds(n, ["times", "serif", "roman", "georgia", "garamond", "cambria", "palatino", "book", "century", "minion", "caslon", "bodoni", "cmr", "nimbusrom"]) || flags & 2 != 0)
+    let k: u8 = (if bold { 1 } else { 0 }) + (if it { 2 } else { 0 })
+    if mono { return (vein.PRINT_MONO + k, if it { 0.2 } else { 0.0 }) }
+    (if serif { vein.PRINT_SERIF + k } else { vein.PRINT_SANS + k }, 0.0)
+}
+
+fn encoding(n: str) -> Vec<str> { match n { "WinAnsiEncoding" => codes_of(lens.table.WIN), "MacRomanEncoding" => codes_of(lens.table.MAC), "StandardEncoding" => codes_of(lens.table.STANDARD), _ => [] } }
+
+/// Reads a font dictionary. Anything missing or broken falls back to a face that looks alike.
+fn load_type(mut f: File, d: V, agl: Map<str, u32>) -> Type needs { std.sys.Fs } {
+    let t = Type.new()
+    let sub = word(f.at(d, "Subtype"))
+    let base = word(f.at(d, "BaseFont"))
+    let tu = f.at(d, "ToUnicode")
+    if tu is .Stream { .. } { let (x, _) = f.decode(tu); t.said = .Some(Codes.read(x)) }
+    if sub == "Type0" { compound(mut t, mut f, d, base); return t }
+    let desc = f.at(d, "FontDescriptor")
+    let flags = std.f64.max(num(f.at(desc, "Flags"), 0.0), 0.0).to_u64()
+    let (slot, lean) = stand_in(base, flags)
+    t.slot = slot
+    t.lean = lean
+    let plain_name = std.text.ascii_lower_str(base)
+    let sym = holds(plain_name, ["symbol"]) && !holds(plain_name, ["segoe"])
+    let zapf = holds(plain_name, ["zapfdingbats", "dingbats"])
+    // Widths.
+    let first_ = std.f64.max(num(f.at(d, "FirstChar"), 0.0), 0.0).to_u64()
+    let ws = f.nums(raw(d, "Widths"))
+    let miss = num(f.at(desc, "MissingWidth"), 0.0)
+    t.w = Vec.filled(256, miss)
+    for i in 0..ws.len() { if first_ + i < 256 { t.w[first_ + i] = ws[i] } }
+    if sub != "Type3" { outlines(mut t, mut f, desc) }
+    // Which name each code has.
+    let enc = f.at(d, "Encoding")
+    let names: Vec<str> = []
+    let told = false
+    if enc is .Name(n) { names = encoding(n); told = names.len() > 0 } else if enc is .Dict(_) { names = encoding(word(f.at(enc, "BaseEncoding"))); told = names.len() > 0 }
+    if names.len() == 0 {
+        if t.t1 is .Some(x) { names = x.codes.clone() } else if sym { names = codes_of(lens.table.SYMBOL) } else if zapf { names = codes_of(lens.table.ZAPF) } else if t.cff is .Some(x) { names = Vec.from_fn(256, { i => if x.codes[i] < x.names.len() && x.codes[i] > 0 { x.names[x.codes[i]].clone() } else { "" } }) } else { names = codes_of(lens.table.STANDARD) }
+    }
+    let differs = false
+    if enc is .Dict(_) {
+        let at: u64 = 0
+        for x in f.list(raw(enc, "Differences")) { let y = f.real(x.clone()); if y is .Num(n) { at = std.f64.max(n, 0.0).to_u64() } else if y is .Name(n) { if at < 256 { names[at] = n.clone(); differs = true }; at += 1 } }
+    }
+    t.chars = Vec.from_fn(256, { i => if zapf { char_of(agl, names[i]) } else { numbered(names[i]) ?? char_of(agl, names[i]) } })
+    if sub == "Type3" {
+        t.three = true
+        let m = f.nums(raw(d, "FontMatrix"))
+        if m.len() == 6 { t.fm = [m[0], m[1], m[2], m[3], m[4], m[5]] }
+        t.res = raw(d, "Resources")
+        let cp = f.at(d, "CharProcs")
+        for i in 0..256u64 { t.procs.push(if names[i].is_empty() { V.Null } else { raw(cp, names[i]) }) }
+        t.names = names
+        return t
+    }
+    if ws.len() == 0 {
+        // The fourteen fonts everyone is expected to have come without widths.
+        let table_ = if sym { lens.table.SYMBOL_W } else if zapf { lens.table.ZAPF_W } else { match slot { 24 => lens.table.SERIF, 25 => lens.table.SERIF_BOLD, 26 => lens.table.SERIF_ITALIC, 27 => lens.table.SERIF_BOLD_ITALIC, 21 | 23 => lens.table.SANS_BOLD, _ => lens.table.SANS } }
+        let v: Vec<f64> = [std.num.parse_f64(x) ?? 0.0 for x in table_.split(" ")]
+        if slot >= vein.PRINT_MONO { t.w = Vec.filled(256, 600.0) } else if sym || zapf { t.w = v } else {
+            let win = codes_of(lens.table.WIN)
+            let by: Map<str, f64> = Map.new()
+            for i in 0..256u64 { if !win[i].is_empty() { by.insert(win[i].clone(), v[i]) } }
+            for i in 0..256u64 { t.w[i] = by.get_cloned(names[i]) ?? 0.0 }
+        }
+    }
+    // Which outline each code draws.
+    t.gid = Vec.filled(256, 0u64)
+    if t.tt is .Some(face) {
+        let marked = flags & 4 != 0 && flags & 32 == 0
+        let post: Map<str, u64> = post_names(face)
+        let mac = codes_of(lens.table.MAC)
+        let named = told || differs
+        for i in 0..256u64 {
+            let g: u64 = 0
+            let c = t.chars[i].to_u64()
+            if named && (!marked || differs) {
+                if c > 0 { g = mapped(face, 3, 1, c); if g == 0 { g = mapped(face, 0, 3, c) } }
+                if g == 0 && !names[i].is_empty() { if mac.find_index({ x => x == names[i] }) is .Some(k) { g = mapped(face, 1, 0, k) } }
+                if g == 0 { g = post.get_cloned(names[i]) ?? 0 }
+            }
+            if g == 0 { g = mapped(face, 3, 0, 0xF000 + i) }
+            if g == 0 { g = mapped(face, 3, 0, i) }
+            if g == 0 { g = mapped(face, 1, 0, i) }
+            if g == 0 && c > 0 { g = mapped(face, 3, 1, c) }
+            if g == 0 && face.cmap == 0 { g = post.get_cloned(names[i]) ?? i }
+            t.gid[i] = g
+        }
+    } else if t.cff is .Some(x) {
+        if x.cid { for i in 0..256u64 { t.gid[i] = i } } else {
+            let by: Map<str, u64> = Map.new()
+            for i in 0..x.names.len() { by.insert(x.names[i].clone(), i) }
+            for i in 0..256u64 { t.gid[i] = by.get_cloned(names[i]) ?? (if differs || told { 0 } else { x.codes[i] }) }
+        }
+    }
+    if t.t1 is .Some(_) { for i in 0..256u64 { t.gid[i] = i } }
+    t.names = names
+    t
+}
+
+/// Names such as `a83` or `g83` that say nothing but the code they stand at.
+fn numbered(n: str) -> Option<u32> {
+    let b: [u8] = n
+    if b.len() < 2 || b.len() > 5 || !((b[0] >= 'a' && b[0] <= 'z') || (b[0] >= 'A' && b[0] <= 'Z')) { return .None }
+    let v: u32 = 0
+    for i in 1..b.len() { if !digit(b[i]) { return .None }; v = v * 10 + (b[i] - '0').to_u32() }
+    if v >= 32 && v < 127 { .Some(v) } else if v == 27 { .Some(0xFB00) } else if v == 28 { .Some(0xFB01) } else if v == 29 { .Some(0xFB02) } else if v == 30 { .Some(0xFB03) } else if v == 31 { .Some(0xFB04) } else { .Some(0) }
+}
+
+/// Finds the font program and works out what it is from its first bytes, whatever it is called.
+fn outlines(mut t: Type, mut f: File, desc: V) needs { std.sys.Fs } {
+    for k in ["FontFile2", "FontFile3", "FontFile"] {
+        let s = f.at(desc, k)
+        if !(s is .Stream { .. }) { continue }
+        let (d, _) = f.decode(s)
+        if d.len() < 16 { continue }
+        if starts(d, 0, b"OTTO") { if sfnt(d, b"CFF ") is .Some(p) { t.cff = Cff.read(d.view_of()[p.0..p.0 + p.1].to_vec()) } } else if starts(d, 0, b"%!") || d[0] == 128 { t.t1 = Type1.read(d) } else if d[0] == 1 && d[1] == 0 && d[2] < 32 && d[3] >= 1 && d[3] <= 4 { t.cff = Cff.read(d) } else { t.tt = vein.Face.bare(d, 0) }
+        if t.own() { return }
+    }
+}
+
+fn compound(mut t: Type, mut f: File, d: V, base: str) needs { std.sys.Fs } {
+    t.two = true
+    let ds = f.list(raw(d, "DescendantFonts"))
+    let k: V = if ds.len() > 0 { f.real(ds[0].clone()) } else { V.Null }
+    let desc = f.at(k, "FontDescriptor")
+    let (slot, lean) = stand_in(base, std.f64.max(num(f.at(desc, "Flags"), 0.0), 0.0).to_u64())
+    t.slot = slot
+    t.lean = lean
+    t.dw = num(f.at(k, "DW"), 1000.0)
+    outlines(mut t, mut f, desc)
+    let w = f.list(raw(k, "W"))
+    let i: u64 = 0
+    while i + 1 < w.len() {
+        let a = std.f64.max(num(f.real(w[i].clone()), 0.0), 0.0).to_u64()
+        let b = f.real(w[i + 1].clone())
+        if b is .Arr(v) { for j in 0..v.len() { t.wide.insert(a + j, num(f.real(v[j].clone()), 0.0)) }; i += 2 } else { let e = std.f64.max(num(b, 0.0), 0.0).to_u64(); let x = if i + 2 < w.len() { num(f.real(w[i + 2].clone()), 0.0) } else { 0.0 }; if e >= a && e - a < 70000 { for j in a..e + 1 { t.wide.insert(j, x) } }; i += 3 }
+    }
+    let enc = f.at(d, "Encoding")
+    if enc is .Stream { .. } { let (x, _) = f.decode(enc); t.codes = .Some(Codes.read(x)) } else if enc is .Name(n) { t.plain = holds(n, ["UCS2", "UTF16"]) }
+    let c2g = f.at(k, "CIDToGIDMap")
+    if c2g is .Stream { .. } { t.c2g = f.decode(c2g).0 }
+    if t.cff is .Some(x) { if x.cid { for g in 0..x.sets.len() { t.from.insert(x.sets[g], g) } } }
+}
+
+/// The next code of a string and how many bytes it took.
+fn Type.next(t: Type, s: [u8], i: u64) -> (u64, u64) {
+    if !t.two { return (s[i].to_u64(), 1) }
+    if t.codes is .Some(c) {
+        if c.sizes.len() > 0 {
+            let v: u64 = 0
+            for n in 0..std.num.min(4u64, s.len() - i) { v = v * 256 + s[i + n].to_u64(); for r in c.sizes { if r.0 == n + 1 && v >= r.1 && v <= r.2 { return (v, n + 1) } } }
+            return (s[i].to_u64(), std.num.min(c.sizes[0].0, s.len() - i))
+        }
+    }
+    if i + 1 < s.len() { (s[i].to_u64() * 256 + s[i + 1].to_u64(), 2) } else { (s[i].to_u64(), 1) }
+}
+
+fn Type.cid(t: Type, code: u64) -> u64 { if t.codes is .Some(c) { c.cid(code) } else { code } }
+
+/// Thousandths of an em.
+fn Type.width(t: Type, code: u64, cid: u64) -> f64 { if t.two { t.wide.lookup(cid) ?? t.dw } else if code < t.w.len() { t.w[code] } else { 0.0 } }
+
+fn Type.glyph(t: Type, code: u64, cid: u64) -> u64 {
+    if !t.two { return if code < t.gid.len() { t.gid[code] } else { 0 } }
+    if t.c2g.len() > 0 { return big(t.c2g, cid * 2, 2) }
+    if t.cff is .Some(x) { if x.cid { return t.from.lookup(cid) ?? 0 } }
+    cid
+}
+
+/// What the code says as text, empty when nobody knows.
+fn Type.says(t: Type, code: u64) -> str {
+    if t.said is .Some(c) { if c.said.get_cloned(code) is .Some(s) { return s } }
+    let c: u32 = if t.two { if t.plain { code.to_u32() } else { 0 } } else if code < t.chars.len() { t.chars[code] } else { 0 }
+    if c == 0 { return "" }
+    let b = std.bytes.Bytes.new()
+    let _ = b.push_scalar(c)
+    text(b)
+}

@@ -1,0 +1,234 @@
+/// The app's end of the network. The host only opens, moves bytes and closes; what is asked, how
+/// answers are read, redirects and patience are decided here, the same on every system.
+namespace atrium.wire
+
+/// What the host is asked to do.
+pub enum Want {
+    /// Listen on a port, for the whole network or for this computer alone.
+    Listen { port: u64, open: bool }
+    Deaf
+    Dial { id: u64, host: str, port: u64, tls: bool }
+    Send { id: u64, bytes: Vec<u8> }
+    /// Send a file in base64, a little at a time, once everything before it is on its way.
+    Pour { id: u64, path: str, size: u64 }
+    /// Close once everything sent before is on its way.
+    Shut(u64)
+}
+
+/// What the host has to tell. Lines that others opened have numbers from `CALLED` on.
+pub enum Heard {
+    Listening { port: u64, homes: Vec<str> }
+    Unheard(str)
+    Came { id: u64, peer: str }
+    Up(u64)
+    Bytes { id: u64, data: Vec<u8> }
+    Gone { id: u64, why: str }
+}
+
+pub const CALLED: u64 = 1 << 40
+
+/// A request to another machine, from the first word to the last.
+pub struct Fetch {
+    id: u64
+    line: u64
+    method: str
+    to: atrium.http.Url
+    heads: Vec<(str, str)>
+    body: Vec<atrium.http.Piece>
+    r: atrium.http.Reader
+    head: Option<atrium.http.Head>
+    up: bool
+    hops: u8
+    most: u64
+    began: f64
+    last: f64
+}
+
+pub enum News {
+    /// The answer began: its status and headers.
+    Head(atrium.http.Head)
+    Bytes(Vec<u8>)
+    Done
+    Failed(str)
+}
+
+pub struct Wire { wants: Vec<Want>, fetches: Vec<Fetch>, news: Vec<(u64, News)>, next: u64, homes: Vec<str>, port: u64, deaf: str }
+
+pub fn Wire.new() -> Wire { Wire { wants: [], fetches: [], news: [], next: 1, homes: [], port: 0, deaf: "" } }
+
+/// Milliseconds a machine has to pick up, and to go on once it has begun to answer.
+const PICKUP: f64 = 15000.0
+const STILL: f64 = 90000.0
+
+/// Asks another machine. The number that comes back is on all the news about it.
+pub fn Wire.fetch(mut w: Wire, now: f64, method: str, to: atrium.http.Url, move heads: Vec<(str, str)>, move body: Vec<u8>, most: u64) -> u64 { w.go(now, method, to, move heads, if body.len() > 0 { [.Raw(body)] } else { [] }, most) }
+
+/// The same for a body with files in it.
+pub fn Wire.post(mut w: Wire, now: f64, to: atrium.http.Url, move heads: Vec<(str, str)>, move body: Vec<atrium.http.Piece>, most: u64) -> u64 { w.go(now, "POST", to, move heads, move body, most) }
+
+fn Wire.go(mut w: Wire, now: f64, method: str, to: atrium.http.Url, move heads: Vec<(str, str)>, move body: Vec<atrium.http.Piece>, most: u64) -> u64 {
+    let id = w.next
+    w.next += 1
+    let f = Fetch { id, line: 0, method: method.clone(), to: to.clone(), heads, body, r: atrium.http.Reader.new(true, most), head: .None, up: false, hops: 0, most, began: now, last: now }
+    w.dial(mut f, now)
+    w.fetches.push(f)
+    id
+}
+
+fn Wire.dial(mut w: Wire, mut f: Fetch, now: f64) {
+    f.line = w.next
+    w.next += 1
+    f.r = atrium.http.Reader.new(true, f.most)
+    f.head = .None
+    f.up = false
+    f.began = now
+    f.last = now
+    w.wants.push(.Dial { id: f.line, host: f.to.host.clone(), port: f.to.port, tls: f.to.tls })
+}
+
+/// Nobody wants the answer any more.
+pub fn Wire.drop(mut w: Wire, id: u64) {
+    let .Some(i) = w.fetches.find_index({ f => f.id == id }) else { return }
+    let l = w.fetches[i].line
+    w.wants.push(.Shut(l))
+    w.fetches.retain { f => f.id != id }
+    w.news.retain { n => n.0 != id }
+}
+
+pub fn Wire.busy(w: Wire, id: u64) -> bool { w.fetches.find_index({ f => f.id == id }) is .Some(_) }
+
+fn Wire.end(mut w: Wire, i: u64, move n: News) {
+    let (id, l) = (w.fetches[i].id, w.fetches[i].line)
+    w.fetches.retain { f => f.id != id }
+    w.wants.push(.Shut(l))
+    w.news.push((id, n))
+}
+
+/// Takes what the host heard on a line that was opened from here. False when it isn't one.
+pub fn Wire.hear(mut w: Wire, h: Heard, now: f64) -> bool {
+    let id = match h { .Up(id) | .Bytes { id, .. } | .Gone { id, .. } => id, _ => 0 }
+    if id == 0 || id >= CALLED { return false }
+    let .Some(i) = w.fetches.find_index({ f => f.line == id }) else { return true }
+    w.fetches[i].last = now
+    match h {
+        .Up(_) => {
+            w.fetches[i].up = true
+            let body = std.mem.replace(mut w.fetches[i].body, Vec.new<atrium.http.Piece>())
+            let o = atrium.http.ask_head(w.fetches[i].method, w.fetches[i].to, w.fetches[i].heads, atrium.http.length(body))
+            for p in body { match p {
+                .Raw(x) => { o.push_bytes(x); w.wants.push(.Send { id, bytes: std.mem.replace(mut o, Vec.new<u8>()) }) },
+                .File { name, size } => w.wants.push(.Pour { id, path: name.clone(), size }),
+            } }
+            if o.len() > 0 { w.wants.push(.Send { id, bytes: o }) }
+        },
+        .Bytes { data, .. } => { w.fetches[i].r.feed(data); w.read(i, now) },
+        .Gone { why, .. } => {
+            let f = w.fetches[i]
+            let (up, had) = (f.up, f.head is .Some(_))
+            if had && w.fetches[i].r.shut() { w.end(i, .Done); return true }
+            let to = w.fetches[i].to.at()
+            w.end(i, .Failed(if !up { if why.is_empty() { "$to didn't pick up. Is it on, and is the address right?" } else { why.clone() } } else if !why.is_empty() { why.clone() } else if had { "$to hung up in the middle of its answer." } else { "$to hung up without an answer." }))
+        },
+        _ => (),
+    }
+    true
+}
+
+fn Wire.read(mut w: Wire, i: u64, now: f64) {
+    loop {
+        match w.fetches[i].r.next() {
+            .More => return,
+            .Head(h) => {
+                let st = h.status()
+                if st >= 100 && st < 200 { w.fetches[i].head = .None; if w.fetches[i].r.next() is .End { () }; continue }
+                let to = h.get("location")
+                // Followed only for what can be asked twice without harm, and never from a safe line to an open one.
+                if (st == 301 || st == 302 || st == 303 || st == 307 || st == 308) && !to.is_empty() && w.fetches[i].method == "GET" && w.fetches[i].hops < 6 {
+                    let from = w.fetches[i].to.clone()
+                    if from.to(to) is .Some(u) { if u.tls || !from.tls {
+                        w.wants.push(.Shut(w.fetches[i].line))
+                        let f = w.fetches[i].clone()
+                        // Keys are for the machine they were meant for.
+                        if u.host != from.host { f.heads.retain { x => { let l = std.text.lower(x.0); l != "authorization" && l != "x-api-key" } } }
+                        f.to = u
+                        f.hops += 1
+                        w.dial(mut f, now)
+                        w.fetches[i] = f
+                        return
+                    } }
+                }
+                w.fetches[i].head = .Some(h.clone())
+                w.news.push((w.fetches[i].id, .Head(h)))
+            },
+            .Body(b) => w.news.push((w.fetches[i].id, .Bytes(b))),
+            .End => { w.end(i, .Done); return },
+            .Bad(n) => { let to = w.fetches[i].to.at(); w.end(i, .Failed(if n == 413 { "$to sent more than can be taken at once." } else { "What $to sent isn't HTTP." })); return },
+        }
+    }
+}
+
+/// Gives up on machines that don't pick up, and on downloads that stand still. A model may think as
+/// long as it likes before its first word.
+pub fn Wire.tide(mut w: Wire, now: f64) {
+    let i: u64 = 0
+    while i < w.fetches.len() {
+        let f = w.fetches[i]
+        let late = if !f.up { now - f.began > PICKUP } else { f.head is .Some(_) && now - f.last > STILL && f.method == "GET" }
+        if late { let (to, up) = (f.to.at(), f.up); w.end(i, .Failed(if up { "$to stopped in the middle of its answer." } else { "$to didn't pick up. Is it on, and is the address right?" })) } else { i += 1 }
+    }
+}
+
+/// When `tide` has something to do next.
+pub fn Wire.due(w: Wire) -> f64 {
+    let t: f64 = 1.0e300
+    for f in w.fetches { t = std.f64.min(t, if !f.up { f.began + PICKUP + 1.0 } else if f.head is .Some(_) && f.method == "GET" { f.last + STILL + 1.0 } else { 1.0e300 }) }
+    t
+}
+
+pub fn Wire.take(mut w: Wire) -> Vec<(u64, News)> { std.mem.replace(mut w.news, Vec.new<(u64, News)>()) }
+
+// ── Tests ───────────────────────────────────────────────────────────────────────────────────
+
+fn told(mut w: Wire) -> str {
+    let o: str = ""
+    for n in w.take() { match n.1 { .Head(h) => o.push("[${h.status()}]"), .Bytes(b) => o.push(std.text.from_utf8_lossy(b)), .Done => o.push("."), .Failed(s) => o.push("!$s") } }
+    o
+}
+
+fn line_of(mut w: Wire) -> u64 { let l: u64 = 0; for x in w.wants { if x is .Dial { id, .. } { l = id } }; l }
+
+test "a request is sent once the line is up, and its answer told in pieces" {
+    let w = Wire.new()
+    let .Some(u) = atrium.http.url("http://box:3000/files/a.pdf") else { return }
+    let id = w.fetch(0.0, "GET", u, [], [], 1000)
+    let l = line_of(mut w)
+    assert w.hear(.Up(l), 1.0) && w.wants.len() == 2
+    assert w.hear(.Bytes { id: l, data: std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc") }, 2.0) && told(mut w) == "[200]abc" && w.busy(id)
+    assert w.hear(.Bytes { id: l, data: std.bytes.of_str("def") }, 3.0) && told(mut w) == "def." && !w.busy(id)
+    assert !w.hear(.Bytes { id: CALLED + 1, data: [] }, 3.0)
+}
+
+test "redirects are followed, but keys stay home" {
+    let w = Wire.new()
+    let .Some(u) = atrium.http.url("http://box/a") else { return }
+    let _ = w.fetch(0.0, "GET", u, [("Authorization", "Bearer x"), ("Accept", "y")], [], 1000)
+    let l = line_of(mut w)
+    let _ = w.hear(.Up(l), 1.0)
+    let _ = w.hear(.Bytes { id: l, data: std.bytes.of_str("HTTP/1.1 302 Found\r\nLocation: http://other/b\r\nContent-Length: 0\r\n\r\n") }, 2.0)
+    let l2 = line_of(mut w)
+    assert l2 != l && told(mut w) == "" && w.fetches[0].to.host == "other" && w.fetches[0].heads.len() == 1
+    let _ = w.hear(.Up(l2), 3.0)
+    let _ = w.hear(.Bytes { id: l2, data: std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\nhi") }, 4.0)
+    let _ = w.hear(.Gone { id: l2, why: "" }, 5.0)
+    assert told(mut w) == "[200]hi."
+}
+
+test "who doesn't pick up is given up" {
+    let w = Wire.new()
+    let .Some(u) = atrium.http.url("box:9") else { return }
+    let _ = w.fetch(0.0, "POST", u, [], [1u8], 1000)
+    w.tide(14000.0)
+    assert told(mut w) == "" && w.due() < 15100.0
+    w.tide(16000.0)
+    assert told(mut w).contains("didn't pick up") && w.fetches.len() == 0
+}

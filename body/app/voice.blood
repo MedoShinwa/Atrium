@@ -1,0 +1,110 @@
+/// Speaking instead of typing: the host records, a model of the server that can hear writes it down,
+/// and the words are put where the caret is.
+namespace atrium.ai
+
+/// What is being recorded: whether it goes on, since when, for which talk, how loud it was, and the
+/// sound itself in 16 bits, one ear, 16,000 times a second.
+pub struct Mic { on: bool, began: f64, chat: str, loud: Vec<f32>, data: Vec<u8> }
+
+const RATE: u64 = 16000
+/// Ten minutes.
+const LONGEST: u64 = RATE * 2 * 600
+
+/// The model that writes down speech: the one that was chosen, else one that hears and is in memory,
+/// else any that hears.
+pub fn ear(b: atrium.body.Body) -> str {
+    let p = atrium.app.pref(b.app, "ai_ear")
+    if !p.is_empty() && b.ai.models.find_index({ m => m.id == p }) is .Some(_) { return p }
+    if is_far(b.app) { return "" }
+    let best: Option<u64> = .None
+    for i in 0..b.ai.models.len() {
+        if !b.ai.models[i].hears { continue }
+        let better = if best is .Some(k) { b.ai.models[i].state is .Loaded && !(b.ai.models[k].state is .Loaded) || std.text.lower(b.ai.models[i].id).contains("asr") && !std.text.lower(b.ai.models[k].id).contains("asr") } else { true }
+        if better { best = .Some(i) }
+    }
+    if best is .Some(k) { return b.ai.models[k].id.clone() }
+    if b.ai.props.get_cloned_str("") is .Some(q) { if q.hears { return model(b.app) } }
+    ""
+}
+
+pub fn listen_to(mut b: atrium.body.Body, id: str) {
+    if b.ai.mic.on { return }
+    b.ai.mic = Mic { on: true, began: b.app.now, chat: id.clone(), loud: [], data: [] }
+    b.asks.push(atrium.app.Fx { name: "mic", args: ["on"] })
+    b.dirty = true
+}
+
+/// The host has recorded a little more, or can't.
+pub fn sound(mut b: atrium.body.Body, d: Vec<u8>, why: str) {
+    if !b.ai.mic.on { return }
+    b.dirty = true
+    if !why.is_empty() { b.ai.mic.on = false; b.ai.mic.data = []; atrium.app.drip(mut b.app, why, true); return }
+    b.ai.mic.data.push_bytes(d)
+    let top: i64 = 0
+    let i: u64 = 0
+    while i + 1 < d.len() { let v = (d[i].to_i64() | d[i + 1].to_i64() << 8); if v > 32767 { v -= 65536 }; top = std.num.max(top, if v < 0 { -v } else { v }); i += 2 }
+    b.ai.mic.loud.push(std.f32.min(top.to_f32() / 20000.0, 1.0))
+    if b.ai.mic.data.len() > LONGEST { hush(mut b, true) }
+}
+
+/// Stops recording. The words are only written down when they are wanted.
+pub fn hush(mut b: atrium.body.Body, want: bool) {
+    if !b.ai.mic.on { return }
+    b.asks.push(atrium.app.Fx { name: "mic", args: ["off"] })
+    b.ai.mic.on = false
+    b.dirty = true
+    let d = std.mem.replace(mut b.ai.mic.data, Vec.new<u8>())
+    if !want { return }
+    if d.len() < RATE / 2 { atrium.app.drip(mut b.app, "That was too short to write down.", false); return }
+    let m = ear(b)
+    if m.is_empty() { atrium.app.drip(mut b.app, "No model of this server can hear.", true); return }
+    let .Some(u) = atrium.http.url("${base(b.app)}/v1/audio/transcriptions") else { return }
+    let seam = "atrium-7f3a91c2"
+    let o: Vec<u8> = []
+    let fields: Vec<(str, str)> = [("model", m), ("response_format", "json")]
+    let l = atrium.app.pref(b.app, "ai_lang").trim().clone()
+    if !l.is_empty() { fields.push(("language", l)) }
+    for f in fields { o.push_str("--$seam\r\nContent-Disposition: form-data; name=\"${f.0}\"\r\n\r\n${f.1}\r\n") }
+    o.push_str("--$seam\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
+    o.push_bytes(wav(d))
+    o.push_str("\r\n--$seam--\r\n")
+    let h: Vec<(str, str)> = [("Content-Type", "multipart/form-data; boundary=$seam"), ("Accept", "application/json")]
+    let k = key(b, "open")
+    if !k.is_empty() { h.push(("Authorization", "Bearer $k")) }
+    let now = b.app.now
+    let id = b.wire.fetch(now, "POST", u, h, o, 4_000_000)
+    b.ai.small.push(Small { fetch: id, what: "hear:${b.ai.mic.chat}", status: 0, got: [] })
+}
+
+/// Whether what was said is being written down for this talk.
+pub fn writing(b: atrium.body.Body, id: str) -> bool { asking(b, "hear:$id") }
+
+fn wav(d: Vec<u8>) -> Vec<u8> {
+    let o: Vec<u8> = []
+    let four = [36 + d.len(), 16, RATE, RATE * 2, d.len()]
+    let put: [(str, u64, u64); 12] = [("RIFF", 0, 0), ("", four[0], 4), ("WAVEfmt ", 0, 0), ("", four[1], 4), ("", 1, 2), ("", 1, 2), ("", four[2], 4), ("", four[3], 4), ("", 2, 2), ("", 16, 2), ("data", 0, 0), ("", four[4], 4)]
+    for p in put { if p.2 == 0 { o.push_str(p.0) } else { for i in 0..p.2 { o.push((p.1 >> (8 * i) & 255).to_u8()) } } }
+    o.push_bytes(d)
+    o
+}
+
+fn written_down(mut b: atrium.body.Body, id: str, status: u64, got: Vec<u8>) {
+    if status != 200 { atrium.app.drip(mut b.app, atrium.talk.trouble(.Open, status, got), true); return }
+    let t = clean_speech(atrium.mcp.text(atrium.mcp.read(got) ?? std.json.Value.Null, "text"))
+    if t.is_empty() { atrium.app.drip(mut b.app, "No words were heard.", false); return }
+    atrium.body.dictated(mut b, id, t)
+}
+
+/// Models that write down speech like to say in which language it was: `language English<asr_text>…`.
+fn clean_speech(s: str) -> str {
+    let t = s.clone()
+    if atrium.http.spot(t, "<asr_text>") is .Some(i) { t = t[i + 10..t.len()].clone() }
+    for x in ["</asr_text>", "<|endoftext|>", "<|im_end|>"] { t = t.replace(x, "") }
+    t.trim().clone()
+}
+
+test "a recording is a whole WAV file, and marks around speech go" {
+    let w = wav([1u8, 0, 2, 0])
+    assert w.len() == 48 && std.text.from_utf8_lossy(w[0..4]) == "RIFF" && std.text.from_utf8_lossy(w[36..40]) == "data" && w[40] == 4 && w[24] == 128 && w[25] == 62
+    assert clean_speech("language English<asr_text> Heart failure ") == "Heart failure" && clean_speech("hi") == "hi"
+}

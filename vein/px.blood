@@ -1,0 +1,633 @@
+/// Pixels: clipped fills, rounded boxes, anti-aliased paths and coverage masks over a 32-bit
+/// surface laid out the way Windows wants it (blue in the low byte).
+namespace vein
+
+@derive(Copy, Eq)
+pub struct Box { x: i64, y: i64, w: i64, h: i64 }
+
+pub fn Box.new(x: i64, y: i64, w: i64, h: i64) -> Box { Box { x, y, w, h } }
+pub fn Box.empty(b: Box) -> bool { b.w <= 0 || b.h <= 0 }
+pub fn Box.right(b: Box) -> i64 { b.x + b.w }
+pub fn Box.bottom(b: Box) -> i64 { b.y + b.h }
+pub fn Box.has(b: Box, x: i64, y: i64) -> bool { x >= b.x && y >= b.y && x < b.x + b.w && y < b.y + b.h }
+
+pub fn Box.cut(a: Box, b: Box) -> Box {
+    let x = std.num.max(a.x, b.x)
+    let y = std.num.max(a.y, b.y)
+    let r = std.num.min(a.x + a.w, b.x + b.w)
+    let e = std.num.min(a.y + a.h, b.y + b.h)
+    Box { x, y, w: std.num.max(r - x, 0), h: std.num.max(e - y, 0) }
+}
+
+pub fn Box.join(a: Box, b: Box) -> Box {
+    if a.empty() { return b }
+    if b.empty() { return a }
+    let x = std.num.min(a.x, b.x)
+    let y = std.num.min(a.y, b.y)
+    Box { x, y, w: std.num.max(a.x + a.w, b.x + b.w) - x, h: std.num.max(a.y + a.h, b.y + b.h) - y }
+}
+
+/// Grown (or shrunk) on every side.
+pub fn Box.grow(b: Box, by: i64) -> Box { Box { x: b.x - by, y: b.y - by, w: b.w + 2 * by, h: b.h + 2 * by } }
+
+/// `x, y` is where its first pixel lies, so that a surface can be a small part of a window.
+pub struct Surface { w: u64, h: u64, px: Vec<u32>, x: i64 = 0, y: i64 = 0 }
+
+pub fn Surface.new(w: u64, h: u64) -> Surface { Surface { w, h, px: Vec.filled(w * h, 0xFF000000) } }
+pub fn Surface.bounds(s: Surface) -> Box { Box { x: s.x, y: s.y, w: s.w.to_i64(), h: s.h.to_i64() } }
+
+/// `0xAARRGGBB`.
+pub fn alpha(c: u32) -> u32 { c >> 24 }
+
+/// The same colour, `a` of 255 as strong.
+pub fn fade(c: u32, a: u32) -> u32 { (c & 0xFFFFFF) | (((c >> 24) * a / 255) << 24) }
+
+/// `s` over `d` with weight `a` of 256.
+@inline @overflow(wrap)
+pub fn mix(d: u32, s: u32, a: u32) -> u32 {
+    let b = 256 - a
+    let rb = (((d & 0xFF00FF) * b + (s & 0xFF00FF) * a) >> 8) & 0xFF00FF
+    let g = (((d & 0xFF00) * b + (s & 0xFF00) * a) >> 8) & 0xFF00
+    0xFF000000 | rb | g
+}
+
+/// Blends two opaque colours, `t` from 0 to 1.
+pub fn blend(a: u32, b: u32, t: f64) -> u32 { mix(a, b, (vein.within64(t, 0.0, 1.0) * 256.0).to_u32()) }
+
+@overflow(wrap)
+priv fn span(mut row: [u32], c: u32) {
+    let a = alpha(c)
+    if a == 255 {
+        for i in 0..row.len() { row[i] = c }
+    } else if a > 0 {
+        let w = a + (a >> 7)
+        for i in 0..row.len() { row[i] = mix(row[i], c, w) }
+    }
+}
+
+pub fn Surface.fill(mut s: Surface, clip: Box, b: Box, c: u32) {
+    let r = b.cut(clip).cut(s.bounds())
+    if r.empty() || alpha(c) == 0 { return }
+    let x = (r.x - s.x).to_u64()
+    let w = r.w.to_u64()
+    for y in (r.y - s.y).to_u64()..(r.y + r.h - s.y).to_u64() {
+        let at = y * s.w + x
+        span(mut s.px.slice_mut(at, at + w), c)
+    }
+}
+
+/// A box with round corners. `ring` above zero leaves only a border that wide.
+pub fn Surface.round(mut s: Surface, clip: Box, x: f32, y: f32, w: f32, h: f32, r0: f32, ring: f32, c: u32) {
+    if alpha(c) == 0 || w <= 0.0 || h <= 0.0 { return }
+    let r = std.f32.min(r0, std.f32.min(w, h) / 2.0)
+    let b = Box { x: std.f32.floor(x).to_i64(), y: std.f32.floor(y).to_i64(), w: (std.f32.ceil(x + w) - std.f32.floor(x)).to_i64(), h: (std.f32.ceil(y + h) - std.f32.floor(y)).to_i64() }
+    let k = b.cut(clip).cut(s.bounds())
+    if k.empty() { return }
+    let whole = x == std.f32.floor(x) && y == std.f32.floor(y) && w == std.f32.floor(w) && h == std.f32.floor(h)
+    let cx = x + w / 2.0
+    let cy = y + h / 2.0
+    let hx = w / 2.0 - r
+    let hy = h / 2.0 - r
+    let aa = alpha(c).to_f32()
+    let edge = std.f32.ceil(r + ring + 1.0).to_i64()
+    for yy in k.y..k.y + k.h {
+        let row = (yy - s.y).to_u64() * s.w
+        // Away from the corners a filled box is a plain run.
+        let mid = whole && ring <= 0.0 && yy >= b.y + edge && yy < b.y + b.h - edge
+        if mid {
+            span(mut s.px.slice_mut(row + (k.x - s.x).to_u64(), row + (k.x + k.w - s.x).to_u64()), c)
+            continue
+        }
+        let py = yy.to_f32() + 0.5
+        let xx = k.x
+        while xx < k.x + k.w {
+            if whole && xx == std.num.max(b.x + edge, k.x) && xx < b.x + b.w - edge {
+                let e = std.num.min(b.x + b.w - edge, k.x + k.w)
+                let inside = ring <= 0.0 || py < y + ring || py > y + h - ring
+                if inside && (ring <= 0.0 || ring == std.f32.floor(ring)) { span(mut s.px.slice_mut(row + (xx - s.x).to_u64(), row + (e - s.x).to_u64()), c); xx = e; continue }
+                if !inside { xx = e; continue }
+            }
+            let dx = std.f32.max(std.f32.abs(xx.to_f32() + 0.5 - cx) - hx, 0.0)
+            let dy = std.f32.max(std.f32.abs(py - cy) - hy, 0.0)
+            let d = std.f32.sqrt(dx * dx + dy * dy) - r
+            let cov = vein.within32(0.5 - d, 0.0, 1.0)
+            if ring > 0.0 { cov = std.f32.min(cov, vein.within32(d + ring + 0.5, 0.0, 1.0)) }
+            if cov > 0.0 {
+                let i = row + (xx - s.x).to_u64()
+                s.px[i] = mix(s.px[i], c, (aa * cov * 1.0039).to_u32())
+            }
+            xx += 1
+        }
+    }
+}
+
+/// Paints a coverage mask in one colour.
+@overflow(wrap)
+pub fn Surface.mask(mut s: Surface, clip: Box, x: i64, y: i64, w: u64, h: u64, m: [u8], c: u32) {
+    let r = Box { x, y, w: w.to_i64(), h: h.to_i64() }.cut(clip).cut(s.bounds())
+    if r.empty() { return }
+    let a = alpha(c)
+    let n = r.w.to_u64()
+    for yy in 0..r.h.to_u64() {
+        let src = (yy + (r.y - y).to_u64()) * w + (r.x - x).to_u64()
+        let dst = (yy + (r.y - s.y).to_u64()) * s.w + (r.x - s.x).to_u64()
+        let row: [u32] = s.px.slice_mut(dst, dst + n)
+        let cov = m[src..src + n]
+        for i in 0..n {
+            let v = cov[i].to_u32()
+            if v != 0 {
+                if v == 255 && a == 255 { row[i] = c } else { let t = v * a / 255; row[i] = mix(row[i], c, t + (t >> 7)) }
+            }
+        }
+    }
+}
+
+/// Copies premultiplied pixels.
+@overflow(wrap)
+pub fn Surface.image(mut s: Surface, clip: Box, x: i64, y: i64, w: u64, h: u64, m: [u32]) {
+    let r = Box { x, y, w: w.to_i64(), h: h.to_i64() }.cut(clip).cut(s.bounds())
+    // A picture with fewer pixels than it says is left out rather than read past its end.
+    if r.empty() || m.len() < w * h { return }
+    let n = r.w.to_u64()
+    for yy in 0..r.h.to_u64() {
+        let src = (yy + (r.y - y).to_u64()) * w + (r.x - x).to_u64()
+        let dst = (yy + (r.y - s.y).to_u64()) * s.w + (r.x - s.x).to_u64()
+        let row: [u32] = s.px.slice_mut(dst, dst + n)
+        let from = m[src..src + n]
+        for i in 0..n {
+            let p = from[i]
+            let a = p >> 24
+            if a == 255 { row[i] = p } else if a != 0 {
+                let b = 256 - (a + (a >> 7))
+                let d = row[i]
+                row[i] = 0xFF000000 | ((((d & 0xFF00FF) * b) >> 8 & 0xFF00FF) + (p & 0xFF00FF)) | ((((d & 0xFF00) * b) >> 8 & 0xFF00) + (p & 0xFF00))
+            }
+        }
+    }
+}
+
+/// Nearest-pixel stretch into `b`; only for the moment before a picture of the right size exists.
+pub fn Surface.stretch(mut s: Surface, clip: Box, b: Box, w: u64, h: u64, m: [u32]) {
+    let r = b.cut(clip).cut(s.bounds())
+    if r.empty() || w == 0 || h == 0 || m.len() < w * h { return }
+    for yy in r.y..r.bottom() {
+        let sy = std.num.min(((yy - b.y).to_u64() * h) / b.h.to_u64(), h - 1) * w
+        let dst = (yy - s.y).to_u64() * s.w
+        for xx in r.x..r.right() {
+            let p = m[sy + std.num.min(((xx - b.x).to_u64() * w) / b.w.to_u64(), w - 1)]
+            let a = p >> 24
+            let i = dst + (xx - s.x).to_u64()
+            if a == 255 { s.px[i] = p } else if a != 0 {
+                let q = 256 - (a + (a >> 7))
+                let d = s.px[i]
+                s.px[i] = 0xFF000000 | ((((d & 0xFF00FF) * q) >> 8 & 0xFF00FF) + (p & 0xFF00FF)) | ((((d & 0xFF00) * q) >> 8 & 0xFF00) + (p & 0xFF00))
+            }
+        }
+    }
+}
+
+// ── Paths ───────────────────────────────────────────────────────────────────────────────────
+
+/// Signed-area accumulation: each edge adds its exact coverage once, and one sweep turns the sums
+/// into a mask. No supersampling, no sorting.
+pub struct Raster { x: i64, y: i64, w: u64, h: u64, acc: Vec<f32> }
+
+pub fn Raster.new() -> Raster { Raster { x: 0, y: 0, w: 0, h: 0, acc: [] } }
+
+pub fn Raster.reset(mut r: Raster, b: Box) {
+    r.x = b.x
+    r.y = b.y
+    r.w = b.w.to_u64()
+    r.h = b.h.to_u64()
+    let n = (r.w + 2) * r.h
+    r.acc.clear()
+    r.acc.reserve(n)
+    for _ in 0..n { r.acc.push(0.0) }
+}
+
+pub fn Raster.line(mut r: Raster, ax0: f32, ay0: f32, bx0: f32, by0: f32) {
+    if ay0 == by0 || r.w == 0 { return }
+    let (ox, oy) = (r.x.to_f32(), r.y.to_f32())
+    let (ax, ay, bx, by) = (ax0 - ox, ay0 - oy, bx0 - ox, by0 - oy)
+    let dir: f32 = 1.0
+    if ay > by { dir = -1.0; let t = ax; ax = bx; bx = t; let u = ay; ay = by; by = u }
+    let hh = r.h.to_f32()
+    if by <= 0.0 || ay >= hh { return }
+    let dxdy = (bx - ax) / (by - ay)
+    let x = ax
+    if ay < 0.0 { x -= ay * dxdy; ay = 0.0 }
+    let last = std.f32.min(by, hh)
+    let ww = r.w.to_f32()
+    let row = r.w + 2
+    let y = std.f32.floor(ay).to_u64()
+    let end = std.f32.ceil(last).to_u64()
+    while y < end {
+        let y0 = std.f32.max(y.to_f32(), ay)
+        let y1 = std.f32.min(y.to_f32() + 1.0, last)
+        let dy = y1 - y0
+        let xn = x + dxdy * dy
+        let d = dy * dir
+        let at = y * row
+        // Left of the box counts in full; right of it counts for nothing. An edge that crosses a side
+        // is cut there, so that a shape looks the same whichever part of it is painted.
+        let (lo, hi) = (std.f32.min(x, xn), std.f32.max(x, xn))
+        if lo < 0.0 || hi > ww {
+            let l = if hi <= 0.0 { 1.0 } else if lo < 0.0 { -lo / (hi - lo) } else { 0.0 }
+            let q = if lo >= ww { 1.0 } else if hi > ww { (hi - ww) / (hi - lo) } else { 0.0 }
+            r.acc[at] += d * l
+            d = d * std.f32.max(1.0 - l - q, 0.0)
+        }
+        let xa = vein.within32(lo, 0.0, ww)
+        let xb = vein.within32(hi, 0.0, ww)
+        let x0f = std.f32.floor(xa)
+        let x0 = x0f.to_u64()
+        let x1c = std.f32.ceil(xb)
+        let x1 = x1c.to_u64()
+        if x1 <= x0 + 1 {
+            let m = 0.5 * (xa + xb) - x0f
+            r.acc[at + x0] += d - d * m
+            r.acc[at + x0 + 1] += d * m
+        } else {
+            let s = 1.0 / (xb - xa)
+            let xf = xa - x0f
+            let a0 = 0.5 * s * (1.0 - xf) * (1.0 - xf)
+            let e = xb - x1c + 1.0
+            let am = 0.5 * s * e * e
+            r.acc[at + x0] += d * a0
+            if x1 == x0 + 2 {
+                r.acc[at + x0 + 1] += d * (1.0 - a0 - am)
+            } else {
+                let a1 = s * (1.5 - xf)
+                r.acc[at + x0 + 1] += d * (a1 - a0)
+                for xi in x0 + 2..x1 - 1 { r.acc[at + xi] += d * s }
+                let a2 = a1 + (x1 - x0 - 3).to_f32() * s
+                r.acc[at + x1 - 1] += d * (1.0 - a2 - am)
+            }
+            r.acc[at + x1] += d * am
+        }
+        x = xn
+        y += 1
+    }
+}
+
+pub fn Raster.quad(mut r: Raster, ax: f32, ay: f32, cx: f32, cy: f32, bx: f32, by: f32) {
+    let ddx = ax - 2.0 * cx + bx
+    let ddy = ay - 2.0 * cy + by
+    let n = vein.within32(std.f32.ceil(std.f32.sqrt(std.f32.sqrt(ddx * ddx + ddy * ddy) * 1.6)), 1.0, 24.0).to_u64()
+    let (px, py) = (ax, ay)
+    for i in 1..n + 1 {
+        let t = i.to_f32() / n.to_f32()
+        let u = 1.0 - t
+        let x = u * u * ax + 2.0 * u * t * cx + t * t * bx
+        let y = u * u * ay + 2.0 * u * t * cy + t * t * by
+        r.line(px, py, x, y)
+        px = x
+        py = y
+    }
+}
+
+/// Turns the sums into 0..255 coverage. Overlaps count once.
+pub fn Raster.finish(r: Raster, mut out: Vec<u8>) {
+    out.reserve(r.w * r.h)
+    for y in 0..r.h {
+        let at = y * (r.w + 2)
+        let sum: f32 = 0.0
+        for x in 0..r.w {
+            sum += r.acc[at + x]
+            let v = std.f32.abs(sum)
+            out.push((std.f32.min(v, 1.0) * 255.0 + 0.5).to_u8())
+        }
+    }
+}
+
+/// Paints the accumulated path straight onto a surface.
+pub fn Surface.path(mut s: Surface, clip: Box, r: Raster, c: u32) {
+    let a = alpha(c).to_f32() * 1.0039
+    let k = Box { x: r.x, y: r.y, w: r.w.to_i64(), h: r.h.to_i64() }.cut(clip).cut(s.bounds())
+    for yy in k.y..k.y + k.h {
+        let at = (yy - r.y).to_u64() * (r.w + 2)
+        let row = (yy - s.y).to_u64() * s.w
+        let sum: f32 = 0.0
+        for i in 0..r.w {
+            sum += r.acc[at + i]
+            let xx = r.x + i.to_i64()
+            if xx < k.x || xx >= k.x + k.w { continue }
+            let v = std.f32.min(std.f32.abs(sum), 1.0)
+            if v > 0.003 {
+                let p = row + (xx - s.x).to_u64()
+                s.px[p] = mix(s.px[p], c, (a * v).to_u32())
+            }
+        }
+    }
+}
+
+/// A flattened outline: points in order, `ends` marks where each contour stops.
+pub struct Path { pts: Vec<f32>, ends: Vec<u64>, closed: Vec<bool> }
+
+pub fn Path.new() -> Path { Path { pts: [], ends: [], closed: [] } }
+pub fn Path.clear(mut p: Path) { p.pts.clear(); p.ends.clear(); p.closed.clear() }
+pub fn Path.point(mut p: Path, x: f32, y: f32) { p.pts.push(if x == x { x } else { 0.0 }); p.pts.push(if y == y { y } else { 0.0 }) }
+pub fn Path.end(mut p: Path, closed: bool) {
+    let n = p.pts.len() / 2
+    let from = if p.ends.len() > 0 { p.ends[p.ends.len() - 1] } else { 0 }
+    if n > from { p.ends.push(n); p.closed.push(closed) }
+}
+
+pub fn Path.cubic(mut p: Path, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, dx: f32, dy: f32) {
+    let l = std.f32.abs(bx - ax) + std.f32.abs(by - ay) + std.f32.abs(cx - bx) + std.f32.abs(cy - by) + std.f32.abs(dx - cx) + std.f32.abs(dy - cy)
+    let n = vein.within32(std.f32.sqrt(l) * 1.3, 3.0, 40.0).to_u64()
+    for i in 1..n + 1 {
+        let t = i.to_f32() / n.to_f32()
+        let u = 1.0 - t
+        let (k0, k1, k2, k3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+        p.point(k0 * ax + k1 * bx + k2 * cx + k3 * dx, k0 * ay + k1 * by + k2 * cy + k3 * dy)
+    }
+}
+
+pub fn Path.bounds(p: Path, pad0: f32) -> Box {
+    let pad = vein.within32(pad0, 0.0, 1.0e6)
+    if p.pts.len() < 2 { return Box.new(0, 0, 0, 0) }
+    let (x0, y0, x1, y1): (f32, f32, f32, f32) = (1.0e9, 1.0e9, -1.0e9, -1.0e9)
+    for i in 0..p.pts.len() / 2 {
+        x0 = std.f32.min(x0, p.pts[2 * i])
+        x1 = std.f32.max(x1, p.pts[2 * i])
+        y0 = std.f32.min(y0, p.pts[2 * i + 1])
+        y1 = std.f32.max(y1, p.pts[2 * i + 1])
+    }
+    // Points gone astray in a damaged font stay countable.
+    x0 = vein.within32(x0, -1.0e6, 1.0e6)
+    y0 = vein.within32(y0, -1.0e6, 1.0e6)
+    x1 = vein.within32(x1, x0, 1.0e6)
+    y1 = vein.within32(y1, y0, 1.0e6)
+    let x = std.f32.floor(x0 - pad).to_i64()
+    let y = std.f32.floor(y0 - pad).to_i64()
+    Box { x, y, w: std.f32.ceil(x1 + pad).to_i64() - x + 1, h: std.f32.ceil(y1 + pad).to_i64() - y + 1 }
+}
+
+pub fn Path.fill(p: Path, mut r: Raster) {
+    let from: u64 = 0
+    for e in p.ends {
+        for i in from..e {
+            let j = if i + 1 < e { i + 1 } else { from }
+            r.line(p.pts[2 * i], p.pts[2 * i + 1], p.pts[2 * j], p.pts[2 * j + 1])
+        }
+        from = e
+    }
+}
+
+/// Round caps and joins, any width. `dash` above zero breaks the line into on and off runs.
+pub fn Path.stroke(p: Path, mut r: Raster, width: f32, dash: f32) {
+    let h = width / 2.0
+    let from: u64 = 0
+    for k in 0..p.ends.len() {
+        let e = p.ends[k]
+        let last = if p.closed[k] { e } else { e - 1 }
+        let run: f32 = 0.0
+        for i in from..last {
+            let j = if i + 1 < e { i + 1 } else { from }
+            let (ax, ay, bx, by) = (p.pts[2 * i], p.pts[2 * i + 1], p.pts[2 * j], p.pts[2 * j + 1])
+            if dash > 0.0 {
+                let dx = bx - ax
+                let dy = by - ay
+                let l = std.f32.sqrt(dx * dx + dy * dy)
+                let at: f32 = 0.0
+                while at < l {
+                    let ph = (run + at) / dash
+                    let on = std.f32.floor(ph).to_u64() % 2 == 0
+                    let next = std.f32.min((std.f32.floor(ph) + 1.0) * dash - run, l)
+                    if next <= at { next = std.f32.min(at + dash, l) }
+                    if on { seg(mut r, ax + dx * at / l, ay + dy * at / l, ax + dx * next / l, ay + dy * next / l, h) }
+                    at = next
+                }
+                run += l
+            } else {
+                seg(mut r, ax, ay, bx, by, h)
+                if i > from || p.closed[k] { dot(mut r, ax, ay, h) }
+            }
+        }
+        // The round ends of a lone hairline cannot be seen.
+        if dash <= 0.0 && !p.closed[k] && !(e - from == 2 && width <= 2.2) {
+            dot(mut r, p.pts[2 * from], p.pts[2 * from + 1], h)
+            dot(mut r, p.pts[2 * (e - 1)], p.pts[2 * (e - 1) + 1], h)
+        }
+        from = e
+    }
+}
+
+priv fn seg(mut r: Raster, ax: f32, ay: f32, bx: f32, by: f32, h: f32) {
+    let dx = bx - ax
+    let dy = by - ay
+    let (top, low) = (r.y.to_f32() - h - 1.0, r.y.to_f32() + r.h.to_f32() + h + 1.0)
+    if (ay < top && by < top) || (ay > low && by > low) { return }
+    let l = std.f32.sqrt(dx * dx + dy * dy)
+    if l < 0.0001 { return }
+    let nx = -dy / l * h
+    let ny = dx / l * h
+    r.line(ax + nx, ay + ny, ax - nx, ay - ny)
+    r.line(ax - nx, ay - ny, bx - nx, by - ny)
+    r.line(bx - nx, by - ny, bx + nx, by + ny)
+    r.line(bx + nx, by + ny, ax + nx, ay + ny)
+}
+
+/// Wound the same way as `seg`, so overlaps add up and clamp instead of cancelling.
+pub fn dot(mut r: Raster, x: f32, y: f32, h: f32) {
+    let n: u64 = if h < 1.5 { 8 } else if h < 6.0 { 14 } else { 32 }
+    if y + h < r.y.to_f32() || y - h > r.y.to_f32() + r.h.to_f32() { return }
+    // One turn of the wheel is worked out once; the rest are repeated turns.
+    let (c, s): (f32, f32) = if n == 8 { (0.70710677, 0.70710677) } else if n == 14 { (0.9009689, 0.43388373) } else { (0.98078525, 0.19509032) }
+    let (ux, uy): (f32, f32) = (h, 0.0)
+    for i in 1..n + 1 {
+        let (vx, vy): (f32, f32) = if i == n { (h, 0.0) } else { (ux * c - uy * s, ux * s + uy * c) }
+        r.line(x + ux, y + uy, x + vx, y + vy)
+        ux = vx
+        uy = vy
+    }
+}
+
+/// Reads SVG path data into a path, scaled and moved.
+pub fn Path.svg(mut p: Path, d: str, k: f32, ox: f32, oy: f32) {
+    let s: [u8] = d
+    let i: u64 = 0
+    let cmd: u8 = 0
+    let (x, y, sx, sy, lx, ly): (f32, f32, f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    let open = false
+    let v: Vec<f32> = []
+    while true {
+        while i < s.len() && (s[i] == ' ' || s[i] == ',' || s[i] == '\n') { i += 1 }
+        if i >= s.len() { break }
+        let c = s[i]
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+            cmd = c
+            i += 1
+            if c == 'Z' || c == 'z' { p.end(true); open = false; x = sx; y = sy; continue }
+        }
+        let up = if cmd >= 'a' { cmd - 32 } else { cmd }
+        let rel = cmd >= 'a'
+        let need: u64 = match up { 'H' | 'V' => 1, 'C' => 6, 'S' | 'Q' => 4, 'A' => 7, _ => 2 }
+        v.clear()
+        let ok = true
+        for n in 0..need {
+            let (val, e) = number(s, i, up == 'A' && (n == 3 || n == 4))
+            if e == i { ok = false; break }
+            v.push(val)
+            i = e
+        }
+        if !ok { break }
+        let (bx, by): (f32, f32) = if rel { (x, y) } else { (0.0, 0.0) }
+        if up == 'M' {
+            if open { p.end(false) }
+            x = bx + v[0]
+            y = by + v[1]
+            sx = x
+            sy = y
+            p.point(x * k + ox, y * k + oy)
+            open = true
+            cmd = if rel { 'l' } else { 'L' }
+            lx = x
+            ly = y
+            continue
+        }
+        if !open { p.point(x * k + ox, y * k + oy); open = true }
+        let (x0, y0) = (x, y)
+        match up {
+            'H' => { x = bx + v[0]; p.point(x * k + ox, y * k + oy); lx = x; ly = y },
+            'V' => { y = by + v[0]; p.point(x * k + ox, y * k + oy); lx = x; ly = y },
+            'C' | 'S' => {
+                let (ax, ay, o): (f32, f32, u64) = if up == 'C' { (bx + v[0], by + v[1], 2) } else { (2.0 * x - lx, 2.0 * y - ly, 0) }
+                lx = bx + v[o]
+                ly = by + v[o + 1]
+                x = bx + v[o + 2]
+                y = by + v[o + 3]
+                p.cubic(x0 * k + ox, y0 * k + oy, ax * k + ox, ay * k + oy, lx * k + ox, ly * k + oy, x * k + ox, y * k + oy)
+            },
+            'Q' => {
+                let (qx, qy) = (bx + v[0], by + v[1])
+                x = bx + v[2]
+                y = by + v[3]
+                p.cubic(x0 * k + ox, y0 * k + oy, (x0 + 2.0 * qx) / 3.0 * k + ox, (y0 + 2.0 * qy) / 3.0 * k + oy, (x + 2.0 * qx) / 3.0 * k + ox, (y + 2.0 * qy) / 3.0 * k + oy, x * k + ox, y * k + oy)
+                lx = qx
+                ly = qy
+            },
+            'A' => {
+                x = bx + v[5]
+                y = by + v[6]
+                arc(mut p, x0, y0, v[0], v[1], v[2], v[3] > 0.5, v[4] > 0.5, x, y, k, ox, oy)
+                lx = x
+                ly = y
+            },
+            _ => { x = bx + v[0]; y = by + v[1]; p.point(x * k + ox, y * k + oy); lx = x; ly = y },
+        }
+    }
+    if open { p.end(false) }
+}
+
+/// A number at `i`; arc flags are a single digit and may touch the next number.
+priv fn number(s: [u8], i0: u64, flag: bool) -> (f32, u64) {
+    let i = i0
+    while i < s.len() && (s[i] == ' ' || s[i] == ',' || s[i] == '\n') { i += 1 }
+    if i >= s.len() { return (0.0, i0) }
+    if flag { return (if s[i] == '1' { 1.0 } else { 0.0 }, i + 1) }
+    let neg = s[i] == '-'
+    if s[i] == '-' || s[i] == '+' { i += 1 }
+    let v: f64 = 0.0
+    let any = false
+    while i < s.len() && s[i] >= '0' && s[i] <= '9' { v = v * 10.0 + (s[i] - '0').to_f64(); i += 1; any = true }
+    if i < s.len() && s[i] == '.' {
+        i += 1
+        let f: f64 = 0.1
+        while i < s.len() && s[i] >= '0' && s[i] <= '9' { v += (s[i] - '0').to_f64() * f; f /= 10.0; i += 1; any = true }
+    }
+    if !any { return (0.0, i0) }
+    ((if neg { -v } else { v }).to_f32(), i)
+}
+
+priv fn arc(mut p: Path, x0: f32, y0: f32, rx0: f32, ry0: f32, rot: f32, large: bool, sweep: bool, x1: f32, y1: f32, k: f32, ox: f32, oy: f32) {
+    let (rx, ry) = (std.f32.abs(rx0), std.f32.abs(ry0))
+    if rx < 0.0001 || ry < 0.0001 { p.point(x1 * k + ox, y1 * k + oy); return }
+    let ph = rot * 0.017453292
+    let (co, si) = (std.f32.cos(ph), std.f32.sin(ph))
+    let dx = (x0 - x1) / 2.0
+    let dy = (y0 - y1) / 2.0
+    let ux = co * dx + si * dy
+    let uy = co * dy - si * dx
+    let l = ux * ux / (rx * rx) + uy * uy / (ry * ry)
+    if l > 1.0 { rx *= std.f32.sqrt(l); ry *= std.f32.sqrt(l) }
+    let q = (rx * rx * ry * ry - rx * rx * uy * uy - ry * ry * ux * ux) / (rx * rx * uy * uy + ry * ry * ux * ux)
+    let m = std.f32.sqrt(std.f32.max(q, 0.0)) * (if large == sweep { -1.0 } else { 1.0 })
+    let cxp = m * rx * uy / ry
+    let cyp = -m * ry * ux / rx
+    let cx = co * cxp - si * cyp + (x0 + x1) / 2.0
+    let cy = si * cxp + co * cyp + (y0 + y1) / 2.0
+    let a0 = std.f32.atan2((uy - cyp) / ry, (ux - cxp) / rx)
+    let a1 = std.f32.atan2((-uy - cyp) / ry, (-ux - cxp) / rx)
+    let da = a1 - a0
+    if sweep && da < 0.0 { da += 6.2831855 }
+    if !sweep && da > 0.0 { da -= 6.2831855 }
+    let n = vein.within32(std.f32.abs(da) * std.f32.sqrt(std.f32.max(rx, ry) * k) * 1.4, 2.0, 48.0).to_u64() + 1
+    for i in 1..n + 1 {
+        let t = a0 + da * i.to_f32() / n.to_f32()
+        let ex = rx * std.f32.cos(t)
+        let ey = ry * std.f32.sin(t)
+        p.point((cx + co * ex - si * ey) * k + ox, (cy + si * ex + co * ey) * k + oy)
+    }
+}
+
+test "fills stay in the clip and blend" {
+    let s = Surface.new(20, 20)
+    s.fill(Box.new(5, 5, 5, 5), Box.new(0, 0, 100, 7), 0xFFFF0000)
+    let n: u64 = 0
+    for p in s.px { if p == 0xFFFF0000 { n += 1 } }
+    assert n == 10
+    s.fill(Box.new(0, 0, 20, 20), Box.new(5, 5, 1, 1), 0x800000FF)
+    let v = s.px[5 * 20 + 5]
+    assert (v >> 16) & 0xFF > 120 && (v >> 16) & 0xFF < 132 && v & 0xFF > 120
+}
+
+test "a circle has the area of a circle" {
+    let s = Surface.new(100, 100)
+    s.round(s.bounds(), 10.0, 10.0, 80.0, 80.0, 40.0, 0.0, 0xFFFFFFFF)
+    let sum: u64 = 0
+    for p in s.px { sum += (p & 0xFF).to_u64() }
+    let area = sum.to_f64() / 255.0
+    assert area > 5000.0 && area < 5050.0
+    let r = Raster.new()
+    r.reset(Box.new(0, 0, 100, 100))
+    dot(mut r, 50.0, 50.0, 40.0)
+    let m: Vec<u8> = []
+    r.finish(mut m)
+    let t: u64 = 0
+    for p in m { t += p.to_u64() }
+    let a2 = t.to_f64() / 255.0
+    assert a2 > 4960.0 && a2 < 5030.0
+}
+
+test "path data draws, however it is written" {
+    let p = Path.new()
+    p.svg("M10 10h20v20H10z", 1.0, 0.0, 0.0)
+    let r = Raster.new()
+    r.reset(Box.new(0, 0, 40, 40))
+    p.fill(mut r)
+    let m: Vec<u8> = []
+    r.finish(mut m)
+    let t: u64 = 0
+    for q in m { t += q.to_u64() }
+    assert t == 400 * 255
+    p.clear()
+    p.svg("m3 11 18-5v12L3 14v-3zM11.6 16.8a3 3 0 1 1-5.8-1.6", 1.0, 0.0, 0.0)
+    assert p.ends.len() == 2 && p.closed[0] && !p.closed[1]
+    let b = p.bounds(0.0)
+    assert b.x >= 2 && b.w <= 20
+}
+
+test "strokes clip to any box without a trap" {
+    let p = Path.new()
+    p.svg("M-50 -50C200 10 -30 90 150 150L-20 60", 1.0, 0.0, 0.0)
+    for k in 0..12i64 {
+        let r = Raster.new()
+        r.reset(Box.new(k * 9 - 20, k * 7 - 20, 30, 25))
+        p.stroke(mut r, 5.0, if k % 2 == 0 { 0.0 } else { 7.0 })
+        let m: Vec<u8> = []
+        r.finish(mut m)
+        assert m.len() == 750
+    }
+}

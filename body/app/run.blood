@@ -1,0 +1,234 @@
+/// One turn of the wheel: time passes, work is done, and what changed is painted.
+namespace atrium.run
+
+/// `parts` are the pieces of the window that were just painted. There is no copy of the whole
+/// window: Windows keeps one of its own, and a second would be the largest thing in memory.
+pub struct World { b: atrium.body.Body, d: atrium.disk.Disk, parts: Vec<vein.Surface>, room: Vec<u64>, n: u64, big: f64, tidy: f64, w: u64, h: u64, last: f64, painted: bool, busy: bool, smooth: bool }
+
+/// How long the pieces of a large change are kept for the next one.
+const KEEP: f64 = 1200.0
+
+pub fn World.new() -> World { World { b: atrium.body.Body.new(), d: atrium.disk.Disk.new(), parts: [], room: [], n: 0, big: 0.0, tidy: 0.0, w: 1, h: 1, last: 0.0, painted: false, busy: false, smooth: false } }
+
+/// A window of `w` by `h` device pixels at `k` pixels to the unit.
+pub fn World.resize(mut o: World, w: u64, h: u64, k: f32) {
+    let z = k * atrium.body.pref_f(o.b.app, "zoom").to_f32()
+    if o.w == w && o.h == h && o.b.u.k == z { return }
+    o.w = w
+    o.h = h
+    if o.b.u.k != z { o.b.leaves.clear(); o.b.eds = [Ed_fresh(e) for e in o.b.eds] }
+    o.b.u.k = z
+    o.b.u.l.forget()
+    o.b.dirty = true
+}
+
+priv fn Ed_fresh(e: atrium.ed.Ed) -> atrium.ed.Ed { let x = e.clone(); x.look = 0; x }
+
+/// Does everything due at `now`. Afterwards the first `n` of `parts` are what was painted.
+pub fn World.step(mut o: World, now: f64) needs { std.sys.Fs, std.sys.Clock, atrium.disk.Walk } {
+    if o.feed() { if o.b.u.f.deep { o.b.u.f.deep = false; o.refont() } else { o.b.u.l.forget(); o.b.dirty = true } }
+    atrium.body.tide(mut o.b, now)
+    atrium.disk.chores(mut o.d, mut o.b)
+    let was = o.busy
+    o.busy = atrium.disk.load(mut o.d, mut o.b, 12)
+    // Reading a whole folder leaves many gaps behind.
+    if was && !o.busy { o.tidy = now + 700.0 }
+    if o.tidy > 0.0 && now >= o.tidy { o.tidy = 0.0; let _ = std.mem.trim_heap() }
+    if o.b.g.want.len() > 0 { if atrium.disk.picture(mut o.d, mut o.b) { o.busy = true } }
+    if atrium.body.develop(mut o.b) { o.busy = true }
+    if o.b.kept.len() > 0 { let v = std.mem.replace(mut o.b.kept, Vec.new<(str, Vec<u8>)>()); for q in v { atrium.disk.keep(mut o.d, mut o.b, q.0, q.1) } }
+    if atrium.ai.work(mut o.d, mut o.b) { o.busy = true }
+    atrium.app.heart_rate(mut o.b.app)
+    if o.b.app.fx.len() > 0 { atrium.body.settle(mut o.b); atrium.disk.chores(mut o.d, mut o.b) }
+    o.glance(now)
+    if o.b.u.f.hunger.len() > 0 { o.busy = true }
+    if o.held() && !o.painted && now - o.big >= KEEP { o.ease() }
+}
+
+/// A large font of the system: it stays in its file, and glyphs are fetched as they are met.
+pub fn World.font_thin(mut o: World, slot: u8, data: Vec<u8>, home: str) { let _ = o.b.u.f.load_thin(slot, data, home); o.refont() }
+
+/// Brings the glyphs that something was drawn without. True when there were any.
+fn World.feed(mut o: World) -> bool needs { std.sys.Fs } {
+    if o.b.u.f.hunger.len() == 0 { return false }
+    // A letter made of others names them only once it is here itself.
+    for _ in 0..6u8 {
+        let v = std.mem.replace(mut o.b.u.f.hunger, Vec.new<(u8, u64)>())
+        if v.len() == 0 { break }
+        let k: u64 = 0
+        while k < v.len() {
+            let slot = v[k].0
+            let home = if o.b.u.f.faces[slot.to_u64()] is .Some(x) { x.home.clone() } else { "" }
+            let mine: Vec<u64> = [q.1 for q in v if q.0 == slot]
+            let next = k
+            while next < v.len() && v[next].0 == slot { next += 1 }
+            if next - k < mine.len() { mine = [v[i].1 for i in k..next] }
+            k = next
+            let got: Vec<(u64, Vec<u8>)> = []
+            let fd = std.sys.Fs.open(home, .Read) catch { std.sys.IoError { .. } => { for g in mine { got.push((g, [])) }; pack(mut o, slot, move got); continue } }
+            for g in mine {
+                let (at, n) = if o.b.u.f.faces[slot.to_u64()] is .Some(x) { x.spot(g) } else { (0u64, 0u64) }
+                let b = std.bytes.Bytes.with_capacity(n)
+                while b.len() < n { let c = std.sys.Fs.read_at(fd, at + b.len(), n - b.len(), mut b) ?? 0; if c == 0 { break } }
+                got.push((g, b.view_of().to_vec()))
+            }
+            std.sys.Fs.close_quiet(move fd)
+            pack(mut o, slot, move got)
+        }
+    }
+    true
+}
+
+/// Puts outlines where they belong and asks for the parts they are made of.
+fn pack(mut o: World, slot: u8, move v: Vec<(u64, Vec<u8>)>) {
+    {
+        let .Some(f0) = std.mem.replace(mut o.b.u.f.faces[slot.to_u64()], .None) else { return }
+        let f = f0
+        for q in v { f.bits.insert(q.0, q.1.clone()) }
+        o.b.u.f.faces[slot.to_u64()] = .Some(f)
+    }
+    for q in v { let _ = o.b.u.f.ripe(slot, q.0) }
+}
+
+/// Only what can be seen: no disk, so it is safe in the middle of anything.
+pub fn World.glance(mut o: World, now: f64) {
+    o.painted = false
+    o.n = 0
+    o.b.u.l.dirty.clear()
+    let dt = vein.within64(now - o.last, 0.0, 50.0).to_f32() / 1000.0
+    o.last = now
+    o.smooth = false
+    if o.b.u.coast(dt) { o.b.dirty = true; o.smooth = true }
+    let live = atrium.body.moving(o.b)
+    let beat = live && o.b.movers.len() > 0 && now >= o.b.tick
+    let film = live && o.b.g.due > 0.0 && now >= o.b.g.due
+    if !o.b.dirty && !beat && !film { return }
+    // Films go on first: their new pictures are then painted with everything else.
+    if live && o.b.g.reels.len() > 0 { for q in o.b.g.play(now, o.b.u.frame) { o.b.u.l.reprint(q.0, q.1) } } else { o.b.g.due = 0.0 }
+    if !o.b.dirty { if !atrium.body.animate(mut o.b, now) { o.b.dirty = true } }
+    if o.b.dirty {
+        o.b.app.now = now
+        atrium.body.frame(mut o.b, o.w, o.h)
+        // Something measured or focused this time may want another pass.
+        if !o.b.u.want.is_empty() && o.b.u.input is .None { let k = o.b.u.want.clone(); atrium.body.frame(mut o.b, o.w, o.h); if o.b.u.want == k { o.b.u.want = "" } }
+        // A film that has just come into sight starts from here.
+        if live && o.b.g.reels.len() > 0 && o.b.g.due == 0.0 { o.b.g.due = now + 1.0 }
+    }
+    if o.smooth { o.b.u.wake(1.0) }
+    if beat || o.b.dirty || now >= o.b.tick { o.b.tick = now + (if atrium.app.pref(o.b.app, "motion") == "calm" { 60.0 } else { 40.0 }) }
+    o.b.u.l.compare()
+    let sum: u64 = 0
+    for k in 0..o.b.u.l.dirty.len() { let area = o.b.u.l.dirty[k]; sum += o.part(k, area) }
+    o.n = o.b.u.l.dirty.len()
+    o.painted = o.n > 0
+    // What a large change needed is kept for the next one, but not when only small things move.
+    if o.held() { if sum * 4 >= o.space() { o.big = now } else if now - o.big >= KEEP { o.ease() } }
+}
+
+/// Whether more is held for painting than small changes need.
+fn World.held(o: World) -> bool { o.space() > 200_000 }
+
+/// Pixels there is room for in all pieces, used or not.
+fn World.space(o: World) -> u64 { let n: u64 = 0; for r in o.room { n += r }; n }
+
+/// Gives back what only large changes need. What was just painted stays.
+pub fn World.ease(mut o: World) {
+    let keep: Vec<vein.Surface> = []
+    for k in 0..o.n { let p = o.parts[k].clone(); keep.push(vein.Surface { w: p.w, h: p.h, px: p.px.view_of().to_vec(), x: p.x, y: p.y }) }
+    o.parts = keep
+    o.room = [p.px.len() for p in o.parts]
+    o.b.u.f.raster = vein.Raster.new()
+    let _ = std.mem.trim_heap()
+}
+
+/// Milliseconds until there is something to give back, below zero when there isn't.
+pub fn World.ebb(o: World, now: f64) -> f64 {
+    let a = if o.held() { std.f64.max(o.big + KEEP - now, 1.0) } else { -1.0 }
+    let b = if o.tidy > 0.0 { std.f64.max(o.tidy - now, 1.0) } else { -1.0 }
+    if a < 0.0 { b } else if b < 0.0 { a } else { std.f64.min(a, b) }
+}
+
+/// Paints one box into piece `k`. Answers how many pixels it has.
+fn World.part(mut o: World, k: u64, area: vein.Box) -> u64 {
+    let b = area.cut(vein.Box.new(0, 0, o.w.to_i64(), o.h.to_i64()))
+    let n = b.w.to_u64() * b.h.to_u64()
+    while o.parts.len() <= k { o.parts.push(vein.Surface.new(0, 0)); o.room.push(0) }
+    o.room[k] = std.num.max(o.room[k], n)
+    let px = std.mem.replace(mut o.parts[k].px, Vec.new<u32>())
+    // Everything in it is painted over, so what it held before doesn't matter.
+    if px.len() > n { px.truncate(n) }
+    px.reserve(n - px.len())
+    while px.len() < n { px.push(0xFF000000) }
+    o.parts[k] = vein.Surface { w: b.w.to_u64(), h: b.h.to_u64(), px, x: b.x, y: b.y }
+    o.b.u.l.paint(mut o.parts[k], mut o.b.u.f, o.b.g.pics, b)
+    n
+}
+
+/// Any box of the window as it was last drawn, for when Windows has lost it.
+pub fn World.again(mut o: World, area: vein.Box) -> vein.Surface {
+    let b = area.cut(vein.Box.new(0, 0, o.w.to_i64(), o.h.to_i64()))
+    let s = vein.Surface { w: b.w.to_u64(), h: b.h.to_u64(), px: Vec.filled(b.w.to_u64() * b.h.to_u64(), 0xFF000000u32), x: b.x, y: b.y }
+    if !b.empty() { o.b.u.l.paint(mut s, mut o.b.u.f, o.b.g.pics, b) }
+    s
+}
+
+/// A page for the printer. Pictures that were never on screen are fetched first, or they would be
+/// missing on paper; their sizes can move what follows, so the page is laid out again after that.
+pub fn World.sheet(mut o: World, path: str, w: u64, h: u64, k: f32, at: f32) -> (Vec<u32>, f32) needs { std.sys.Fs } {
+    if at <= 0.0 {
+        // How tall each picture is decides what goes on which page, so that is asked first.
+        let all = atrium.body.strangers(o.b, path)
+        let frame = o.b.u.frame
+        for i in 0..all.len() { o.b.g.want = [atrium.leaf.Want { src: all[i].clone(), w: 16, h: 16, at: -1.0e12, seen: frame }]; let _ = atrium.disk.picture(mut o.d, mut o.b) }
+    }
+    let r = atrium.body.sheet(mut o.b, path, w, h, k, at)
+    for _ in 0..4u8 {
+        while o.feed() { r = atrium.body.sheet(mut o.b, path, w, h, k, at) }
+        if o.b.g.want.len() == 0 { break }
+        for i in 0..o.b.g.want.len() { o.b.g.want[i].at = -1.0e12; o.b.g.want[i].seen = o.b.u.frame }
+        let n: u64 = 0
+        while n < 400 && atrium.disk.picture(mut o.d, mut o.b) { n += 1 }
+        r = atrium.body.sheet(mut o.b, path, w, h, k, at)
+    }
+    r
+}
+
+/// A font arrived or is known to be missing: words laid out without it are laid out again.
+pub fn World.font(mut o: World, slot: u8, move data: Vec<u8>) {
+    if data.len() > 0 { let _ = o.b.u.f.load(slot, move data) } else { o.b.u.f.missing(slot) }
+    o.refont()
+}
+
+fn World.refont(mut o: World) {
+    o.b.leaves.clear()
+    o.b.u.l.forget()
+    atrium.body.film_refit(mut o.b)
+    o.b.g.unsheet()
+    for i in 0..o.b.eds.len() { o.b.eds[i].look = 0 }
+    o.b.dirty = true
+}
+
+/// A font that stays in its file draws every glyph as the whole one does, letters made of parts too.
+test "fonts read glyph by glyph draw the same" { provide { std.sys.SystemFs } {
+    for p in ["fonts/soft-r.ttf", "fonts/book-r.ttf"] {
+        let ttf: Vec<u8> = std.sys.Fs.read(p) catch { std.sys.IoError { .. } => Vec.new<u8>() }
+        assert ttf.len() > 0
+        let o = World.new()
+        o.font(0, ttf.clone())
+        o.font_thin(12, ttf, p)
+        let n: u64 = 0
+        let held: u64 = 0
+        if o.b.u.f.faces[0] is .Some(x) { n = x.glyphs }
+        for g in 0..n { let _ = o.b.u.f.bitmap(12, g.to_u16(), 30.0, 0) }
+        assert o.b.u.f.hunger.len() > 100
+        assert o.feed() && !o.feed()
+        for g in 0..n {
+            let (a, b) = (o.b.u.f.bitmap(0, g.to_u16(), 30.0, 0), o.b.u.f.bitmap(12, g.to_u16(), 30.0, 0))
+            assert a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h
+            let k = a.w.to_u64() * a.h.to_u64()
+            assert o.b.u.f.ink.view_of()[a.at..a.at + k] == o.b.u.f.ink.view_of()[b.at..b.at + k]
+        }
+        if o.b.u.f.faces[12] is .Some(x) { held = x.data.len() }
+        assert held > 0 && held < 100000
+    }
+} }

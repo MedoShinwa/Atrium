@@ -1,0 +1,459 @@
+/// Reads a note once and keeps what the rest of the app asks about: links, markers, headings,
+/// block ids, tasks and front matter, each with its byte position so a rename can edit in place.
+namespace atrium.scan
+
+pub struct Link {
+    embed: bool
+    wiki: bool
+    /// The whole link, and inside it the target without `#part`.
+    a: u64
+    b: u64
+    ta: u64
+    tb: u64
+    target: str
+    sub: str
+    line: u64
+    /// Index of the file it reaches, or -1.
+    to: i64 = -1
+}
+
+pub struct Tag { name: str, line: u64 }
+pub struct Head { level: u64, text: str, line: u64 }
+pub struct Block { id: str, line: u64 }
+
+@derive(Copy, Eq)
+pub enum Kind { Text, List, Check, Number, Date, DateTime }
+
+/// One front matter entry and the lines it covers, `[from, to)`.
+pub struct Prop { key: str, kind: Kind, vals: Vec<str>, from: u64, to: u64 }
+
+pub struct Meta {
+    links: Vec<Link>
+    tags: Vec<Tag>
+    heads: Vec<Head>
+    blocks: Vec<Block>
+    props: Vec<Prop>
+    body: u64
+    words: u64
+    tasks: u64
+    done: u64
+}
+
+pub fn Meta.new() -> Meta { Meta { links: [], tags: [], heads: [], blocks: [], props: [], body: 0, words: 0, tasks: 0, done: 0 } }
+
+pub fn scan(text: str) -> Meta {
+    let s: [u8] = text
+    let m = Meta.new()
+    m.body = atrium.md.front_end(s)
+    let ls = atrium.txt.lines(s)
+    let i: u64 = 0
+    if m.body > 0 {
+        front(mut m, s, ls)
+        while i < ls.len() && ls[i].a < m.body { i += 1 }
+    }
+    m.words = atrium.txt.words(s[m.body..s.len()])
+    let fence: Option<atrium.md.Fence> = .None
+    let maths = false
+    let hidden = false
+    while i < ls.len() {
+        let l = s[ls[i].a..ls[i].b]
+        let at = ls[i].a
+        // Containers do not change what a line links to, so their prefixes are simply stepped over.
+        let p = strip(l)
+        if fence is .Some(f) {
+            if p < l.len() && l[p] == f.ch && atrium.md.fence_at(l, p) is .Some(g) { if g.n >= f.n { fence = .None } }
+            i += 1
+            continue
+        }
+        if maths {
+            if atrium.txt.find_seq(l, 0, l.len(), b"$$") < l.len() { maths = false }
+            i += 1
+            continue
+        }
+        if hidden {
+            if atrium.txt.find_seq(l, 0, l.len(), b"%%") < l.len() { hidden = false }
+            i += 1
+            continue
+        }
+        if p >= l.len() { i += 1; continue }
+        if atrium.md.fence_at(l, p) is .Some(f) { fence = .Some(f); i += 1; continue }
+        if atrium.txt.starts(l, p, b"$$") {
+            if atrium.txt.find_seq(l, p + 2, l.len(), b"$$") >= l.len() { maths = true }
+            i += 1
+            continue
+        }
+        if atrium.txt.starts(l, p, b"%%") && atrium.txt.find_seq(l, p + 2, l.len(), b"%%") >= l.len() { hidden = true; i += 1; continue }
+        let h = atrium.md.heading_at(l, p)
+        if h > 0 { m.heads.push(Head { level: h, text: head_text(l[p + h..l.len()]), line: i }) }
+        if atrium.md.marker_at(l, p) is .Some(k) {
+            if atrium.md.task_at(l, k.body) is .Some(t) {
+                m.tasks += 1
+                if t != ' ' { m.done += 1 }
+            }
+        }
+        line(mut m, l, at, i)
+        i += 1
+    }
+    m
+}
+
+/// The first byte after quote marks and white space.
+pub fn strip(l: [u8]) -> u64 {
+    let p: u64 = 0
+    while p < l.len() && (l[p] == ' ' || l[p] == '\t' || l[p] == '>') { p += 1 }
+    p
+}
+
+/// Heading text as a person would write it: link syntax and emphasis removed.
+pub fn head_text(raw: [u8]) -> str {
+    let (a, b) = atrium.txt.trim(raw)
+    while b > a && raw[b - 1] == '#' { b -= 1 }
+    let o = std.bytes.Bytes.new()
+    let i = a
+    while i < b {
+        if atrium.md.wiki_at(raw, i) is .Some(w) {
+            let sp = if w.label.a < w.label.b { w.label } else { w.target }
+            o.push_bytes(raw[sp.a..sp.b])
+            i = w.end
+            continue
+        }
+        if raw[i] == '[' {
+            let e = atrium.md.close_bracket(raw, i)
+            if e + 1 < b && raw[e + 1] == '(' {
+                o.push_bytes(raw[i + 1..e])
+                i = atrium.txt.find(raw, e, b, ')') + 1
+                continue
+            }
+        }
+        if raw[i] != '*' && raw[i] != '`' && !(raw[i] == '=' && i + 1 < b && raw[i + 1] == '=') { o.push_byte(raw[i]) } else if raw[i] == '=' { i += 1 }
+        i += 1
+    }
+    atrium.txt.trimmed(o)
+}
+
+priv fn line(mut m: Meta, l: [u8], at: u64, n: u64) {
+    let i: u64 = 0
+    while i < l.len() {
+        let b = l[i]
+        if b == '\\' { i += 2; continue }
+        if b == '`' {
+            let k = atrium.md.ticks(l, i)
+            if atrium.md.close_ticks(l, i + k, k) is .Some(z) { i = z + k } else { i += k }
+            continue
+        }
+        if b == '$' && atrium.md.math_span(l, i) is .Some(z) {
+            i = z.0 + if z.1 { 2 } else { 1 }
+            continue
+        }
+        if b == '%' && atrium.txt.starts(l, i, b"%%") {
+            i = atrium.txt.find_seq(l, i + 2, l.len(), b"%%") + 2
+            continue
+        }
+        if b == '[' {
+            let embed = i > 0 && l[i - 1] == '!'
+            let from = if embed { i - 1 } else { i }
+            if atrium.md.wiki_at(l, i) is .Some(w) {
+                push(mut m, embed, true, at, l, from, w.end, w.target.a, w.target.b, n)
+                i = w.end
+                continue
+            }
+            let e = atrium.md.close_bracket(l, i)
+            if e + 1 < l.len() && l[e + 1] == '(' {
+                let z = paren(l, e + 1)
+                if z < l.len() {
+                    let (a, c) = target(l, e + 2, z)
+                    let href = atrium.txt.lossy(l[a..c])
+                    if a < c && atrium.txt.find(l, a, c, ':') == c { push(mut m, embed, false, at, l, from, z + 1, a, c, n) }
+                    // A label may hold a marker or an image of its own.
+                    if embed { i = z + 1 } else { i += 1 }
+                    continue
+                }
+            }
+        }
+        if b == '#' && (i == 0 || (!atrium.txt.is_word(l[i - 1]) && l[i - 1] != '#' && l[i - 1] != '/' && l[i - 1] != '&')) {
+            let e = atrium.md.tag_end(l, i)
+            if e > i + 1 {
+                m.tags.push(Tag { name: atrium.txt.lossy(l[i + 1..e]), line: n })
+                i = e
+                continue
+            }
+        }
+        if b == 'h' && (i == 0 || !atrium.txt.is_word(l[i - 1])) {
+            let e = atrium.md.url_end(l, i)
+            if e > i { i = e; continue }
+        }
+        if b == '^' && (i == 0 || atrium.txt.is_space(l[i - 1])) {
+            let e = atrium.md.block_id(l, i)
+            if e > i + 1 && e == l.len() { m.blocks.push(Block { id: atrium.txt.lossy(l[i + 1..e]), line: n }) }
+        }
+        i += 1
+    }
+}
+
+priv fn paren(l: [u8], i: u64) -> u64 {
+    let d: u64 = 0
+    let k = i
+    while k < l.len() {
+        if l[k] == '\\' { k += 2; continue }
+        if l[k] == '(' { d += 1 }
+        if l[k] == ')' {
+            d -= 1
+            if d == 0 { return k }
+        }
+        k += 1
+    }
+    l.len()
+}
+
+/// The address inside `(…)`: angle brackets and a trailing title removed.
+priv fn target(l: [u8], from: u64, to: u64) -> (u64, u64) {
+    let (a0, b0) = atrium.txt.trim(l[from..to])
+    let a = from + a0
+    let b = from + b0
+    if a < b && l[a] == '<' { return (a + 1, atrium.txt.find(l, a, b, '>')) }
+    let q = atrium.txt.find_seq(l, a, b, b" \"")
+    (a, q)
+}
+
+priv fn push(mut m: Meta, embed: bool, wiki: bool, at: u64, l: [u8], a: u64, b: u64, ta: u64, tb: u64, n: u64) {
+    let h = atrium.txt.find(l, ta, tb, '#')
+    let raw = atrium.txt.trimmed(l[ta..h])
+    let sub = if h < tb { atrium.txt.lossy(l[h + 1..tb]) } else { "" }
+    m.links.push(Link {
+        embed, wiki, a: at + a, b: at + b, ta: at + ta, tb: at + h,
+        target: if wiki { raw.clone() } else { atrium.txt.unpercent(raw) },
+        sub: if wiki { sub.clone() } else { atrium.txt.unpercent(sub) },
+        line: n,
+    })
+}
+
+priv fn front(mut m: Meta, s: [u8], ls: Vec<atrium.txt.Span>) {
+    let i: u64 = 1
+    while i < ls.len() && ls[i].b < m.body {
+        let l = s[ls[i].a..ls[i].b]
+        if l.len() == 0 || l[0] == '#' || l[0] == ' ' || l[0] == '\t' || l[0] == '-' { i += 1; continue }
+        let k = key_end(l)
+        if k >= l.len() { i += 1; continue }
+        let key = unquote(atrium.txt.trimmed(l[0..k]))
+        let from = i
+        let val = atrium.txt.trimmed(l[k + 1..l.len()])
+        let vals: Vec<str> = []
+        let kind = Kind.Text
+        i += 1
+        if val.is_empty() || val == "|" || val == ">" || val == "|-" || val == ">-" {
+            let block = std.bytes.Bytes.new()
+            let list = false
+            while i < ls.len() && ls[i].b < m.body {
+                let q = s[ls[i].a..ls[i].b]
+                let p = atrium.md.indent(q)
+                if p.at < q.len() && q[p.at] == '-' && (p.at + 1 >= q.len() || q[p.at + 1] == ' ') && val.is_empty() {
+                    list = true
+                    vals.push(unquote(atrium.txt.trimmed(q[p.at + 1..q.len()])))
+                } else if p.cols > 0 || p.at >= q.len() {
+                    if block.len() > 0 { block.push_byte('\n') }
+                    block.push_bytes(q[p.at..q.len()])
+                } else {
+                    break
+                }
+                i += 1
+            }
+            if list { kind = .List } else { vals = [atrium.txt.trimmed(block)] }
+        } else if val.starts_with("[") && val.ends_with("]") && !val.starts_with("[[") {
+            kind = .List
+            for part in flow(val) { vals.push(part.clone()) }
+        } else {
+            let bare = !val.starts_with("\"") && !val.starts_with("'")
+            let v = unquote(val)
+            if bare { kind = guess(v) }
+            vals.push(v)
+        }
+        if key == "tags" || key == "tag" || key == "aliases" || key == "alias" || key == "cssclasses" {
+            if !(kind is .List) {
+                // `tags: a, b` and `tags: a b` are both in use.
+                let sep = if vals.len() > 0 && vals[0].contains(",") { "," } else if key.starts_with("tag") { " " } else { "," }
+                let split: Vec<str> = []
+                for v in vals { for part in v.split(sep) { let t = part.trim(); if !t.is_empty() { split.push(t) } } }
+                vals = split
+                kind = .List
+            }
+        }
+        if key == "tags" || key == "tag" {
+            for v in vals {
+                let t = if v.starts_with("#") { v[1..v.len()].clone() } else { v.clone() }
+                if !t.is_empty() { m.tags.push(Tag { name: t, line: from }) }
+            }
+        }
+        for r in from..i {
+            let q = s[ls[r].a..ls[r].b]
+            let at: u64 = 0
+            while at < q.len() {
+                if atrium.md.wiki_at(q, at) is .Some(w) {
+                    push(mut m, false, true, ls[r].a, q, at, w.end, w.target.a, w.target.b, r)
+                    at = w.end
+                } else {
+                    at += 1
+                }
+            }
+        }
+        m.props.push(Prop { key, kind, vals, from, to: i })
+    }
+}
+
+priv fn key_end(l: [u8]) -> u64 {
+    let i: u64 = 0
+    let q: u8 = 0
+    while i < l.len() {
+        if q != 0 { if l[i] == q { q = 0 } } else if i == 0 && (l[i] == '"' || l[i] == '\'') { q = l[i] } else if l[i] == ':' && (i + 1 == l.len() || l[i + 1] == ' ' || l[i + 1] == '\t') { return i }
+        i += 1
+    }
+    l.len()
+}
+
+/// Items of `[a, "b, c", [[d]]]`.
+priv fn flow(v: str) -> Vec<str> {
+    let b: [u8] = v
+    let out: Vec<str> = []
+    let from: u64 = 1
+    let i: u64 = 1
+    let q: u8 = 0
+    let depth: u64 = 0
+    while i + 1 < b.len() {
+        if q != 0 { if b[i] == q { q = 0 } } else if b[i] == '"' || b[i] == '\'' { q = b[i] } else if b[i] == '[' { depth += 1 } else if b[i] == ']' && depth > 0 { depth -= 1 } else if b[i] == ',' && depth == 0 {
+            let t = unquote(atrium.txt.trimmed(b[from..i]))
+            if !t.is_empty() { out.push(t) }
+            from = i + 1
+        }
+        i += 1
+    }
+    if b.len() >= 2 {
+        let t = unquote(atrium.txt.trimmed(b[from..b.len() - 1]))
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+pub fn unquote(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    if n < 2 || (b[0] != '"' && b[0] != '\'') || b[n - 1] != b[0] { return s.clone() }
+    let inner = s[1..n - 1].clone()
+    if b[0] == '\'' { return inner.replace("''", "'") }
+    inner.replace("\\\"", "\"").replace("\\\\", "\\")
+}
+
+pub fn guess(v: str) -> Kind {
+    if v == "true" || v == "false" { return .Check }
+    let b: [u8] = v
+    if b.len() >= 10 && date_at(b) {
+        if b.len() == 10 { return .Date }
+        if (b[10] == 'T' || b[10] == ' ') && b.len() >= 16 && b[13] == ':' { return .DateTime }
+    }
+    let digits: u64 = 0
+    let dots: u64 = 0
+    for i in 0..b.len() {
+        if atrium.txt.is_digit(b[i]) { digits += 1 } else if b[i] == '.' { dots += 1 } else if !(i == 0 && b[i] == '-') { return .Text }
+    }
+    if digits > 0 && dots <= 1 { .Number } else { .Text }
+}
+
+pub fn date_at(b: [u8]) -> bool {
+    if b.len() < 10 { return false }
+    for i in 0..10 {
+        let i64_: u64 = i
+        if i64_ == 4 || i64_ == 7 { if b[i] != '-' { return false } } else if !atrium.txt.is_digit(b[i]) { return false }
+    }
+    true
+}
+
+/// A value as YAML, quoted only when it has to be.
+pub fn yaml(v: str) -> str {
+    let b: [u8] = v
+    if b.len() == 0 { return "\"\"" }
+    let odd = atrium.txt.is_space(b[0]) || atrium.txt.is_space(b[b.len() - 1])
+    let first = b[0]
+    for c in SIGNS { if first == c { odd = true } }
+    for i in 0..b.len() {
+        if b[i] == ':' && (i + 1 == b.len() || b[i + 1] == ' ') { odd = true }
+        if b[i] == '#' && i > 0 && b[i - 1] == ' ' { odd = true }
+        if b[i] == '\n' { odd = true }
+    }
+    if !odd { return v.clone() }
+    let e = v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ")
+    "\"$e\""
+}
+
+priv const SIGNS: [u8; 17] = b"[]{},&*!|>'\"%@`#?"
+
+/// Rewrites one property, adds it, or drops it when `vals` is empty and `drop` is set.
+pub fn set_prop(text: str, key: str, kind: Kind, vals: Vec<str>, drop: bool) -> str {
+    let m = scan(text)
+    let entry: str = ""
+    if !drop {
+        entry.push(yaml(key))
+        entry.push(":")
+        if kind is .List {
+            for v in vals { entry.push("\n  - ${yaml(v)}") }
+            if vals.len() == 0 { entry.push(" []") }
+        } else if vals.len() > 0 && !vals[0].is_empty() {
+            entry.push(" ")
+            entry.push(if kind is .Text && !(guess(vals[0]) is .Text) { "\"${vals[0]}\"" } else { yaml(vals[0]) })
+        }
+        entry.push("\n")
+    }
+    if m.body == 0 {
+        if drop { return text.clone() }
+        return "---\n$entry---\n$text"
+    }
+    let s: [u8] = text
+    let ls = atrium.txt.lines(s)
+    for p in m.props {
+        if p.key == key {
+            let a = ls[p.from].a
+            let z = ls[p.to].a
+            let out = "${atrium.txt.lossy(s[0..a])}$entry${atrium.txt.lossy(s[z..s.len()])}"
+            // The last property gone: the empty fence goes too.
+            if drop && m.props.len() == 1 && atrium.txt.starts(out, 0, b"---\n---\n") { return out[8..out.len()].clone() }
+            return out
+        }
+    }
+    if drop { return text.clone() }
+    let close = m.body
+    let k = close
+    while k > 0 && s[k - 1] != '-' { k -= 1 }
+    let at = k - 3
+    "${atrium.txt.lossy(s[0..at])}$entry${atrium.txt.lossy(s[at..s.len()])}"
+}
+
+test "links with their places" {
+    let t = "see [[A b#H|x]] and ![[p.png]] [m](d/e%20f.md#z) `[[no]]` [w](https://a.b)"
+    let m = scan(t)
+    assert m.links.len() == 3
+    let a = m.links[0]
+    assert a.target == "A b" && a.sub == "H" && t[a.ta..a.tb] == "A b" && t[a.a..a.b] == "[[A b#H|x]]"
+    assert m.links[1].embed && m.links[1].target == "p.png" && t[m.links[1].a..m.links[1].b] == "![[p.png]]"
+    assert !m.links[2].wiki && m.links[2].target == "d/e f.md" && m.links[2].sub == "z"
+}
+
+test "markers, headings, blocks, tasks" {
+    let m = scan("# One [[x|two]]\n#tag/sub and a#b #123 #1a\n- [x] t\n- [ ] u ^id1\n```\n#no [[no]]\n```\n%%\n#hid\n%%\n> ## In *q*")
+    assert m.heads.len() == 2 && m.heads[0].text == "One two" && m.heads[1].text == "In q" && m.heads[1].line == 10
+    assert m.tags.len() == 2 && m.tags[0].name == "tag/sub" && m.tags[1].name == "1a"
+    assert m.tasks == 2 && m.done == 1 && m.blocks.len() == 1 && m.blocks[0].id == "id1" && m.links.len() == 1
+}
+
+test "front matter" {
+    let t = "---\ntitle: \"A: b\"\ntags: [x, y/z]\nn: 4.5\ndone: true\nday: 2026-01-02\naliases:\n  - One\n  - 'Tw''o'\nup: \"[[Home]]\"\n---\nbody"
+    let m = scan(t)
+    assert m.props.len() == 7 && m.props[0].vals[0] == "A: b" && m.props[1].kind is .List && m.props[1].vals.len() == 2
+    assert m.props[2].kind is .Number && m.props[3].kind is .Check && m.props[4].kind is .Date
+    assert m.props[5].vals[1] == "Tw'o" && m.tags.len() == 2 && m.links.len() == 1 && m.links[0].target == "Home" && m.words == 1
+}
+
+test "properties are edited in place" {
+    let t = "---\na: 1\nb:\n  - x\nc: z\n---\nbody"
+    assert set_prop(t, "b", .List, ["x", "y: k"], false) == "---\na: 1\nb:\n  - x\n  - \"y: k\"\nc: z\n---\nbody"
+    assert set_prop(t, "d", .Text, ["5"], false) == "---\na: 1\nb:\n  - x\nc: z\nd: \"5\"\n---\nbody"
+    assert set_prop(t, "a", .Number, [], true) == "---\nb:\n  - x\nc: z\n---\nbody"
+    assert set_prop("body", "k", .Check, ["true"], false) == "---\nk: true\n---\nbody"
+    assert set_prop("---\nk: true\n---\nbody", "k", .Check, [], true) == "body"
+}

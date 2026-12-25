@@ -1,0 +1,880 @@
+/// Slides drawn: the tree of shapes, what each takes from the placeholders behind it, their outlines,
+/// fills, lines, shadows and pictures, and tables.
+namespace lens
+
+/// Where children of a group end up: `m` turns, the rest stretches, so that text and lines keep
+/// their size in groups that were made larger.
+@derive(Copy)
+struct Place { m: [f64; 6], ox: f64, oy: f64, sx: f64, sy: f64 }
+
+/// A shape's own space: `m` takes 0..w, 0..h to the page.
+@derive(Copy)
+struct Seat { m: [f64; 6], x: f64, y: f64, w: f64, h: f64, ok: bool }
+
+/// A line around or along something. `head` and `tail`: kind, width, length.
+@derive(Copy)
+struct Rim { fil: Fil, w: f64, cap: u8, join: u8, dash: u64, head: [u8; 3], tail: [u8; 3] }
+
+fn Book.slide(mut b: Book, mut t: vein.Fonts, p: u64, m: [f64; 6], box: vein.Box) needs { std.sys.Fs } {
+    b.root = m
+    b.g = Gs.new(m, box)
+    b.stack = []
+    b.masks = []
+    b.spaces = [.Gray]
+    b.paints = []
+    b.dashes = [Vec.new<f64>()]
+    b.shape = Shape.new()
+    b.mute = false
+    b.pen = (0.0, 0.0)
+    b.d.hrefs = []
+    if !b.cast(p) { return }
+    let all = Place { m, ox: 0.0, oy: 0.0, sx: 1.0, sy: 1.0 }
+    let (s, l, top) = (b.d.slide, b.d.layout, b.d.master)
+    if !b.quiet {
+        b.ground(mut t)
+        if b.d.yes(b.d.root(s), "showMasterSp", true) {
+            if top > 0 && (l == 0 || b.d.yes(b.d.root(l), "showMasterSp", true)) { b.mapped(top); let r = b.d.sub(b.d.root(top), "cSld/spTree"); b.tree(mut t, r, all, false, 0) }
+            if l > 0 { b.mapped(l); let r = b.d.sub(b.d.root(l), "cSld/spTree"); b.tree(mut t, r, all, false, 0) }
+        }
+    }
+    b.mapped(s)
+    let r = b.d.sub(b.d.root(s), "cSld/spTree")
+    b.tree(mut t, r, all, true, 0)
+    b.g = Gs.new(m, box)
+    b.masks = []
+    b.paints = []
+}
+
+/// The paper under everything, over whatever the clip lets through.
+fn Book.ground(mut b: Book, mut t: vein.Fonts) needs { std.sys.Fs } {
+    for d in [b.d.slide, b.d.layout, b.d.master] {
+        if d == 0 { continue }
+        let g = b.d.sub(b.d.root(d), "cSld/bg")
+        if !g.some() { continue }
+        b.mapped(d)
+        let box: [f64; 4] = [0.0, 0.0, b.d.w, b.d.h]
+        let f: Option<Fil> = .None
+        let pr = b.d.kid(g, "bgPr")
+        if pr.some() { f = b.wash(pr, 0xFFFFFFFF, box, b.root) } else {
+            let r = b.d.kid(g, "bgRef")
+            let ph = b.d.ink_in(r, 0xFFFFFFFF) ?? 0xFFFFFFFF
+            let i = b.d.num(r, "idx", 0.0).to_u64()
+            let e = b.d.styled("fillStyleLst", i)
+            f = if e.some() { b.wash_one(e, ph, box, b.root) } else { .Some(Fil { kind: 1, ink: ph, paint: 0, at: r }) }
+        }
+        if f is .Some(q) { let w = oblong(-2.0, -2.0, b.d.w + 4.0, b.d.h + 4.0); let m = b.root; b.pour_in(mut t, q, w, box, m, 1) }
+        return
+    }
+}
+
+fn oblong(x: f64, y: f64, w: f64, h: f64) -> Shape { let s = Shape.new(); s.go(x, y); s.line(x + w, y); s.line(x + w, y + h); s.line(x, y + h); s.close(); s }
+
+// ── The tree ────────────────────────────────────────────────────────────────────────────────
+
+fn Book.tree(mut b: Book, mut t: vein.Fonts, a: At, p: Place, own: bool, depth: u64) needs { std.sys.Fs } {
+    if depth > 24 || !a.some() { return }
+    for k in b.d.kids(a) {
+        let what = b.d.tag(k)
+        let nv = match what { "sp" => "nvSpPr", "cxnSp" => "nvCxnSpPr", "pic" => "nvPicPr", "grpSp" => "nvGrpSpPr", "graphicFrame" => "nvGraphicFramePr", _ => "" }
+        if nv.is_empty() { continue }
+        let n = b.d.kid(k, nv)
+        let c = b.d.kid(n, "cNvPr")
+        if b.d.yes(c, "hidden", false) { continue }
+        let ph = b.d.sub(n, "nvPr/ph")
+        if ph.some() && !own { continue }
+        let (g, stack) = (b.g, b.paints.len())
+        match what {
+            "sp" | "cxnSp" => b.figure(mut t, k, ph, p, what == "cxnSp"),
+            "pic" => b.photo_frame(mut t, k, ph, p),
+            "grpSp" => b.bunch(mut t, k, p, own, depth),
+            _ => b.graphic(mut t, k, ph, p, depth),
+        }
+        b.g = g
+        if depth == 0 { b.masks = []; b.paints.truncate(stack) }
+        if b.quiet { let h = b.d.kid(c, "hlinkClick"); if h.some() { if b.goes(h) is .Some(w) { b.whole_link(k, ph, p, w) } } }
+    }
+}
+
+/// A link that covers a whole shape.
+fn Book.whole_link(mut b: Book, k: At, ph: At, p: Place, w: (i64, str)) {
+    let s = b.seat(b.frame_of(k, ph), p)
+    if !s.ok { return }
+    let q = b.reach_of(s)
+    b.d.hrefs.push(Link { box: q, page: w.0, y: 0.0, url: w.1.clone() })
+}
+
+fn Book.reach_of(b: Book, s: Seat) -> [f32; 4] {
+    let (x0, y0, x1, y1): (f64, f64, f64, f64) = (1.0e18, 1.0e18, -1.0e18, -1.0e18)
+    for i in 0..4u64 { let q = through(s.m, if i % 2 == 0 { 0.0 } else { s.w }, if i < 2 { 0.0 } else { s.h }); x0 = std.f64.min(x0, q.0.to_f64()); x1 = std.f64.max(x1, q.0.to_f64()); y0 = std.f64.min(y0, q.1.to_f64()); y1 = std.f64.max(y1, q.1.to_f64()) }
+    [x0.to_f32(), y0.to_f32(), x1.to_f32(), y1.to_f32()]
+}
+
+fn Book.bunch(mut b: Book, mut t: vein.Fonts, k: At, p: Place, own: bool, depth: u64) needs { std.sys.Fs } {
+    let pr = b.d.kid(k, "grpSpPr")
+    let x = b.d.kid(pr, "xfrm")
+    let q = p
+    if x.some() {
+        let s = b.seat(x, p)
+        let (o, e) = (b.d.kid(x, "chOff"), b.d.kid(x, "chExt"))
+        let (cw, ch) = (b.d.num(e, "cx", 0.0) / 12700.0, b.d.num(e, "cy", 0.0) / 12700.0)
+        let (sx, sy): (f64, f64) = (if cw > 0.0 { s.w / cw } else { p.sx }, if ch > 0.0 { s.h / ch } else { p.sy })
+        q = Place { m: s.m, ox: -b.d.num(o, "x", 0.0) / 12700.0 * sx, oy: -b.d.num(o, "y", 0.0) / 12700.0 * sy, sx, sy }
+        let was = b.d.group
+        let f = b.wash(pr, 0xFF000000, [0.0, 0.0, s.w, s.h], s.m)
+        if f is .Some(z) { b.d.group = z }
+        b.tree(mut t, k, q, own, depth + 1)
+        b.d.group = was
+        return
+    }
+    b.tree(mut t, k, q, own, depth + 1)
+}
+
+/// The placeholder of a layout or master that a slide's placeholder stands in.
+fn Book.behind(b: Book, d: u64, kind: str, idx: str, by_place: bool) -> At {
+    if d == 0 { return NONE }
+    let same: At = NONE
+    let title = kind == "title" || kind == "ctrTitle"
+    for k in b.d.kids(b.d.sub(b.d.root(d), "cSld/spTree")) {
+        let n = match b.d.tag(k) { "sp" => "nvSpPr/nvPr/ph", "pic" => "nvPicPr/nvPr/ph", "graphicFrame" => "nvGraphicFramePr/nvPr/ph", _ => "" }
+        if n.is_empty() { continue }
+        let q = b.d.sub(k, n)
+        if !q.some() { continue }
+        let kt = b.d.attr(q, "type")
+        if by_place && !idx.is_empty() && b.d.attr(q, "idx") == idx { return k }
+        if !same.some() {
+            if title { if kt == "title" || kt == "ctrTitle" { same = k } } else if kt == kind || (!by_place && body_kind(kind) && (kt == "body" || kt.is_empty())) { same = k }
+        }
+    }
+    same
+}
+
+fn body_kind(k: str) -> bool { match k { "title" | "ctrTitle" | "dt" | "ftr" | "sldNum" | "hdr" => false, _ => true } }
+
+/// The two placeholders behind one: in the layout, and in the master.
+fn Book.ancestors(b: Book, ph: At) -> (At, At) {
+    if !ph.some() { return (NONE, NONE) }
+    let (kind, idx) = (b.d.attr(ph, "type"), b.d.attr(ph, "idx"))
+    let l = b.behind(b.d.layout, kind, idx, true)
+    if l.some() { let n = match b.d.tag(l) { "pic" => "nvPicPr/nvPr/ph", "graphicFrame" => "nvGraphicFramePr/nvPr/ph", _ => "nvSpPr/nvPr/ph" }; let lk = b.d.attr(b.d.sub(l, n), "type"); if !lk.is_empty() { kind = lk } }
+    (l, b.behind(b.d.master, kind, "", false))
+}
+
+/// The nearest `xfrm` that says how large the thing is.
+fn Book.frame_of(b: Book, k: At, ph: At) -> At {
+    let x = if b.d.is(k, "graphicFrame") { b.d.kid(k, "xfrm") } else if b.d.is(k, "grpSp") { b.d.sub(k, "grpSpPr/xfrm") } else { b.d.sub(k, "spPr/xfrm") }
+    if b.d.kid(x, "ext").some() || !ph.some() { return x }
+    let (l, m) = b.ancestors(ph)
+    for q in [l, m] { if q.some() { let y = if b.d.is(q, "graphicFrame") { b.d.kid(q, "xfrm") } else { b.d.sub(q, "spPr/xfrm") }; if b.d.kid(y, "ext").some() { return y } } }
+    x
+}
+
+fn Book.seat(b: Book, x: At, p: Place) -> Seat {
+    let (o, e) = (b.d.kid(x, "off"), b.d.kid(x, "ext"))
+    if !e.some() { return Seat { m: p.m, x: 0.0, y: 0.0, w: 0.0, h: 0.0, ok: false } }
+    let u = 12700.0
+    let far = 4.0e5
+    let w = vein.within64(b.d.num(e, "cx", 0.0) / u * p.sx, 0.0, far)
+    let h = vein.within64(b.d.num(e, "cy", 0.0) / u * p.sy, 0.0, far)
+    let rot = b.d.num(x, "rot", 0.0)
+    let (cx0, cy0) = (b.d.num(o, "x", 0.0) / u, b.d.num(o, "y", 0.0) / u)
+    let (px, py) = (vein.within64(p.ox + cx0 * p.sx, -far, far), vein.within64(p.oy + cy0 * p.sy, -far, far))
+    let (cx, cy) = (px + w / 2.0, py + h / 2.0)
+    let (fx, fy): (f64, f64) = (if b.d.yes(x, "flipH", false) { -1.0 } else { 1.0 }, if b.d.yes(x, "flipV", false) { -1.0 } else { 1.0 })
+    let (c, s) = (std.f64.cos(rad(rot)), std.f64.sin(rad(rot)))
+    if rot == 0.0 { c = 1.0; s = 0.0 }
+    let m = times6([fx, 0.0, 0.0, fy, -w / 2.0 * fx, -h / 2.0 * fy], [c, s, -s, c, cx, cy])
+    Seat { m: times6(m, p.m), x: px, y: py, w, h, ok: true }
+}
+
+// ── Shapes ──────────────────────────────────────────────────────────────────────────────────
+
+fn Book.figure(mut b: Book, mut t: vein.Fonts, k: At, ph: At, p: Place, link: bool) needs { std.sys.Fs } {
+    let s = b.seat(b.frame_of(k, ph), p)
+    if !s.ok { return }
+    let (l, top) = b.ancestors(ph)
+    let pr = b.d.kid(k, "spPr")
+    let (lp, tp) = (b.d.kid(l, "spPr"), b.d.kid(top, "spPr"))
+    // What a shape says itself, then its style, then the placeholder behind it and that one's style.
+    let (look, ls, ts) = (b.d.kid(k, "style"), b.d.kid(l, "style"), b.d.kid(top, "style"))
+    let form = b.outline_of([pr, lp, tp], s)
+    let body = b.d.kid(k, "txBody")
+    if !body.some() { body = b.d.kid(k, "txbx") }
+    // An empty placeholder is only an invitation to whoever edits the slide.
+    if ph.some() && !b.d.has_words(body) && !b.own_look(pr) { return }
+    if !b.quiet {
+        let box: [f64; 4] = [0.0, 0.0, s.w, s.h]
+        let fil = BARE
+        if !link {
+            if b.d.yes(k, "useBgFill", false) { b.show_ground(mut t, form, s.m) } else {
+                let got: Option<Fil> = .None
+                for q in [(pr, look), (lp, ls), (tp, ts)] {
+                    if got is .None { got = b.wash(q.0, 0xFF000000, box, s.m) }
+                    let r = b.d.kid(q.1, "fillRef")
+                    if got is .None && r.some() {
+                        let e = b.d.styled("fillStyleLst", b.d.num(r, "idx", 0.0).to_u64())
+                        got = if e.some() { let c = b.d.ink_in(r, 0xFF000000) ?? 0xFF000000; b.wash_one(e, c, box, s.m) } else { .Some(BARE) }
+                    }
+                }
+                fil = got ?? BARE
+            }
+        }
+        let (rl, rc) = if look.some() { b.rims(look, [pr]) } else if ls.some() { b.rims(ls, [lp, pr]) } else { b.rims(ts, [tp, lp, pr]) }
+        let rim = b.rim(rl, rc, box, s.m)
+        b.shadows(mut t, [pr, lp, tp], if look.some() { look } else if ls.some() { ls } else { ts }, form, fil, s)
+        b.paint_form(mut t, form, fil, rim, box, s.m)
+    }
+    if body.some() {
+        // Diagrams put their text somewhere else than their shapes.
+        let tx = b.d.kid(k, "txXfrm")
+        if tx.some() { let z = b.seat(tx, p); if z.ok { b.words_in(mut t, k, ph, l, top, look, body, [0.0, 0.0, z.w, z.h], z); return } }
+        b.words_in(mut t, k, ph, l, top, look, body, form.rect, s)
+    }
+}
+
+fn Deck.has_words(d: Deck, body: At) -> bool { for p in d.kids(body) { if d.is(p, "p") { for r in d.kids(p) { if d.is(r, "r") || d.is(r, "fld") || d.is(r, "m") { return true } } } }; false }
+
+/// Whether a shape itself says it is filled or outlined.
+fn Book.own_look(b: Book, pr: At) -> bool {
+    for k in b.d.kids(pr) { match b.d.tag(k) { "solidFill" | "gradFill" | "blipFill" | "pattFill" | "grpFill" => return true, "ln" => if b.d.kid(k, "solidFill").some() || b.d.kid(k, "gradFill").some() { return true }, _ => () } }
+    false
+}
+
+/// A shape's outline from the first of `from` that has one; a plain box when none does.
+fn Book.outline_of(b: Book, from: Vec<At>, s: Seat) -> Form {
+    for q in from {
+        if !q.some() { continue }
+        let c = b.d.kid(q, "custGeom")
+        if c.some() { let f = b.d.docs[c.d].form(c.n, s.w, s.h); if f.ways.len() > 0 { return f } }
+        let g = b.d.kid(q, "prstGeom")
+        if !g.some() { continue }
+        let n = b.d.attr(g, "prst")
+        if n == "rect" { break }
+        let own: Vec<(str, f64)> = []
+        for x in b.d.kids(b.d.kid(g, "avLst")) { let f = b.d.attr(x, "fmla"); if f.starts_with("val ") { own.push((b.d.attr(x, "name"), std.num.parse_f64(f[4..f.len()]) ?? 0.0)) } }
+        if preset(n, own, s.w, s.h) is .Some(f) { return f }
+        break
+    }
+    Form { ways: [Way { s: oblong(0.0, 0.0, s.w, s.h), fill: 1, line: true }], rect: [0.0, 0.0, s.w, s.h] }
+}
+
+/// The lines that apply, the theme's first, and the colour the theme's is given.
+fn Book.rims(b: Book, look: At, own: Vec<At>) -> (Vec<At>, u32) {
+    let v: Vec<At> = []
+    let r = b.d.kid(look, "lnRef")
+    let ph: u32 = 0xFF000000
+    if r.some() { let e = b.d.styled("lnStyleLst", b.d.num(r, "idx", 0.0).to_u64()); ph = b.d.ink_in(r, 0xFF000000) ?? 0xFF000000; if e.some() { v.push(e) } }
+    for q in own { let e = b.d.kid(q, "ln"); if e.some() { v.push(e) } }
+    (v, ph)
+}
+
+fn Book.rim(mut b: Book, from: Vec<At>, ph: u32, box: [f64; 4], m: [f64; 6]) -> Option<Rim> {
+    let r = Rim { fil: BARE, w: 0.75, cap: 0, join: 1, dash: 0, head: [0, 1, 1], tail: [0, 1, 1] }
+    for a in from {
+        r.w = b.d.num(a, "w", r.w * 12700.0) / 12700.0
+        if b.wash(a, ph, box, m) is .Some(f) { r.fil = f }
+        if b.d.has(a, "cap") { r.cap = match b.d.attr(a, "cap") { "rnd" => 1, "sq" => 2, _ => 0 } }
+        for k in b.d.kids(a) {
+            match b.d.tag(k) {
+                "round" => r.join = 1,
+                "bevel" => r.join = 2,
+                "miter" => r.join = 0,
+                "headEnd" => r.head = b.tip(k),
+                "tailEnd" => r.tail = b.tip(k),
+                "prstDash" => {
+                    let v: Vec<f64> = match b.d.attr(k, "val") { "dot" => [1.0, 3.0], "sysDot" => [1.0, 1.0], "dash" => [4.0, 3.0], "sysDash" => [3.0, 1.0], "lgDash" => [8.0, 3.0], "dashDot" => [4.0, 3.0, 1.0, 3.0], "sysDashDot" => [3.0, 1.0, 1.0, 1.0], "lgDashDot" => [8.0, 3.0, 1.0, 3.0], "lgDashDotDot" => [8.0, 3.0, 1.0, 3.0, 1.0, 3.0], "sysDashDotDot" => [3.0, 1.0, 1.0, 1.0, 1.0, 1.0], _ => [] }
+                    if v.len() == 0 { r.dash = 0 } else { b.dashes.push(v); r.dash = b.dashes.len() - 1 }
+                },
+                "custDash" => { let v: Vec<f64> = []; for q in b.d.kids(k) { v.push(b.d.num(q, "d", 100000.0) / 100000.0); v.push(b.d.num(q, "sp", 100000.0) / 100000.0) }; if v.len() > 0 { b.dashes.push(v); r.dash = b.dashes.len() - 1 } },
+                _ => (),
+            }
+        }
+    }
+    if r.fil.kind == 0 { return .None }
+    if r.dash > 0 {
+        // Dashes are counted in widths of the line.
+        let w = std.f64.max(r.w, 0.75)
+        let v: Vec<f64> = [x * w for x in b.dashes[r.dash]]
+        // Round ends reach half a width out on both sides.
+        if r.cap == 1 { for i in 0..v.len() { v[i] = if i % 2 == 0 { std.f64.max(v[i] - w, 0.01) } else { v[i] + w } } }
+        b.dashes.push(v)
+        r.dash = b.dashes.len() - 1
+    }
+    .Some(r)
+}
+
+fn Book.tip(b: Book, a: At) -> [u8; 3] {
+    let k: u8 = match b.d.attr(a, "type") { "triangle" => 1, "stealth" => 2, "diamond" => 3, "oval" => 4, "arrow" => 5, _ => 0 }
+    let size: [u8; 2] = [1, 1]
+    if b.d.attr(a, "w") == "sm" { size[0] = 0 } else if b.d.attr(a, "w") == "lg" { size[0] = 2 }
+    if b.d.attr(a, "len") == "sm" { size[1] = 0 } else if b.d.attr(a, "len") == "lg" { size[1] = 2 }
+    [k, size[0], size[1]]
+}
+
+fn Book.paint_form(mut b: Book, mut t: vein.Fonts, form: Form, fil: Fil, rim: Option<Rim>, box: [f64; 4], m: [f64; 6]) needs { std.sys.Fs } {
+    for w in form.ways {
+        if w.fill > 0 && fil.kind > 0 { let s = Shape { ops: w.s.ops.clone(), pts: w.s.pts.clone() }; b.pour_in(mut t, fil, s, box, m, w.fill) }
+        if w.line { if rim is .Some(r) { b.draw_line(mut t, w.s, r, m) } }
+    }
+}
+
+/// Fills an outline. `tone` as in `Way.fill`.
+fn Book.pour_in(mut b: Book, mut t: vein.Fonts, f: Fil, move s: Shape, box: [f64; 4], m: [f64; 6], tone: u8) needs { std.sys.Fs } {
+    if f.kind == 0 || b.quiet { return }
+    let was = b.g
+    b.g.m = m
+    b.shape = s
+    if f.kind == 3 {
+        b.clip(true)
+        b.shape = Shape.new()
+        if !b.g.box.empty() { b.photo(mut t, f.at, box, m, f.ink) }
+        b.g = was
+        return
+    }
+    let c = f.ink
+    if tone > 1 { c = (c & 0xFF000000) | (vein.mix(c | 0xFF000000, if tone < 4 { 0xFFFFFFFF } else { 0xFF000000 }, if tone % 2 == 0 { 102 } else { 51 }) & 0xFFFFFF) }
+    b.g.fill = c | 0xFF000000
+    b.g.fa = was.fa * (if f.kind == 1 { (c >> 24).to_f64() / 255.0 } else { 1.0 })
+    b.g.fp = if f.kind == 2 { f.paint } else { 0 }
+    b.fill(mut t, true)
+    b.shape = Shape.new()
+    b.g = was
+}
+
+fn Book.draw_line(mut b: Book, mut t: vein.Fonts, s: Shape, r: Rim, m: [f64; 6]) needs { std.sys.Fs } {
+    if b.quiet || r.fil.kind == 0 { return }
+    let was = b.g
+    b.g.m = m
+    b.g.w = r.w
+    b.g.cap = r.cap
+    b.g.join = r.join
+    b.g.miter = 8.0
+    b.g.dash = r.dash
+    b.g.phase = 0.0
+    b.g.line = r.fil.ink | 0xFF000000
+    b.g.sa = was.sa * (if r.fil.kind == 1 { (r.fil.ink >> 24).to_f64() / 255.0 } else { 1.0 })
+    b.g.sp = if r.fil.kind == 2 { r.fil.paint } else { 0 }
+    b.path.clear()
+    s.trace(m, false, mut b.path)
+    let k = std.f64.sqrt(std.f64.abs(m[0] * m[3] - m[1] * m[2]))
+    let tips: Vec<([f32; 2], [f32; 2], [u8; 3])> = []
+    if r.head[0] > 0 || r.tail[0] > 0 { tips = b.tips(r, k) }
+    b.stroke_path(mut t)
+    // Tips are filled with the line's colour.
+    for q in tips {
+        let wide = std.f64.max(r.w, 1.5) * k
+        let (hw, len) = (wide * tip_size(q.2[1]) / 2.0, wide * tip_size(q.2[2]))
+        let (x, y, dx, dy) = (q.0[0].to_f64(), q.0[1].to_f64(), q.1[0].to_f64(), q.1[1].to_f64())
+        // `a` along the line back from its end, `c` across it.
+        b.path.clear()
+        let v: Vec<(f64, f64)> = match q.2[0] { 1 => [(0.0, 0.0), (len, hw), (len, -hw)], 2 => [(0.0, 0.0), (len, hw), (len * 0.68, 0.0), (len, -hw)], 3 => [(-len / 2.0, 0.0), (0.0, hw), (len / 2.0, 0.0), (0.0, -hw)], 4 => [(std.f64.cos(i.to_f64() * 0.2617994) * len / 2.0, std.f64.sin(i.to_f64() * 0.2617994) * hw) for i in 0..24u64], _ => [(len, hw), (0.0, 0.0), (len, -hw)] }
+        for z in v { b.path.point((x - dx * z.0 - dy * z.1).to_f32(), (y - dy * z.0 + dx * z.1).to_f32()) }
+        b.path.end(q.2[0] != 5)
+        if q.2[0] == 5 { b.g.dash = 0; b.g.cap = 1; b.stroke_path(mut t); continue }
+        b.g.fill = b.g.line
+        b.g.fa = b.g.sa
+        b.g.fp = b.g.sp
+        b.fill_path(mut t, false)
+    }
+    b.g = was
+}
+
+/// Shortens open lines so that they end inside their tips. Answers where each tip points: its
+/// place, its direction, and what it is.
+fn Book.tips(mut b: Book, r: Rim, k: f64) -> Vec<([f32; 2], [f32; 2], [u8; 3])> {
+    let out: Vec<([f32; 2], [f32; 2], [u8; 3])> = []
+    let wide = std.f64.max(r.w, 1.5) * k
+    let p = vein.Path.new()
+    let from: u64 = 0
+    for i in 0..b.path.ends.len() {
+        let end = b.path.ends[i]
+        let v: Vec<(f32, f32)> = [(b.path.pts[2 * j], b.path.pts[2 * j + 1]) for j in from..end]
+        from = end
+        if !b.path.closed[i] && v.len() > 1 {
+            for side in 0..2u8 {
+                let tip = if side == 0 { r.head } else { r.tail }
+                if tip[0] == 0 { continue }
+                if side == 0 { v = back_to_front(v) }
+                let len = wide * tip_size(tip[2])
+                let cut = match tip[0] { 1 => len * 0.8, 2 => len * 0.6, 5 => wide * 0.4, _ => 0.0 }
+                let at = v[v.len() - 1]
+                // The direction over the length of the tip, so that a curve's last little piece does not decide.
+                let j = v.len() - 1
+                let run: f64 = 0.0
+                while j > 0 && run < len * 0.7 { j -= 1; run += std.f64.hypot((v[j + 1].0 - v[j].0).to_f64(), (v[j + 1].1 - v[j].1).to_f64()) }
+                let (dx, dy) = ((at.0 - v[j].0).to_f64(), (at.1 - v[j].1).to_f64())
+                let l = std.f64.hypot(dx, dy)
+                if l > 1.0e-6 {
+                    out.push(([at.0, at.1], [(dx / l).to_f32(), (dy / l).to_f32()], tip))
+                    let left = cut
+                    while left > 0.0 && v.len() > 1 {
+                        let n = v.len()
+                        let (ax, ay) = ((v[n - 1].0 - v[n - 2].0).to_f64(), (v[n - 1].1 - v[n - 2].1).to_f64())
+                        let d = std.f64.hypot(ax, ay)
+                        if d > left { let q = 1.0 - left / d; v[n - 1] = (v[n - 2].0 + (ax * q).to_f32(), v[n - 2].1 + (ay * q).to_f32()); left = 0.0 } else if n > 2 { v.truncate(n - 1); left -= d } else { v[1] = (v[0].0 + (ax * 0.02).to_f32(), v[0].1 + (ay * 0.02).to_f32()); left = 0.0 }
+                    }
+                }
+                if side == 0 { v = back_to_front(v) }
+            }
+        }
+        for q in v { p.point(q.0, q.1) }
+        p.end(b.path.closed[i])
+    }
+    b.path = p
+    out
+}
+
+fn tip_size(v: u8) -> f64 { if v == 0 { 2.0 } else if v == 1 { 3.0 } else { 5.0 } }
+
+fn back_to_front(v: Vec<(f32, f32)>) -> Vec<(f32, f32)> { let n = v.len(); [v[n - 1 - i] for i in 0..n] }
+
+/// Fills a shape with whatever paper is behind it.
+fn Book.show_ground(mut b: Book, mut t: vein.Fonts, form: Form, m: [f64; 6]) needs { std.sys.Fs } {
+    if form.ways.len() == 0 { return }
+    let was = b.g
+    b.g.m = m
+    b.shape = Shape { ops: form.ways[0].s.ops.clone(), pts: form.ways[0].s.pts.clone() }
+    b.clip(true)
+    b.shape = Shape.new()
+    let map = [(x.0.clone(), x.1.clone()) for x in b.d.map]
+    b.ground(mut t)
+    b.d.map = map
+    b.g = was
+}
+
+/// A soft shadow under what is filled.
+fn Book.shadows(mut b: Book, mut t: vein.Fonts, from: Vec<At>, look: At, form: Form, fil: Fil, s: Seat) needs { std.sys.Fs } {
+    if fil.kind == 0 || b.quiet { return }
+    // Under a picture with holes in it a whole box of shadow would show.
+    if fil.kind == 3 { if b.holed(fil.at) { return } }
+    let e: At = NONE
+    let ph: u32 = 0xFF000000
+    for q in from { if !e.some() { e = b.d.kid(q, "effectLst") } }
+    if !e.some() { let r = b.d.kid(look, "effectRef"); let q = b.d.styled("effectStyleLst", b.d.num(r, "idx", 0.0).to_u64()); if q.some() { e = b.d.kid(q, "effectLst"); ph = b.d.ink_in(r, ph) ?? ph } }
+    let o = b.d.kid(e, "outerShdw")
+    if !o.some() { return }
+    let ink = b.d.ink_in(o, ph) ?? 0x80000000
+    if ink >> 24 < 4 { return }
+    let k = std.f64.hypot(b.root[0], b.root[1])
+    let blur = std.f64.min(b.d.num(o, "blurRad", 0.0) / 12700.0 * k, 160.0)
+    let (dist, dir) = (b.d.num(o, "dist", 0.0) / 12700.0 * k, rad(b.d.num(o, "dir", 0.0)))
+    let (dx, dy) = (dist * std.f64.cos(dir), dist * std.f64.sin(dir))
+    b.path.clear()
+    for w in form.ways { if w.fill > 0 { w.s.trace(s.m, true, mut b.path) } }
+    if b.path.ends.len() == 0 { return }
+    let i: u64 = 0
+    while i + 1 < b.path.pts.len() { b.path.pts[i] += dx.to_f32(); b.path.pts[i + 1] += dy.to_f32(); i += 2 }
+    let r = std.f64.ceil(blur / 2.0).to_i64()
+    let area = b.path.bounds(0.0).grow(r * 3 / 2 + 1).cut(b.g.box.grow(r * 3 / 2 + 1))
+    if area.cut(b.g.box).empty() || area.w * area.h > 40_000_000 { return }
+    b.raster.reset(area)
+    b.path.fill(mut b.raster)
+    settle(b.raster, false, mut b.cov)
+    if r > 0 { soften_all(mut b.cov, area.w.to_u64(), area.h.to_u64(), std.num.max(r / 2, 1).to_u64()) }
+    let was = b.g
+    b.g.fp = 0
+    b.g.fill = ink | 0xFF000000
+    b.g.fa = was.fa * (ink >> 24).to_f64() / 255.0
+    b.lay(area, false)
+    b.g = was
+}
+
+/// Whether a picture lets something behind it through.
+fn Book.holed(mut b: Book, a: At) -> bool needs { std.sys.Fs } {
+    let blip = b.d.kid(a, "blip")
+    let .Some(way) = b.d.tie(blip, "embed") else { return true }
+    let n = std.text.lower(way.0)
+    if n.ends_with(".jpg") || n.ends_with(".jpeg") { return false }
+    if way.1 || n.ends_with("mf") || n.ends_with("mz") { return true }
+    let .Some(i) = b.develop(way.0, blip, 48, 48, 0xFF000000) else { return true }
+    for c in b.pics[i].px { if c >> 24 < 250 { return true } }
+    false
+}
+
+/// Three box blurs one after another, which is as good as a round one.
+fn soften_all(mut v: Vec<u8>, w: u64, h: u64, r: u64) {
+    if v.len() < w * h || w == 0 || h == 0 { return }
+    let n = (2 * r + 1).to_u32()
+    let line: Vec<u8> = Vec.filled(std.num.max(w, h), 0u8)
+    for _ in 0..3u8 {
+        for y in 0..h {
+            let at = y * w
+            let sum: u32 = 0
+            for x in 0..std.num.min(r, w) { sum += v[at + x].to_u32() }
+            for x in 0..w { if x + r < w { sum += v[at + x + r].to_u32() }; line[x] = (sum / n).to_u8(); if x >= r { sum -= v[at + x - r].to_u32() } }
+            for x in 0..w { v[at + x] = line[x] }
+        }
+        for x in 0..w {
+            let sum: u32 = 0
+            for y in 0..std.num.min(r, h) { sum += v[y * w + x].to_u32() }
+            for y in 0..h { if y + r < h { sum += v[(y + r) * w + x].to_u32() }; line[y] = (sum / n).to_u8(); if y >= r { sum -= v[(y - r) * w + x].to_u32() } }
+            for y in 0..h { v[y * w + x] = line[y] }
+        }
+    }
+}
+
+// ── Text in shapes ──────────────────────────────────────────────────────────────────────────
+
+fn Book.over_of(b: Book, look: At) -> Over {
+    let r = b.d.kid(look, "fontRef")
+    if !r.some() { return PLAINLY }
+    Over { ink: b.d.ink_in(r, 0xFF000000) ?? 0, font: match b.d.attr(r, "idx") { "major" => 1, "minor" => 2, _ => 0 }, bold: 0, slant: 0 }
+}
+
+fn Book.words_in(mut b: Book, mut t: vein.Fonts, k: At, ph: At, l: At, top: At, look: At, body: At, rect: [f64; 4], s: Seat) needs { std.sys.Fs } {
+    // Placeholders take their text from the master; everything else from the presentation.
+    let chain: Vec<At> = [if ph.some() { NONE } else { b.d.kid(b.d.root_of_deck(), "defaultTextStyle") }]
+    if ph.some() {
+        let kind = b.d.attr(ph, "type")
+        if kind.is_empty() && l.some() { kind = b.d.attr(b.d.sub(l, "nvSpPr/nvPr/ph"), "type") }
+        let list = if kind == "title" || kind == "ctrTitle" { "titleStyle" } else if body_kind(kind) { "bodyStyle" } else { "otherStyle" }
+        chain.push(b.d.sub(b.d.root(b.d.master), "txStyles/$list"))
+        chain.push(b.d.sub(top, "txBody/lstStyle"))
+        chain.push(b.d.sub(l, "txBody/lstStyle"))
+    }
+    chain.push(b.d.kid(body, "lstStyle"))
+    let props: Vec<At> = [q for q in [b.d.kid(body, "bodyPr"), b.d.sub(l, "txBody/bodyPr"), b.d.sub(top, "txBody/bodyPr")] if q.some()]
+    let pars = b.paras(mut t, body, chain, b.over_of(look), 0xFF000000)
+    let any = false
+    for p in pars { if !p.text.is_empty() { any = true } }
+    if !any { return }
+    b.write_in(mut t, pars, props, rect, s, PLAIN)
+}
+
+/// The presentation's own element.
+fn Deck.root_of_deck(d: Deck) -> At { At { d: 0, n: d.docs[0].kid(0, "presentation") } }
+
+/// The value of a body property from the first that has it.
+fn Book.prop(b: Book, from: Vec<At>, n: str) -> str { for q in from { if b.d.has(q, n) { return b.d.attr(q, n) } }; "" }
+fn Book.prop_num(b: Book, from: Vec<At>, n: str, or: f64) -> f64 { for q in from { if b.d.has(q, n) { return b.d.num(q, n, or) } }; or }
+
+/// Sets paragraphs into the text box of a shape, however it is turned.
+fn Book.write_in(mut b: Book, mut t: vein.Fonts, pars: Vec<Par>, props: Vec<At>, rect: [f64; 4], s: Seat, extra: [f64; 6]) needs { std.sys.Fs } {
+    let u = 12700.0
+    let (il, ir, it, ib) = (b.prop_num(props, "lIns", 91440.0) / u, b.prop_num(props, "rIns", 91440.0) / u, b.prop_num(props, "tIns", 45720.0) / u, b.prop_num(props, "bIns", 45720.0) / u)
+    let m = s.m
+    let r = rect
+    if m[0] * m[3] - m[1] * m[2] < 0.0 { m = times6([-1.0, 0.0, 0.0, 1.0, s.w, 0.0], m); r[0] = s.w - rect[2]; r[2] = s.w - rect[0] }
+    let (x, y, w, h) = (r[0], r[1], r[2] - r[0], r[3] - r[1])
+    let rot = b.prop_num(props, "rot", 0.0)
+    if rot != 0.0 { let (c, z) = (std.f64.cos(rad(rot)), std.f64.sin(rad(rot))); let (cx, cy) = (x + w / 2.0, y + h / 2.0); m = times6([c, z, -z, c, cx - c * cx + z * cy, cy - z * cx - c * cy], m) }
+    if b.prop(props, "upright") == "1" { let q = through(m, x + w / 2.0, y + h / 2.0); let k = std.f64.hypot(b.root[0], b.root[1]); m = [k, 0.0, 0.0, k, q.0.to_f64() - (x + w / 2.0) * k, q.1.to_f64() - (y + h / 2.0) * k] }
+    match b.prop(props, "vert") {
+        "vert" | "eaVert" | "mongolianVert" | "wordArtVert" | "wordArtVertRtl" => { m = times6([0.0, 1.0, -1.0, 0.0, x + w, y], m); let q = w; w = h; h = q; x = 0.0; y = 0.0 },
+        "vert270" => { m = times6([0.0, -1.0, 1.0, 0.0, x, y + h], m); let q = w; w = h; h = q; x = 0.0; y = 0.0 },
+        _ => (),
+    }
+    let fit = false
+    let (scale, less): (f64, f64) = (1.0, 0.0)
+    for q in props {
+        let n = b.d.kid(q, "normAutofit")
+        if n.some() { fit = !b.d.has(n, "fontScale"); scale = vein.within64(b.d.num(n, "fontScale", 100000.0) / 100000.0, 0.1, 1.0); less = vein.within64(b.d.num(n, "lnSpcReduction", 0.0) / 100000.0, 0.0, 0.8); break }
+        if b.d.kid(q, "noAutofit").some() || b.d.kid(q, "spAutoFit").some() { break }
+    }
+    let f = Frame { x: x + il, y: y + it, w: std.f64.max(w - il - ir, 1.0), h: std.f64.max(h - it - ib, 1.0), anchor: match b.prop(props, "anchor") { "ctr" => 1, "b" => 2, _ => 0 }, wrap: b.prop(props, "wrap") != "none", cols: vein.within64(b.prop_num(props, "numCol", 1.0), 1.0, 16.0).to_u64(), gutter: b.prop_num(props, "spcCol", 0.0) / u, fit, scale, less, mid: b.prop(props, "anchorCtr") == "1", spread: false }
+    if props.len() > 0 { let q = b.d.kid(props[0], "prstTxWarp"); if q.some() { let n = b.d.attr(q, "prst"); f.spread = n != "textNoShape" && !n.is_empty() } }
+    let _ = b.prose(mut t, pars, f, times6(extra, m))
+}
+
+// ── Pictures ────────────────────────────────────────────────────────────────────────────────
+
+fn Book.photo_frame(mut b: Book, mut t: vein.Fonts, k: At, ph: At, p: Place) needs { std.sys.Fs } {
+    if b.quiet { return }
+    let s = b.seat(b.frame_of(k, ph), p)
+    if !s.ok { return }
+    let pr = b.d.kid(k, "spPr")
+    let (l, top) = b.ancestors(ph)
+    let lp = b.d.kid(l, "spPr")
+    let _ = top
+    let form = b.outline_of([pr, lp], s)
+    let box: [f64; 4] = [0.0, 0.0, s.w, s.h]
+    let look = b.d.kid(k, "style")
+    let pic = Fil { kind: 3, ink: 0xFF808080, paint: 0, at: b.d.kid(k, "blipFill") }
+    b.shadows(mut t, [pr, lp], look, form, pic, s)
+    if b.wash(pr, 0xFF000000, box, s.m) is .Some(f) { b.paint_form(mut t, form, f, .None, box, s.m) }
+    if form.ways.len() == 1 && form.ways[0].s.ops.len() == 5 && form.rect[2] == s.w && form.rect[3] == s.h { b.photo(mut t, pic.at, box, s.m, 0xFF000000) } else { b.paint_form(mut t, form, pic, .None, box, s.m) }
+    let (rl, rc) = b.rims(look, [pr])
+    if b.rim(rl, rc, box, s.m) is .Some(r) { b.paint_form(mut t, form, BARE, .Some(r), box, s.m) }
+}
+
+/// Lays the picture of a `blipFill` over `box`.
+fn Book.photo(mut b: Book, mut t: vein.Fonts, a: At, box: [f64; 4], m: [f64; 6], ph: u32) needs { std.sys.Fs } {
+    let blip = b.d.kid(a, "blip")
+    let .Some(way) = b.d.tie(blip, "embed") else { return }
+    if way.1 || box[2] <= 0.0 || box[3] <= 0.0 { return }
+    let was = b.g
+    let fade = b.d.kid(blip, "alphaModFix")
+    if fade.some() { b.g.fa = was.fa * vein.within64(b.d.num(fade, "amt", 100000.0) / 100000.0, 0.0, 1.0) }
+    let c = b.d.kid(a, "srcRect")
+    let q = 100000.0
+    let (l, r, u, d) = (b.d.num(c, "l", 0.0) / q, b.d.num(c, "r", 0.0) / q, b.d.num(c, "t", 0.0) / q, b.d.num(c, "b", 0.0) / q)
+    if l + r >= 0.999 || u + d >= 0.999 { l = 0.0; r = 0.0; u = 0.0; d = 0.0 }
+    let tile = b.d.kid(a, "tile")
+    // In a shape, a picture that is not told how to lie is repeated.
+    if tile.some() || (!b.d.kid(a, "stretch").some() && b.d.docs[a.d].prefix(a.n) == 'a') { b.tiled(mut t, way.0, blip, tile, box, m, ph); b.g = was; return }
+    let f = b.d.sub(a, "stretch/fillRect")
+    let (x, y) = (box[0] + box[2] * b.d.num(f, "l", 0.0) / q, box[1] + box[3] * b.d.num(f, "t", 0.0) / q)
+    let (w, h) = (box[0] + box[2] * (1.0 - b.d.num(f, "r", 0.0) / q) - x, box[1] + box[3] * (1.0 - b.d.num(f, "b", 0.0) / q) - y)
+    if w <= 0.0 || h <= 0.0 { b.g = was; return }
+    if l > 0.0 || r > 0.0 || u > 0.0 || d > 0.0 {
+        b.g.m = m
+        b.shape = oblong(x, y, w, h)
+        b.clip(false)
+        b.shape = Shape.new()
+    }
+    let (fw, fh) = (w / (1.0 - l - r), h / (1.0 - u - d))
+    b.lay_photo(mut t, way.0, blip, times6([fw, 0.0, 0.0, -fh, x - l * fw, y - u * fh + fh], m), ph)
+    b.g = was
+}
+
+/// Lays a whole picture over the unit square under `m0`, which has its foot at 0.
+fn Book.lay_photo(mut b: Book, mut t: vein.Fonts, path: str, blip: At, m0: [f64; 6], ph: u32) needs { std.sys.Fs } {
+    let m = m0
+    let (x0, y0, x1, y1): (f64, f64, f64, f64) = (1.0e18, 1.0e18, -1.0e18, -1.0e18)
+    for k in 0..4u64 { let (u, w): (f64, f64) = (if k % 2 == 0 { 0.0 } else { 1.0 }, if k < 2 { 0.0 } else { 1.0 }); let x = m[0] * u + m[2] * w + m[4]; let y = m[1] * u + m[3] * w + m[5]; x0 = std.f64.min(x0, x); x1 = std.f64.max(x1, x); y0 = std.f64.min(y0, y); y1 = std.f64.max(y1, y) }
+    if x1 - x0 > 1.0e6 || y1 - y0 > 1.0e6 { return }
+    let straight = std.f64.abs(m[1]) < 1.0e-3 && std.f64.abs(m[2]) < 1.0e-3
+    let (bx, by) = (std.f64.floor(x0 + 0.5).to_i64(), std.f64.floor(y0 + 0.5).to_i64())
+    let box = if straight { vein.Box.new(bx, by, std.num.max(std.f64.floor(x1 + 0.5).to_i64() - bx, 1), std.num.max(std.f64.floor(y1 + 0.5).to_i64() - by, 1)) } else { let (fx, fy) = (std.f64.floor(x0).to_i64(), std.f64.floor(y0).to_i64()); vein.Box.new(fx, fy, std.f64.ceil(x1).to_i64() - fx, std.f64.ceil(y1).to_i64() - fy) }
+    let area = box.cut(b.g.box)
+    if area.empty() { return }
+    if straight { let (w, h) = (box.w.to_f64(), box.h.to_f64()); m = [if m[0] < 0.0 { -w } else { w }, 0.0, 0.0, if m[3] < 0.0 { -h } else { h }, (if m[0] < 0.0 { box.x + box.w } else { box.x }).to_f64(), (if m[3] < 0.0 { box.y + box.h } else { box.y }).to_f64()] }
+    let gw = std.num.clamp(std.f64.ceil(std.f64.hypot(m[0], m[1]) - 0.001).to_u64(), 1, 6000)
+    let gh = std.num.clamp(std.f64.ceil(std.f64.hypot(m[2], m[3]) - 0.001).to_u64(), 1, 6000)
+    let low_ = std.text.lower(path)
+    if low_.ends_with(".emf") || low_.ends_with(".wmf") || low_.ends_with(".emz") || low_.ends_with(".wmz") { b.meta(mut t, path, m); return }
+    let .Some(i) = b.develop(path, blip, gw, gh, ph) else { b.missing(mut t, box); return }
+    let g = b.g
+    if straight && m[0] > 0.0 && m[3] < 0.0 && b.pics[i].w == box.w.to_u64() && b.pics[i].h == box.h.to_u64() && g.mask == 0 && g.fa >= 1.0 { b.s.image(area, box.x, box.y, gw, gh, b.pics[i].px) } else { b.sample(i, m, area, false) }
+}
+
+/// A pale plate where a picture belongs that cannot be shown.
+fn Book.missing(mut b: Book, mut t: vein.Fonts, q: vein.Box) needs { std.sys.Fs } {
+    let was = b.g
+    b.g.m = PLAIN
+    b.g.fill = 0xFFE2DEDC
+    b.g.fp = 0
+    b.g.fa = 0.6
+    b.shape = oblong(q.x.to_f64(), q.y.to_f64(), q.w.to_f64(), q.h.to_f64())
+    b.fill(mut t, false)
+    b.shape = Shape.new()
+    b.g = was
+}
+
+/// A picture made the size it is shown at. Answers its place in `pics`.
+fn Book.develop(mut b: Book, path: str, blip: At, gw: u64, gh: u64, ph: u32) -> Option<u64> needs { std.sys.Fs } {
+    let key: u64 = 0xcbf29ce484222325
+    for c in std.bytes.of_str(path) { key = stir(key, c.to_u64()) }
+    key = stir(stir(stir(stir(key, gw), gh), blip.n * 64 + blip.d), ph.to_u64())
+    if b.pics.find_index({ p => p.key == key }) is .Some(i) { return .Some(i) }
+    let d = b.part(path)
+    if d.len() < 8 { return .None }
+    let img: Option<image.Image> = .None
+    if d[0] == 0xFF && d[1] == 0xD8 {
+        let (jw, jh) = jpeg_size(d)
+        let s: u32 = 8
+        while s > 1 && jw * s.to_u64() / 16 >= gw && jh * s.to_u64() / 16 >= gh { s = s / 2 }
+        if jw == 0 { s = 1 }
+        img = try { .Some(image.jpeg_decode(d, image.Caps { max_pixels: 90_000_000 }, s)?) } catch { _ => .None }
+    } else if starts(d, 0, b"II*\0") || starts(d, 0, b"MM\0*") { img = tiff(d) } else { img = try { .Some(image.decode(d, image.Caps { max_pixels: 90_000_000 })?) } catch { _ => .None } }
+    let .Some(q) = img else { let e = std.text.rfind(path, ".") catch { _ => 0 }; b.lack = "a picture of the kind ${path[e..path.len()]}"; return .None }
+    let (w, h) = (q.w.to_u64(), q.h.to_u64())
+    if w == 0 || h == 0 { return .None }
+    // Small pictures are kept as they are and stretched while they are drawn.
+    let (tw, th) = (std.num.min(gw, if w * 3 < gw { w } else { gw }), std.num.min(gh, if h * 3 < gh { h } else { gh }))
+    let px = q.pixels
+    b.tinted(blip, ph, mut px)
+    let whole = vein.shrink(px, w, h, tw, th)
+    let sum: u64 = 0
+    for p in b.pics { sum += p.w * p.h }
+    if sum + tw * th > 6_000_000 { b.pics = [] }
+    b.pics.push(Pic { key, w: tw, h: th, px: whole })
+    .Some(b.pics.len() - 1)
+}
+
+fn dots_of(d: [u8]) -> f64 {
+    let v: f64 = 96.0
+    if d.len() > 60 && d[0] == 0x89 {
+        let i: u64 = 8
+        for _ in 0..12u8 { if i + 20 > d.len() { break }; let n = word_at(d, i, 4, false); if starts(d, i + 4, b"pHYs") { if d[i + 16] == 1 { v = word_at(d, i + 8, 4, false).to_f64() * 0.0254 }; break }; if starts(d, i + 4, b"IDAT") { break }; i += 12 + n }
+    } else if d.len() > 20 && d[0] == 0xFF && starts(d, 6, b"JFIF") { let n = word_at(d, 14, 2, false).to_f64(); if d[13] == 1 { v = n } else if d[13] == 2 { v = n * 2.54 } }
+    if v < 20.0 || v > 3000.0 { 96.0 } else { v }
+}
+
+fn jpeg_size(d: [u8]) -> (u64, u64) {
+    let i: u64 = 2
+    while i + 9 < d.len() {
+        if d[i] != 0xFF { i += 1; continue }
+        let m = d[i + 1]
+        if m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC { return (d[i + 7].to_u64() * 256 + d[i + 8].to_u64(), d[i + 5].to_u64() * 256 + d[i + 6].to_u64()) }
+        if m == 0xFF || m == 0 || (m >= 0xD0 && m <= 0xD8) { i += if m == 0xFF { 1 } else { 2 }; continue }
+        i += 2 + d[i + 2].to_u64() * 256 + d[i + 3].to_u64()
+    }
+    (0, 0)
+}
+
+/// What a picture's own colours are turned into.
+fn Book.tinted(b: Book, blip: At, ph: u32, mut px: Vec<u8>) {
+    if !blip.some() { return }
+    for k in b.d.kids(blip) {
+        let n = px.len() / 4
+        match b.d.tag(k) {
+            "grayscl" => for i in 0..n { let y = gray_of(px, i); px[4 * i] = y; px[4 * i + 1] = y; px[4 * i + 2] = y },
+            "biLevel" => { let at = b.d.num(k, "thresh", 50000.0) / 100000.0 * 255.0; for i in 0..n { let y: u8 = if gray_of(px, i).to_f64() >= at { 255 } else { 0 }; px[4 * i] = y; px[4 * i + 1] = y; px[4 * i + 2] = y } },
+            "lum" => {
+                let (br, ct) = (b.d.num(k, "bright", 0.0) / 100000.0, b.d.num(k, "contrast", 0.0) / 100000.0)
+                let g = if ct >= 0.0 { 1.0 / std.f64.max(1.0 - ct, 0.01) } else { 1.0 + ct }
+                let lut: Vec<u8> = Vec.from_fn(256, { i => (vein.within64((i.to_f64() / 255.0 - 0.5) * g + 0.5 + br, 0.0, 1.0) * 255.0 + 0.5).to_u8() })
+                for i in 0..n { for c in 0..3u64 { px[4 * i + c] = lut[px[4 * i + c].to_u64()] } }
+            },
+            "duotone" => {
+                let v: Vec<u32> = []
+                for c in b.d.kids(k) { if b.d.ink(c, ph) is .Some(q) { v.push(q) } }
+                if v.len() == 2 { let lut: Vec<u32> = Vec.from_fn(256, { i => vein.mix(v[0] | 0xFF000000, v[1] | 0xFF000000, (i + (i >> 7)).to_u32()) }); for i in 0..n { let c = lut[gray_of(px, i).to_u64()]; px[4 * i] = ((c >> 16) & 255).to_u8(); px[4 * i + 1] = ((c >> 8) & 255).to_u8(); px[4 * i + 2] = (c & 255).to_u8() } }
+            },
+            "clrChange" => {
+                let f = b.d.ink_in(b.d.kid(k, "clrFrom"), 0) ?? 0
+                let z = b.d.ink_in(b.d.kid(k, "clrTo"), 0) ?? 0
+                for i in 0..n { if alike(px[4 * i], f >> 16) && alike(px[4 * i + 1], f >> 8) && alike(px[4 * i + 2], f) { px[4 * i] = ((z >> 16) & 255).to_u8(); px[4 * i + 1] = ((z >> 8) & 255).to_u8(); px[4 * i + 2] = (z & 255).to_u8(); px[4 * i + 3] = (px[4 * i + 3].to_u32() * (z >> 24) / 255).to_u8() } }
+            },
+            _ => (),
+        }
+    }
+}
+
+fn alike(a: u8, c: u32) -> bool { let d = a.to_i64() - (c & 255).to_i64(); d < 8 && d > -8 }
+
+fn gray_of(px: Vec<u8>, i: u64) -> u8 { ((px[4 * i].to_u32() * 77 + px[4 * i + 1].to_u32() * 151 + px[4 * i + 2].to_u32() * 28) >> 8).to_u8() }
+
+fn Book.tiled(mut b: Book, mut t: vein.Fonts, path: str, blip: At, tile: At, box: [f64; 4], m: [f64; 6], ph: u32) needs { std.sys.Fs } {
+    let .Some(i) = b.develop(path, blip, 4096, 4096, ph) else { return }
+    let q = 100000.0
+    // How many dots the picture has to the inch, when it says.
+    let k = 72.0 / dots_of(b.part(path))
+    let (w, h) = (b.pics[i].w.to_f64() * k * std.f64.abs(b.d.num(tile, "sx", q)) / q, b.pics[i].h.to_f64() * k * std.f64.abs(b.d.num(tile, "sy", q)) / q)
+    if w < 0.5 || h < 0.5 { return }
+    let (ox, oy) = (box[0] + b.d.num(tile, "tx", 0.0) / 12700.0, box[1] + b.d.num(tile, "ty", 0.0) / 12700.0)
+    let al = b.d.attr(tile, "algn")
+    if al == "ctr" || al == "t" || al == "b" { ox += (box[2] - w) / 2.0 } else if al == "r" || al == "tr" || al == "br" { ox += box[2] - w }
+    if al == "ctr" || al == "l" || al == "r" { oy += (box[3] - h) / 2.0 } else if al == "b" || al == "bl" || al == "br" { oy += box[3] - h }
+    let was = b.g
+    b.g.m = m
+    b.shape = oblong(box[0], box[1], box[2], box[3])
+    b.clip(false)
+    b.shape = Shape.new()
+    let x0 = ox - std.f64.ceil((ox - box[0]) / w) * w
+    let y0 = oy - std.f64.ceil((oy - box[1]) / h) * h
+    let n: u64 = 0
+    let y = y0
+    while y < box[1] + box[3] && n < 6000 { let x = x0; while x < box[0] + box[2] && n < 6000 { b.lay_photo(mut t, path, blip, times6([w, 0.0, 0.0, -h, x, y + h], m), ph); x += w; n += 1 }; y += h }
+    b.g = was
+}
+
+/// The other things a slide can hold: tables, charts, diagrams, and what other programs put there.
+fn Book.graphic(mut b: Book, mut t: vein.Fonts, k: At, ph: At, p: Place, depth: u64) needs { std.sys.Fs } {
+    let s = b.seat(b.frame_of(k, ph), p)
+    if !s.ok { return }
+    let g = b.d.sub(k, "graphic/graphicData")
+    for x in b.d.kids(g) {
+        match b.d.tag(x) {
+            "tbl" => { b.table(mut t, x, s); return },
+            "chart" => { if b.d.tie(x, "id") is .Some(q) { if b.doc(q.0) is .Some(c) { b.chart(mut t, c, s) } }; return },
+            "relIds" => {
+                // PowerPoint keeps a drawing of every diagram beside its description.
+                let want: str = ""
+                if b.d.tie(x, "dm") is .Some(q) { if b.doc(q.0) is .Some(c) { let g_ = b.d.kid(b.d.root(c), "bg"); let whole: [f64; 4] = [0.0, 0.0, s.w, s.h]; if !b.quiet { if b.wash(g_, 0xFF000000, whole, s.m) is .Some(f) { b.pour_in(mut t, f, oblong(0.0, 0.0, s.w, s.h), whole, s.m, 1) } }; for e in b.d.kids(b.d.sub(b.d.root(c), "extLst")) { let y = b.d.kid(e, "dataModelExt"); if y.some() { want = b.d.attr(y, "relId") } } } }
+                let from = b.d.slide
+                let path: str = ""
+                for r in b.d.docs[from].rels { if r.kind == "diagramDrawing" && (path.is_empty() || r.id == want) { path = r.to.clone() } }
+                if b.doc(path) is .None { path = "" }
+                if path.is_empty() {
+                    // Made by a program that left the drawing out: what it says, at least.
+                    if b.d.tie(x, "dm") is .Some(q) { if b.doc(q.0) is .Some(c) { b.bare_list(mut t, c, s) } }
+                    return
+                }
+                if b.doc(path) is .Some(c) { let q = b.d.sub(b.d.root(c), "spTree"); b.tree(mut t, q, Place { m: s.m, ox: 0.0, oy: 0.0, sx: p.sx, sy: p.sy }, true, depth + 1) }
+                return
+            },
+            "oleObj" => {
+                if b.quiet { return }
+                let q = b.d.kid(x, "pic")
+                if q.some() { let f = b.d.kid(q, "blipFill"); b.photo(mut t, f, [0.0, 0.0, s.w, s.h], s.m, 0xFF000000); return }
+                // Before 2010 the picture of it was named in an older kind of drawing beside the slide.
+                let id = b.d.attr(x, "spid")
+                let from = b.d.slide
+                if b.kin(from, "vmlDrawing") is .Some(v) {
+                    let n = b.d.docs[v].seek_shape(id)
+                    let i = b.d.kid(At { d: v, n }, "imagedata")
+                    if b.d.tie(i, "relid") is .Some(w) { b.lay_photo(mut t, w.0, NONE, times6([s.w, 0.0, 0.0, -s.h, 0.0, s.h], s.m), 0xFF000000) }
+                }
+                return
+            },
+            _ => (),
+        }
+    }
+}
+
+/// The points of a diagram as a list.
+fn Book.bare_list(mut b: Book, mut t: vein.Fonts, c: u64, s: Seat) needs { std.sys.Fs } {
+    let all: Vec<Par> = []
+    let from = b.d.kid(b.d.root_of_deck(), "defaultTextStyle")
+    for e in b.d.kids(b.d.sub(b.d.root(c), "ptLst")) {
+        let k = b.d.attr(e, "type")
+        if !k.is_empty() && k != "node" && k != "asst" { continue }
+        let body = b.d.kid(e, "t")
+        for p in b.paras(mut t, body, [from, b.d.kid(body, "lstStyle")], PLAINLY, 0xFF000000) { if !p.text.is_empty() { let q = Par { text: p.text.clone(), spans: p.spans.clone(), set: p.set, mark: "\u{2022}", sty: p.sty, size: p.size }; q.set.left = 18.0; q.set.first = -18.0; q.sty.size = p.size.to_f32(); all.push(q) } }
+    }
+    let f = Frame { x: 8.0, y: 4.0, w: std.f64.max(s.w - 16.0, 10.0), h: std.f64.max(s.h - 8.0, 10.0), anchor: 1, wrap: true, cols: 1, gutter: 0.0, fit: true, scale: 1.0, less: 0.0, mid: false }
+    let _ = b.prose(mut t, all, f, s.m)
+}
+
+/// The shape of that name in one of the older drawings.
+fn Doc.seek_shape(d: Doc, id: str) -> u64 { for i in 1..d.nodes.len() { if d.is(i, "shape") && (d.attr(i, "id") == id || d.tied(i, "spid") == id) { return i } }; 0 }
+
+/// The kinds of TIFF that end up in presentations: whole numbers of eight bits, in strips.
+fn tiff(d: [u8]) -> Option<image.Image> {
+    let little = d[0] == 'I'
+    let tag: Map<u64, Vec<u64>> = Map.new()
+    let at = word_at(d, 4, 4, little)
+    for i in 0..word_at(d, at, 2, little) {
+        let e = at + 2 + 12 * i
+        let (kind, n) = (word_at(d, e + 2, 2, little), std.num.min(word_at(d, e + 4, 4, little), 100000))
+        let z: u64 = match kind { 3 => 2, 4 => 4, _ => 1 }
+        let from = if n * z > 4 { word_at(d, e + 8, 4, little) } else { e + 8 }
+        tag.insert(word_at(d, e, 2, little), [word_at(d, from + z * j, z, little) for j in 0..n])
+    }
+    let (w, h, pack_, look, n) = (first_of(tag, 256, 0), first_of(tag, 257, 0), first_of(tag, 259, 1), first_of(tag, 262, 1), first_of(tag, 277, 1))
+    if w == 0 || h == 0 || w * h > 60_000_000 || first_of(tag, 258, 8) != 8 || n == 0 || n > 6 || first_of(tag, 284, 1) != 1 { return .None }
+    let (starts_, sizes) = (tag.get_cloned(273) ?? [], tag.get_cloned(279) ?? [])
+    let raw_: Vec<u8> = Vec.with_capacity(w * h * n)
+    let rows = std.num.min(first_of(tag, 278, h), h)
+    for i in 0..std.num.min(starts_.len(), sizes.len()) {
+        if starts_[i] >= d.len() { break }
+        let s = d[starts_[i]..std.num.min(starts_[i] + sizes[i], d.len())].to_vec()
+        let o: Vec<u8> = match pack_ { 1 => s, 5 => lzw(s, true), 8 | 32946 => flate(s), 32773 => unpack_bits(s), _ => return .None }
+        if first_of(tag, 317, 1) == 2 { let line = w * n; for y in 0..o.len() / line { for x in n..line { o[y * line + x] = ((o[y * line + x].to_u32() + o[y * line + x - n].to_u32()) & 255).to_u8() } } }
+        let want = std.num.min(rows, h - std.num.min(i * rows, h)) * w * n
+        for j in 0..want { raw_.push(if j < o.len() { o[j] } else { 0 }) }
+    }
+    if raw_.len() < w * h * n { return .None }
+    let pal = tag.get_cloned(320) ?? []
+    let px: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for i in 0..w * h {
+        let v = raw_[i * n]
+        if look == 3 && pal.len() >= 768 { let c = v.to_u64(); px.push((pal[c] >> 8).to_u8()); px.push((pal[256 + c] >> 8).to_u8()); px.push((pal[512 + c] >> 8).to_u8()); px.push(255) } else if look == 5 && n >= 4 { let c = cmyk(v.to_f64() / 255.0, raw_[i * n + 1].to_f64() / 255.0, raw_[i * n + 2].to_f64() / 255.0, raw_[i * n + 3].to_f64() / 255.0); px.push(((c >> 16) & 255).to_u8()); px.push(((c >> 8) & 255).to_u8()); px.push((c & 255).to_u8()); px.push(255) } else if n >= 3 { px.push(v); px.push(raw_[i * n + 1]); px.push(raw_[i * n + 2]); px.push(if n >= 4 { raw_[i * n + 3] } else { 255 }) } else { let g = if look == 0 { 255 - v } else { v }; px.push(g); px.push(g); px.push(g); px.push(if n == 2 { raw_[i * n + 1] } else { 255 }) }
+    }
+    .Some(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: px })
+}
+
+fn word_at(d: [u8], at: u64, n: u64, little: bool) -> u64 { if little { return low(d, at, n) }; let v: u64 = 0; for i in 0..n { v = v * 256 + (if at + i < d.len() { d[at + i].to_u64() } else { 0 }) }; v }
+fn first_of(m: Map<u64, Vec<u64>>, k: u64, or: u64) -> u64 { if m.get_view(k) is .Some(v) { if v.len() > 0 { return v[0] } }; or }
+
+fn unpack_bits(d: Vec<u8>) -> Vec<u8> {
+    let o: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i].to_u64()
+        i += 1
+        if c < 128 { for _ in 0..c + 1 { if i < d.len() { o.push(d[i]); i += 1 } } } else if c > 128 { if i < d.len() { let v = d[i]; for _ in 0..257 - c { o.push(v) }; i += 1 } }
+    }
+    o
+}

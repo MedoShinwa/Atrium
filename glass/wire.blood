@@ -1,0 +1,81 @@
+/// The network, safe connections and safe keeping, as Windows offers them.
+namespace glass
+
+pub extern service Net {
+    fn start(version: u16, @ptr mut data: [u8]) -> i32 = "WSAStartup";
+    fn fault() -> i32 = "WSAGetLastError";
+    fn socket(family: i32, kind: i32, proto: i32) -> u64 = "socket";
+    /// Has the window told of everything that happens on a socket; the socket never waits from then on.
+    fn tell(s: u64, h: u64, m: u32, events: i32) -> i32 = "WSAAsyncSelect";
+    /// Looks up a name; the answer comes as a message and is put at `to`.
+    fn lookup(h: u64, m: u32, @ptr name: [u8], to: u64, n: i32) -> u64 = "WSAAsyncGetHostByName";
+    fn connect(s: u64, @ptr to: [u8], n: i32) -> i32 = "connect";
+    fn send(s: u64, @ptr d: [u8], n: i32, flags: i32) -> i32 = "send";
+    fn recv(s: u64, @ptr mut d: [u8], n: i32, flags: i32) -> i32 = "recv";
+    fn bind(s: u64, @ptr to: [u8], n: i32) -> i32 = "bind";
+    fn listen(s: u64, n: i32) -> i32 = "listen";
+    fn accept(s: u64, @ptr mut from: [u8], mut n: i32) -> u64 = "accept";
+    fn option(s: u64, level: i32, what: i32, @ptr v: [u8], n: i32) -> i32 = "setsockopt";
+    fn finish(s: u64, how: i32) -> i32 = "shutdown";
+    fn close(s: u64) -> i32 = "closesocket";
+    fn my_name(@ptr mut d: [u8], n: i32) -> i32 = "gethostname";
+    fn addresses(@ptr name: [u8]) -> u64 = "gethostbyname";
+
+    // Schannel. Everything it works on lies in memory of Windows, so all of these take addresses.
+    fn credentials(who: u64, @ptr package: [u16], use_: u32, logon: u64, auth: u64, get: u64, arg: u64, cred: u64, expiry: u64) -> i32 = "AcquireCredentialsHandleW";
+    fn greet(cred: u64, ctx: u64, target: u64, flags: u32, zero: u32, rep: u32, input: u64, zero2: u32, fresh: u64, output: u64, attrs: u64, expiry: u64) -> i32 = "InitializeSecurityContextW";
+    fn sizes(ctx: u64, what: u32, to: u64) -> i32 = "QueryContextAttributesW";
+    fn seal(ctx: u64, qop: u32, desc: u64, seq: u32) -> i32 = "EncryptMessage";
+    fn unseal(ctx: u64, desc: u64, seq: u32, qop: u64) -> i32 = "DecryptMessage";
+    fn forget(ctx: u64) -> i32 = "DeleteSecurityContext";
+    fn forget_cred(cred: u64) -> i32 = "FreeCredentialsHandle";
+    fn free_buffer(p: u64) -> i32 = "FreeContextBuffer";
+
+    // Who is at the other end.
+    fn chain(engine: u64, cert: u64, time: u64, store: u64, para: u64, flags: u32, zero: u64, to: u64) -> i32 = "CertGetCertificateChain";
+    fn judge(policy: u64, chain: u64, para: u64, status: u64) -> i32 = "CertVerifyCertificateChainPolicy";
+    fn free_chain(p: u64) = "CertFreeCertificateChain";
+    fn free_cert(p: u64) -> i32 = "CertFreeCertificateContext";
+
+    // What only this account of Windows can read again.
+    fn protect(from: u64, about: u64, salt: u64, zero: u64, prompt: u64, flags: u32, to: u64) -> i32 = "CryptProtectData";
+    fn unprotect(from: u64, about: u64, salt: u64, zero: u64, prompt: u64, flags: u32, to: u64) -> i32 = "CryptUnprotectData";
+    fn free_local(p: u64) -> u64 = "LocalFree";
+    fn chance(alg: u64, @ptr mut d: [u8], n: u32, flags: u32) -> i32 = "BCryptGenRandom";
+}
+
+/// Encrypts bytes for this account, or reads them again. Empty when Windows won't.
+pub fn vault(d: Vec<u8>, open: bool) -> Vec<u8> needs { Win, Net } {
+    if d.len() == 0 { return [] }
+    let p = Win.alloc(0x40, d.len() + 48)
+    if p == 0 { return [] }
+    let head: Vec<u8> = Vec.filled(48, 0u8)
+    set(mut head, 0, 4, d.len())
+    set(mut head, 8, 8, p + 48)
+    Win.poke(p, head, 48)
+    Win.poke(p + 48, d, d.len())
+    // Never a question on screen.
+    let ok = if open { Net.unprotect(p, 0, 0, 0, 0, 1, p + 16) } else { Net.protect(p, 0, 0, 0, 0, 1, p + 16) }
+    let out: Vec<u8> = []
+    if ok != 0 {
+        let b = grab(p + 16, 16)
+        let (n, at) = (le(b, 0, 4), le(b, 8, 8))
+        out = grab(at, n)
+        let _ = Net.free_local(at)
+    }
+    // What was readable doesn't stay in memory that is given back.
+    let zero: Vec<u8> = Vec.filled(d.len() + 48, 0u8)
+    Win.poke(p, zero, zero.len())
+    let _ = Win.free(p)
+    out
+}
+
+/// Letters and digits that nobody can guess.
+pub fn secret(n: u64) -> str needs { Net } {
+    let d: Vec<u8> = Vec.filled(n, 0u8)
+    if Net.chance(0, mut d, n.to_u32(), 2) != 0 { return "" }
+    let set_: str = "abcdefghijkmnpqrstuvwxyz23456789"
+    let o: str = ""
+    for b in d { let i = (b & 31).to_u64(); o.push(set_[i..i + 1]) }
+    o
+}

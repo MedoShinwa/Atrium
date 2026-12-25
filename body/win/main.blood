@@ -1,0 +1,848 @@
+/// The window: Windows messages become hands and keys, and what the app asks for is done.
+namespace atrium.win
+
+const CURSORS: [u64; 5] = [32512, 32513, 32649, 32644, 32645]
+
+struct Seat {
+    o: atrium.run.World
+    h: u64
+    k: f32
+    cursor: [u64; 5]
+    fingers: Vec<(u64, f32, f32)>
+    clicks: u64
+    click_at: f64
+    click_x: f32
+    click_y: f32
+    tracking: bool
+    /// Names and files of the fonts Windows has, once a presentation has asked for one.
+    fonts: Vec<(str, str)>
+    /// Where the window was before a presentation, and its style.
+    spot: (Vec<u8>, i64)
+    blind: bool
+    hot_max: bool
+    high: u16
+    inner: bool
+    files: Vec<(str, f32, f32)>
+    handed: str
+    look_at: f64
+    watch: u64
+    closing: bool
+    beat: u64
+    small: bool
+    inbox: Vec<(f64, atrium.body.Ev)>
+    /// When the window has been left alone long enough to give memory back.
+    rest_at: f64
+    net: Net
+    /// What Windows told about the network since the last turn.
+    calls: Vec<(u32, u64, i64)>
+    ear: Ear
+}
+
+/// Windows lists a folder with sizes and times in one sweep.
+pub layer Swift: atrium.disk.Walk needs { glass.Win } {
+    fn walk(root: str) -> Vec<atrium.disk.Entry> { let out: Vec<atrium.disk.Entry> = []; branch(root, "", 0, mut out); out }
+}
+
+fn branch(root: str, at: str, depth: u64, mut out: Vec<atrium.disk.Entry>) needs { glass.Win } {
+    if depth > 60 { return }
+    for e in glass.list(if at.is_empty() { root.clone() } else { "$root/$at" }) {
+        if out.len() >= atrium.disk.MOST { return }
+        if atrium.disk.skipped(e.name) { continue }
+        let p = if at.is_empty() { e.name.clone() } else { "$at/${e.name}" }
+        out.push(atrium.disk.Entry { path: p.clone(), dir: e.dir, size: e.size, mtime: e.mtime, ctime: e.ctime })
+        if e.dir { branch(root, p, depth + 1, mut out) }
+    }
+}
+
+// ── Messages ────────────────────────────────────────────────────────────────────────────────
+
+fn low(v: i64) -> i64 { let x = v & 0xFFFF; if x >= 0x8000 { x - 0x10000 } else { x } }
+fn high(v: i64) -> i64 { low((v >> 16) & 0xFFFF) }
+
+fn mods() -> u8 needs { glass.Win } {
+    let c = glass.Win.key_state(0x11) < 0
+    let a = glass.Win.key_state(0x12) < 0
+    // The right Alt key of many keyboards writes letters; it is no shortcut.
+    if c && a && glass.Win.key_state(0xA5) < 0 { return if glass.Win.key_state(0x10) < 0 { 2 } else { 0 } }
+    (if c { 1u8 } else { 0u8 }) | (if glass.Win.key_state(0x10) < 0 { 2u8 } else { 0u8 }) | (if a { 4u8 } else { 0u8 })
+}
+
+fn key_name(vk: u64) -> str {
+    if (vk >= 0x41 && vk <= 0x5A) || (vk >= 0x30 && vk <= 0x39) { return atrium.txt.lossy([vk.to_u8()]) }
+    if vk >= 0x70 && vk <= 0x7B { return "F${vk - 0x6F}" }
+    if vk >= 0x60 && vk <= 0x69 { return "" }
+    let n: str = match vk {
+        8 => "Backspace", 9 => "Tab", 13 => "Enter", 16 | 0xA0 | 0xA1 => "Shift", 17 | 0xA2 | 0xA3 => "Control", 18 | 0xA4 | 0xA5 => "Alt", 27 => "Escape", 33 => "PageUp", 34 => "PageDown", 35 => "End", 36 => "Home",
+        37 => "ArrowLeft", 38 => "ArrowUp", 39 => "ArrowRight", 40 => "ArrowDown", 46 => "Delete", 0xBA => ";", 0xBB => "=", 0xBC => ",", 0xBD => "-", 0xBE => ".", 0xBF => "/", 0xC0 => "`", 0xDB => "[", 0xDC => "\\", 0xDD => "]", 0xDE => "'", _ => "",
+    }
+    n
+}
+
+@c_fn("sg_proc")
+pub fn sg_proc(h: u64, m: u32, w: u64, l: i64) -> i64 needs { glass.Win } {
+    let raw = glass.Win.get_long(h, -21).to_u64()
+    if raw == 0 { return glass.Win.def(h, m, w, l) }
+    // The page reaches up under the title bar; the other edges stay as Windows draws them. This one is
+    // answered here because Windows also asks while another message is still being handled.
+    // While something is presented the window has no frame at all.
+    if m == 0x0083 && glass.Win.get_long(h, -16) & 0xC00000 == 0 { return 0 }
+    if m == 0x0083 && w != 0 {
+        let top = glass.signed(glass.le(glass.grab(l.to_u64(), 16), 4, 4))
+        let _ = glass.Win.def(h, m, w, l)
+        let c = glass.grab(l.to_u64(), 16)
+        if glass.Win.zoomed(h) != 0 { let d = glass.Win.dpi(h); top += (glass.Win.metric_dpi(33, d) + glass.Win.metric_dpi(92, d)).to_i64() }
+        glass.set(mut c, 4, 4, (top + 0x100000000).to_u64() & 0xFFFFFFFF)
+        glass.Win.poke(l.to_u64(), c, 16)
+        return 0
+    }
+    let r: Option<Option<i64>> = std.hot.try_with_box_mut<Seat, Option<i64>>(raw, { mut s => got(mut s, h, m, w, l) })
+    if r is .Some(q) { if q is .Some(v) { return v } }
+    // Gaining or losing the keyboard while busy: heard again as soon as there is time.
+    if r is .None && m == 0x0006 { let _ = glass.Win.post(h, 0x8001, w, 0) }
+    if r is .None && (m == NAMED || (m >= TOLD && m <= LAST)) { let _ = glass.Win.post(h, m, w, l) }
+    glass.Win.def(h, m, w, l)
+}
+
+fn at_of(s: Seat, l: i64) -> (f32, f32) { (low(l).to_f32() / s.o.b.u.k, high(l).to_f32() / s.o.b.u.k) }
+
+fn from_screen(s: Seat, h: u64, l: i64) -> (f32, f32) needs { glass.Win } {
+    let p = glass.Point { x: low(l).to_i32(), y: high(l).to_i32() }
+    let _ = glass.Win.to_client(h, mut p)
+    (p.x.to_f32() / s.o.b.u.k, p.y.to_f32() / s.o.b.u.k)
+}
+
+/// Handles a message, or answers `.None` to let Windows do what it always does.
+fn got(mut s: Seat, h: u64, m: u32, w: u64, l: i64) -> Option<i64> needs { glass.Win } {
+    let t = glass.now()
+    if m == NAMED || (m >= TOLD && m <= LAST) { s.calls.push((m, w, l)); return .Some(0) }
+    match m {
+        0x0014 => return .Some(1),
+        0x000F => {
+            let p = glass.Paint { hdc: 0, erase: 0, l: 0, t: 0, r: 0, b: 0, restore: 0, inc: 0, reserved: [0u8; 32], tail: 0 }
+            let dc = glass.Win.begin(h, mut p)
+            // Painted anew, a strip at a time, because no copy of the window is kept for this.
+            let y = p.t
+            while y < p.b { let e = std.num.min(y + 160, p.b); let q = s.o.again(vein.Box.new(p.l.to_i64(), y.to_i64(), (p.r - p.l).to_i64(), (e - y).to_i64())); blit(dc, q); y = e }
+            let _ = glass.Win.end(h, p)
+            return .Some(0)
+        },
+        0x0084 => {
+            if s.o.b.show is .Some(_) { return .Some(1) }
+            let d = glass.Win.def(h, m, w, l)
+            if d != 1 { return .Some(d) }
+            let (x, y) = from_screen(s, h, l)
+            if y < 5.0 && glass.Win.zoomed(h) == 0 { return .Some(12) }
+            if atrium.ui.at(s.o.b.u.zones, x, y) is .Some(i) {
+                if s.o.b.u.zones[i].hit is .Caption { return .Some(2) }
+                if s.o.b.u.zones[i].hit is .Win(b) { if b == 1 { return .Some(9) } }
+            }
+            return .Some(1)
+        },
+        // The maximise button belongs to Windows so that it can offer its layouts.
+        0x00A0 => { if w == 9 { let (x, y) = from_screen(s, h, l); if !s.hot_max { let k = glass.Track { size: 24, flags: 0x12, hwnd: h, hover: 0, pad: 0 }; let _ = glass.Win.track(mut k) }; s.hot_max = true; hand(mut s, .Move { x, y }) } else if s.hot_max { s.hot_max = false; hand(mut s, .Leave) }; if w == 9 { return .Some(0) } },
+        0x02A2 => if s.hot_max { s.hot_max = false; hand(mut s, .Leave) },
+        0x00A1 => if w == 9 { return .Some(0) },
+        0x00A2 => if w == 9 { let _ = glass.Win.post(h, 0x0112, if glass.Win.zoomed(h) != 0 { 0xF120 } else { 0xF030 }, 0); return .Some(0) },
+        0x0024 => { let b: Vec<u8> = Vec.filled(8, 0u8); let k = s.k; glass.set(mut b, 0, 4, (360.0 * k).to_u64()); glass.set(mut b, 4, 4, (420.0 * k).to_u64()); glass.Win.poke(l.to_u64() + 24, b, 8); return .Some(0) },
+        0x0005 => { s.small = w == 1; if w != 1 { s.o.b.app.max = w == 2; size(mut s, h); look(mut s, h, t) } else { let _ = glass.Win.trim(glass.Win.process(), 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF) }; return .Some(0) },
+        0x02E0 => {
+            s.k = (w & 0xFFFF).to_f32() / 96.0
+            let b = glass.grab(l.to_u64(), 16)
+            let (x, y, r, q) = (glass.signed(glass.le(b, 0, 4)), glass.signed(glass.le(b, 4, 4)), glass.signed(glass.le(b, 8, 4)), glass.signed(glass.le(b, 12, 4)))
+            let _ = glass.Win.place(h, 0, x.to_i32(), y.to_i32(), (r - x).to_i32(), (q - y).to_i32(), 0x14)
+            size(mut s, h)
+            look(mut s, h, t)
+            return .Some(0)
+        },
+        // Moving or sizing keeps Windows busy; a timer keeps the blood moving meanwhile.
+        0x0231 => { let _ = glass.Win.timer(h, 7, 15, 0) },
+        0x0232 => { let _ = glass.Win.untimer(h, 7) },
+        0x0113 => { look(mut s, h, t); return .Some(0) },
+        0x0006 | 0x8001 => { hand(mut s, .Active(w & 0xFFFF != 0)); if w & 0xFFFF != 0 { s.look_at = t + 200.0; s.rest_at = 0.0 } else { s.rest_at = t + 2500.0 }; if m == 0x8001 { return .Some(0) } },
+        0x0200 => {
+            if !s.tracking { let k = glass.Track { size: 24, flags: 2, hwnd: h, hover: 0, pad: 0 }; let _ = glass.Win.track(mut k); s.tracking = true }
+            let (x, y) = at_of(s, l)
+            if s.fingers.len() == 0 { hand(mut s, .Move { x, y }) }
+            return .Some(0)
+        },
+        0x02A3 => { s.tracking = false; hand(mut s, .Leave); return .Some(0) },
+        0x0201 | 0x0204 | 0x0207 | 0x0203 | 0x0206 | 0x0209 => {
+            let (x, y) = at_of(s, l)
+            let btn: u8 = if m == 0x0201 || m == 0x0203 { 0 } else if m == 0x0207 || m == 0x0209 { 1 } else { 2 }
+            let n = count(mut s, x, y, t)
+            let _ = glass.Win.capture(h)
+            hand(mut s, .Down { x, y, btn, clicks: n, touch: false, mods: mods() })
+            return .Some(0)
+        },
+        0x0202 | 0x0208 | 0x0205 => { let (x, y) = at_of(s, l); let _ = glass.Win.uncapture(); hand(mut s, .Up { x, y, mods: mods() }); return .Some(0) },
+        0x020B => { hand(mut s, .Key { name: if (w >> 16) & 1 != 0 { "ArrowLeft" } else { "ArrowRight" }, mods: 4 }); return .Some(1) },
+        0x020A | 0x020E => {
+            let (x, y) = from_screen(s, h, l)
+            let d = high((w & 0xFFFFFFFF).to_i64()).to_f32() * 0.9
+            hand(mut s, if m == 0x020E { .Wheel { x, y, dx: d, dy: 0.0, mods: mods() } } else if mods() & 2 != 0 { .Wheel { x, y, dx: -d, dy: 0.0, mods: 0 } } else { .Wheel { x, y, dx: 0.0, dy: -d, mods: mods() } })
+            return .Some(0)
+        },
+        0x0245 | 0x0246 | 0x0247 | 0x024C => if finger(mut s, h, m, w, l, t) { return .Some(0) },
+        0x0100 | 0x0104 => {
+            let k = key_name(w)
+            let q = mods()
+            if m == 0x0104 && !(q & 4 != 0 && (k.starts_with("Arrow") || q & 1 != 0 || is_ours(s, atrium.body.combo(k, q)))) { return .None }
+            if k.is_empty() { return .None }
+            hand(mut s, .Key { name: k, mods: q })
+            return if m == 0x0104 { .Some(0) } else { .None }
+        },
+        0x0106 => if w != 32 { return .Some(0) },
+        0x0102 => {
+            let c = (w & 0xFFFF).to_u16()
+            if c >= 0xD800 && c < 0xDC00 { s.high = c; return .Some(0) }
+            let v: Vec<u16> = if c >= 0xDC00 && c < 0xE000 && s.high != 0 { [s.high, c] } else { [c] }
+            s.high = 0
+            if c < 32 || c == 127 || mods() & 5 == 1 { return .Some(0) }
+            hand(mut s, .Text(glass.narrow(v)))
+            return .Some(0)
+        },
+        // Composed letters appear where the caret is.
+        0x010D | 0x010F => {
+            for v in s.o.b.movers { if v is .Caret { x, y, h: ch } {
+                let c = glass.Win.ime(h)
+                let k = s.o.b.u.k
+                if c != 0 { let _ = glass.Win.ime_place(c, glass.Compose { style: 2, x: (x * k).to_i32(), y: (y * k).to_i32(), l: 0, t: 0, r: 0, b: 0 }); let _ = glass.Win.unime(h, c) }
+                let _ = ch
+            } }
+            return .None
+        },
+        0x0020 => if l & 0xFFFF == 1 {
+            let i = shape(s)
+            let _ = glass.Win.set_cursor(if atrium.body.show_blind(s.o.b) { 0 } else { s.cursor[i] })
+            return .Some(1)
+        },
+        0x0233 => {
+            let p = glass.Point { x: 0, y: 0 }
+            let _ = glass.Win.drop_point(w, mut p)
+            for f in glass.dropped(w) { s.files.push((f.clone(), p.x.to_f32() / s.o.b.u.k, p.y.to_f32() / s.o.b.u.k)) }
+            glass.Win.drop_end(w)
+            let _ = glass.Win.front(h)
+            return .Some(0)
+        },
+        // Another copy of the app was started: it hands over what it was asked to open.
+        0x004A => { let b = glass.grab(l.to_u64(), 24); let n = glass.le(b, 8, 4); let d = glass.grab(glass.le(b, 16, 8), std.num.min(n, 65536)); s.handed = std.text.from_utf8_lossy(d); return .Some(1) },
+        // The microphone has filled a piece of memory.
+        0x03C0 => { s.ear.filled(w, l.to_u64()); return .Some(0) },
+        0x0010 | 0x0011 => { s.closing = true; return if m == 0x0010 { .Some(0) } else { .Some(1) } },
+        0x0002 => { glass.Win.quit(0); return .Some(0) },
+        _ => (),
+    }
+    .None
+}
+
+/// What hands and keys did waits for its turn, with the moment it happened: Windows may be in the
+/// middle of anything while it tells. Of a pointer on the move only the latest place counts.
+fn hand(mut s: Seat, move e: atrium.body.Ev) needs { glass.Win } {
+    let t = glass.now()
+    if e is .Move { .. } { let n = s.inbox.len(); if n > 0 { if s.inbox[n - 1].1 is .Move { .. } { s.inbox[n - 1] = (t, e); return } } }
+    s.inbox.push((t, e))
+}
+
+fn is_ours(s: Seat, k: str) -> bool { for c in atrium.app.commands() { if atrium.app.key_for(s.o.b.app, c) == k { return true } }; !s.o.b.app.binding.is_empty() }
+
+fn count(mut s: Seat, x: f32, y: f32, t: f64) -> u64 needs { glass.Win } {
+    let quick = t - s.click_at < glass.Win.double_time().to_f64() && std.f32.abs(x - s.click_x) + std.f32.abs(y - s.click_y) < 9.0
+    s.clicks = if quick { s.clicks + 1 } else { 1 }
+    s.click_at = t
+    s.click_x = x
+    s.click_y = y
+    s.clicks
+}
+
+/// Fingers: one points, two pinch and pan.
+fn finger(mut s: Seat, h: u64, m: u32, w: u64, l: i64, t: f64) -> bool needs { glass.Win } {
+    let id = w & 0xFFFF
+    let kind: u32 = 0
+    let _ = glass.Win.pointer_type(id.to_u32(), mut kind)
+    let known = s.fingers.find_index { f => f.0 == id }
+    if kind != 2 && known is .None { return false }
+    let (x, y) = from_screen(s, h, l)
+    if m == 0x0246 {
+        s.fingers.push((id, x, y))
+        if s.fingers.len() == 1 { let n = count(mut s, x, y, t); hand(mut s, .Down { x, y, btn: 0, clicks: n, touch: true, mods: 0 }) } else { hand(mut s, .Cancel) }
+        return true
+    }
+    let .Some(i) = known else { return kind == 2 }
+    if m == 0x0247 || m == 0x024C {
+        let lone = s.fingers.len() == 1
+        s.fingers.retain { f => f.0 != id }
+        if lone { hand(mut s, if m == 0x0247 { .Up { x, y, mods: 0 } } else { .Cancel }) }
+        return true
+    }
+    if s.fingers.len() == 1 { s.fingers[0] = (id, x, y); hand(mut s, .Move { x, y }); return true }
+    if i > 1 { return true }
+    let (a, b) = (s.fingers[0], s.fingers[1])
+    let far = std.f32.max(std.f32.sqrt((a.1 - b.1) * (a.1 - b.1) + (a.2 - b.2) * (a.2 - b.2)), 20.0)
+    let (mx, my) = ((a.1 + b.1) / 2.0, (a.2 + b.2) / 2.0)
+    s.fingers[i] = (id, x, y)
+    let (c, d) = (s.fingers[0], s.fingers[1])
+    let far2 = std.f32.max(std.f32.sqrt((c.1 - d.1) * (c.1 - d.1) + (c.2 - d.2) * (c.2 - d.2)), 20.0)
+    let (nx, ny) = ((c.1 + d.1) / 2.0, (c.2 + d.2) / 2.0)
+    hand(mut s, .Pinch { x: nx, y: ny, by: far2 / far, dx: nx - mx, dy: ny - my })
+    true
+}
+
+fn shape(s: Seat) -> u64 {
+    if s.o.b.press is .Some(p) { if p.doing is .Grip(_) { return 3 }; if p.doing is .Wall(i) && i < s.o.b.walls.len() { return if s.o.b.walls[i].down { 4 } else { 3 } } }
+    if atrium.ui.at(s.o.b.u.zones, s.o.b.u.px, s.o.b.u.py) is .Some(i) {
+        let z = s.o.b.u.zones[i]
+        return match z.hit { .Edit(_) | .Slot(_) | .Read(_) => 1, .Tap(_) => if z.w > 900.0 { 0 } else { 2 }, .Act(_) | .Slide { .. } => 2, .Grip(_) => 3, .Wall(n) => if n < s.o.b.walls.len() && s.o.b.walls[n].down { 4 } else { 3 }, _ => 0 }
+    }
+    0
+}
+
+fn size(mut s: Seat, h: u64) needs { glass.Win } {
+    let r = glass.Rect { l: 0, t: 0, r: 0, b: 0 }
+    let _ = glass.Win.client(h, mut r)
+    if r.r <= 0 || r.b <= 0 { return }
+    s.o.resize(r.r.to_u64(), r.b.to_u64(), s.k)
+}
+
+/// Paints what changed, right now.
+fn look(mut s: Seat, h: u64, t: f64) needs { glass.Win } {
+    if s.small { return }
+    s.o.glance(t)
+    show(s, h)
+}
+
+/// Puts the boxes that were just painted on screen.
+fn show(s: Seat, h: u64) needs { glass.Win } {
+    if !s.o.painted { return }
+    let dc = glass.Win.dc(h)
+    for i in 0..s.o.n { blit(dc, s.o.parts[i]) }
+    let _ = glass.Win.undc(h, dc)
+}
+
+fn blit(dc: u64, p: vein.Surface) needs { glass.Win } {
+    if p.w == 0 || p.h == 0 { return }
+    let info = glass.BmpInfo { size: 40, w: p.w.to_i32(), h: -(p.h.to_i32()), planes: 1, bits: 32, comp: 0, image: 0, xp: 0, yp: 0, used: 0, important: 0 }
+    let _ = glass.Win.put(dc, p.x.to_i32(), p.y.to_i32(), p.w.to_u32(), p.h.to_u32(), 0, 0, 0, p.h.to_u32(), p.px, info, 0)
+}
+
+// ── What the app asks Windows for ───────────────────────────────────────────────────────────
+
+const PICTURES: str = "Pictures and files|*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.pdf;*.mp3;*.wav;*.m4a;*.mp4;*.webm|All files|*.*|"
+
+fn ask(raw: u64, h: u64, f: atrium.app.Fx) needs { glass.Win, glass.Net, Com, std.sys.Fs, std.sys.Clock, atrium.disk.Walk } {
+    let x = f.args.get_cloned(0) ?? ""
+    match f.name {
+        "copy" => if !glass.copy(h, x) { with(raw, { mut s => atrium.body.tell(mut s.o.b, "say", ["Another program is holding the clipboard. Copy once more.", "bad"]) }) },
+        "paste" => match glass.paste(h) {
+            .Nothing => (),
+            .Text(t) => with(raw, { mut s => atrium.body.hand(mut s.o.b, .Paste(t.clone())) }),
+            .Files(v) => { let (px, py) = with2(raw); for p in v { attach(raw, p, px, py) } },
+            .Picture { name, bytes } => save_picture(raw, name, bytes),
+        },
+        "window" => match x {
+            "min" => { let _ = glass.Win.show(h, 6) },
+            "max" => { let _ = glass.Win.show(h, if glass.Win.zoomed(h) != 0 { 9 } else { 3 }) },
+            "close" => { let _ = glass.Win.post(h, 0x0010, 0, 0) },
+            "show" => show_on(raw, h),
+            "unshow" => show_off(raw, h),
+            "full" => full(h, true),
+            _ => full(h, false),
+        },
+        "pick" => {
+            let docs = glass.known(5)
+            if x == "open" { let p = pick_folder(h, "Choose the folder that holds your notes", ""); if !p.is_empty() { with(raw, { mut s => atrium.disk.open(mut s.o.d, mut s.o.b, p) }) } }
+            if x == "new" { let p = pick_folder(h, "Choose or make an empty folder for the new corpus", docs); if !p.is_empty() { with(raw, { mut s => atrium.disk.open(mut s.o.d, mut s.o.b, p) }) } }
+            if x == "sample" { with(raw, { mut s => atrium.disk.sample(mut s.o.d, mut s.o.b, "$docs/Atrium sample") }) }
+            rewatch(raw)
+        },
+        "attach" => { let p = glass.pick_file(h, "Insert a picture or file", PICTURES, "", "", false); if !p.is_empty() { attach(raw, p, -1.0, -1.0) } },
+        "url" => if x.starts_with("http://") || x.starts_with("https://") || x.starts_with("mailto:") || x.starts_with("obsidian:") { let _ = glass.launch(h, x) },
+        "outside" => { let p = glass.slash(x); if runs(p) { glass.reveal(h, p, false) } else if !glass.launch(h, p) && !glass.choose_app(h, p) { glass.reveal(h, p, false) } },
+        "clipfile" => if !glass.copy_file(h, x) { with(raw, { mut s => atrium.body.tell(mut s.o.b, "say", ["Another program is holding the clipboard. Copy once more.", "bad"]) }) },
+        "show" => glass.reveal(h, x, is_folder(x)),
+        "trash" => { let root = with_root(raw); if !glass.recycle(h, "$root/$x") { with(raw, { mut s => atrium.body.tell(mut s.o.b, "say", ["Windows couldn't put ${atrium.txt.base(x)} in the Recycle Bin.", "bad"]); s.look_at = 1.0 }) } },
+        "keyboard" => if x == "flip" || (glass.Win.metric(0x2003) == 0 && !keyboard_up()) { keyboard(h) },
+        "secret" => { let base = with_base(raw); hide(base, x, f.args.get_cloned(1) ?? "") },
+        "new-key" => {
+            let k = glass.secret(28)
+            if !k.is_empty() { let base = with_base(raw); hide(base, x, k); with(raw, { mut s => s.o.b.ai.keys.insert(x.clone(), k.clone()); s.o.b.dirty = true }) }
+        },
+        "homes" => { let v = homes(); with(raw, { mut s => if s.o.b.wire.port != 0 && atrium.app.pref(s.o.b.app, "mcp_who") != "here" { s.o.b.wire.homes = v.clone(); s.o.b.dirty = true } }) },
+        "mic" => with(raw, { mut s =>
+            if x == "on" { let why = s.ear.open(h); if !why.is_empty() { atrium.ai.sound(mut s.o.b, [], why) } } else { s.ear.close(); s.ear.got = [] }
+        }),
+        "chat-file" => { let p = glass.pick_file(h, "Attach a file", "All files|*.*|", "", "", false); if !p.is_empty() { attach(raw, p, -1.0, -1.0) } },
+        "sound" => with(raw, { mut s => beat(mut s) }),
+        "print" => print(raw, h, x),
+        "prefs-out" => {
+            let p = glass.pick_file(h, "Save settings", "Atrium settings|*.json|", "Atrium settings.json", "json", true)
+            if !p.is_empty() { let t = with_text(raw); let _ = std.sys.Fs.write_atomic(p, std.bytes.of_str(t)) catch { std.sys.IoError { .. } => return } }
+        },
+        "prefs-in" => {
+            let p = glass.pick_file(h, "Load settings", "Atrium settings|*.json|", "", "json", false)
+            if !p.is_empty() { let t = atrium.disk.text(p); with(raw, { mut s => atrium.body.import(mut s.o.b, t) }) }
+        },
+        _ => (),
+    }
+}
+
+/// Programs are shown in their folder, never started from a note.
+fn runs(p: str) -> bool { match atrium.txt.ext(p) { "exe" | "bat" | "cmd" | "com" | "msi" | "ps1" | "vbs" | "js" | "jse" | "wsf" | "scr" | "lnk" | "hta" | "reg" | "cpl" | "jar" | "pif" | "vbe" | "msc" | "url" => true, _ => false } }
+
+fn is_folder(p: str) -> bool needs { std.sys.Fs } { let s = std.sys.Fs.stat(p) catch { std.sys.IoError { .. } => return false }; s.kind is .Dir }
+
+fn with(raw: u64, f: |mut Seat| -> ()) { std.hot.with_box_mut<Seat, ()>(raw, f) }
+fn with_base(raw: u64) -> str { std.hot.with_box<Seat, str>(raw, { s => s.o.d.base.clone() }) }
+fn with_root(raw: u64) -> str { std.hot.with_box<Seat, str>(raw, { s => s.o.d.root.clone() }) }
+fn with2(raw: u64) -> (f32, f32) { std.hot.with_box<Seat, (f32, f32)>(raw, { s => (s.o.b.u.px, s.o.b.u.py) }) }
+fn with_text(raw: u64) -> str { std.hot.with_box<Seat, str>(raw, { s => atrium.body.export(s.o.b) }) }
+
+// ── Keys ────────────────────────────────────────────────────────────────────────────────────
+
+/// Keeps a key so that only this account of Windows can read it; an empty one is forgotten.
+fn hide(base: str, name: str, key: str) needs { glass.Win, glass.Net, std.sys.Fs } {
+    let to = "$base/keys/$name.bin"
+    if key.is_empty() { std.sys.Fs.remove(to) catch { std.sys.IoError { .. } => () }; return }
+    let v = glass.vault(std.slice.to_vec(std.bytes.of_str(key)), false)
+    if v.len() == 0 { return }
+    std.sys.Fs.make_dir_all("$base/keys") catch { std.sys.IoError { .. } => () }
+    std.sys.Fs.write_atomic(to, v) catch { std.sys.IoError { .. } => () }
+}
+
+fn keys(base: str) -> Vec<(str, str)> needs { glass.Win, glass.Net, std.sys.Fs } {
+    let o: Vec<(str, str)> = []
+    let all: Vec<std.sys.DirEntry> = std.sys.Fs.list("$base/keys") ?? []
+    for f in all {
+        let n = f.name.clone()
+        if !n.ends_with(".bin") { continue }
+        n = n[0..n.len() - 4].clone()
+        let v = std.sys.Fs.read("$base/keys/$n.bin") catch { std.sys.IoError { .. } => continue }
+        let k = std.text.from_utf8_lossy(glass.vault(v, true))
+        if !k.is_empty() { o.push((n.clone(), k)) }
+    }
+    o
+}
+
+fn full(h: u64, on: bool) needs { glass.Win } { let _ = glass.Win.show(h, if on { 3 } else { 9 }) }
+
+/// Gives the whole screen to a presentation: no frame, no taskbar, and a screen that stays awake.
+fn show_on(raw: u64, h: u64) needs { glass.Win } {
+    if glass.Win.get_long(h, -16) & 0xC00000 == 0 { return }
+    let spot: Vec<u8> = Vec.filled(44, 0u8)
+    glass.set(mut spot, 0, 4, 44)
+    let _ = glass.Win.placement(h, mut spot)
+    let info: Vec<u8> = Vec.filled(40, 0u8)
+    glass.set(mut info, 0, 4, 40)
+    if glass.Win.monitor_info(glass.Win.monitor(h, 2), mut info) == 0 { return }
+    // A maximised window keeps its size whatever it is told, so it is let go first.
+    if glass.Win.zoomed(h) != 0 { let _ = glass.Win.show(h, 9) }
+    let style = glass.Win.get_long(h, -16)
+    with(raw, { mut s => s.spot = (spot.clone(), style) })
+    let (l, t, r, b) = (glass.signed(glass.le(info, 4, 4)), glass.signed(glass.le(info, 8, 4)), glass.signed(glass.le(info, 12, 4)), glass.signed(glass.le(info, 16, 4)))
+    let _ = glass.Win.set_long(h, -16, style & (-1 - 0xCF0000))
+    let _ = glass.Win.dwm_edge(h, glass.Margins { l: 0, r: 0, t: 0, b: 0 })
+    let square: [u32; 1] = [1u32]
+    let _ = glass.Win.dwm(h, 33, square, 4)
+    let _ = glass.Win.place(h, 0, l.to_i32(), t.to_i32(), (r - l).to_i32(), (b - t).to_i32(), 0x220)
+    let _ = glass.Win.stay_awake(0x80000003)
+}
+
+/// Puts the window back where it was, maximised if it was.
+fn show_off(raw: u64, h: u64) needs { glass.Win } {
+    let (spot, style) = std.hot.with_box<Seat, (Vec<u8>, i64)>(raw, { s => (s.spot.0.clone(), s.spot.1) })
+    let _ = glass.Win.stay_awake(0x80000000)
+    if style == 0 { return }
+    let _ = glass.Win.set_long(h, -16, style)
+    let usual: [u32; 1] = [0u32]
+    let _ = glass.Win.dwm(h, 33, usual, 4)
+    let _ = glass.Win.dwm_edge(h, glass.Margins { l: 0, r: 0, t: 1, b: 0 })
+    if spot.len() == 44 { let _ = glass.Win.put_back(h, spot) }
+    let _ = glass.Win.place(h, 0, 0, 0, 0, 0, 0x227)
+    let _ = glass.Win.set_cursor(with_arrow(raw))
+    with(raw, { mut s => { s.spot = ([], 0); s.o.b.u.l.forget(); s.o.b.dirty = true } })
+}
+
+fn with_arrow(raw: u64) -> u64 { std.hot.with_box<Seat, u64>(raw, { s => s.cursor[0] }) }
+
+/// Brings a file into the corpus and links it where the caret or the pointer is.
+fn attach(raw: u64, path: str, x: f32, y: f32) needs { std.sys.Fs, std.sys.Clock, atrium.disk.Walk } { with(raw, { mut s => atrium.disk.bring(mut s.o.d, mut s.o.b, path, x, y) }) }
+
+fn save_picture(raw: u64, kind: str, bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Clock, atrium.disk.Walk } {
+    let data = if kind == "dib" { dib_png(bytes) } else { bytes.clone() }
+    if data.len() > 0 { with(raw, { mut s => if !atrium.body.chat_takes(mut s.o.b, "Pasted picture.png", data) { atrium.disk.keep(mut s.o.d, mut s.o.b, "Pasted picture ${atrium.clock.format(atrium.app.clock(s.o.b.app), "YYYY-MM-DD HHmmss")}.png", data) } }) }
+}
+
+/// A bitmap from the clipboard as a PNG.
+fn dib_png(d: Vec<u8>) -> Vec<u8> {
+    if d.len() < 40 { return [] }
+    let head = glass.le(d, 0, 4)
+    let w = glass.signed(glass.le(d, 4, 4))
+    let h0 = glass.signed(glass.le(d, 8, 4))
+    let bits = glass.le(d, 14, 2)
+    let comp = glass.le(d, 16, 4)
+    let h = if h0 < 0 { -h0 } else { h0 }
+    if w <= 0 || h <= 0 || w * h > 60000000 || !(bits == 24 || bits == 32) || !(comp == 0 || comp == 3) { return [] }
+    let at = head + (if comp == 3 && head == 40 { 12 } else { 0 })
+    let n = bits / 8
+    let row = (w.to_u64() * n + 3) / 4 * 4
+    if at + row * h.to_u64() > d.len() { return [] }
+    let px: Vec<u8> = Vec.with_capacity((w * h * 4).to_u64())
+    for y in 0..h.to_u64() {
+        let from = at + (if h0 > 0 { h.to_u64() - 1 - y } else { y }) * row
+        for x in 0..w.to_u64() { let p = from + x * n; px.push(d[p + 2]); px.push(d[p + 1]); px.push(d[p]); px.push(255u8) }
+    }
+    try { image.png_encode(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: px })? } catch { _ => [] }
+}
+
+/// Two soft thumps, made once.
+fn beat(mut s: Seat) needs { glass.Win } {
+    if atrium.app.pref(s.o.b.app, "sound") != "on" { return }
+    if s.beat == 0 {
+        let n: u64 = 9600
+        let b: Vec<u8> = []
+        b.push_str("RIFF"); b.push_u32_le((36 + n * 2).to_u32()); b.push_str("WAVEfmt "); b.push_u32_le(16); b.push_u16_le(1); b.push_u16_le(1); b.push_u32_le(16000); b.push_u32_le(32000); b.push_u16_le(2); b.push_u16_le(16); b.push_str("data"); b.push_u32_le((n * 2).to_u32())
+        for i in 0..n {
+            let t = i.to_f64() / 16000.0
+            let v = thump(t, 58.0, 26.0) * 0.8 + (if t > 0.24 { thump(t - 0.24, 72.0, 34.0) * 0.55 } else { 0.0 })
+            let q = (vein.within64(v, -1.0, 1.0) * 14000.0).to_i64()
+            b.push_u16_le(((q + 65536) % 65536).to_u16())
+        }
+        s.beat = glass.Win.alloc(0x40, b.len())
+        glass.Win.poke(s.beat, b, b.len())
+    }
+    let _ = glass.Win.play(s.beat, 0, 0x4 | 0x1 | 0x2)
+}
+
+fn thump(t: f64, hz: f64, fall: f64) -> f64 { std.f64.sin(t * 6.2832 * (hz - t * 90.0)) * std.f64.exp(-t * fall) * std.f64.min(t * 400.0, 1.0) }
+
+/// Prints a cell, or saves it as a PDF through the printer Windows has for that.
+fn print(raw: u64, h: u64, path: str) needs { glass.Win, std.sys.Fs } {
+    let o: Vec<u8> = Vec.filled(120, 0u8)
+    glass.set(mut o, 0, 4, 120)
+    glass.set(mut o, 8, 8, h)
+    // Hand back a device to draw on; no page ranges, no selection.
+    glass.set(mut o, 40, 4, 0x100 | 0x4 | 0x8 | 0x40000)
+    glass.set(mut o, 52, 2, 1)
+    if glass.Win.print_dialog(mut o) == 0 { return }
+    let dc = glass.le(o, 32, 8)
+    if dc == 0 { return }
+    let (pw, ph, dx) = (glass.Win.caps(dc, 8).to_u64(), glass.Win.caps(dc, 10).to_u64(), glass.Win.caps(dc, 88).to_f32())
+    let name = glass.park(atrium.txt.stem(path))
+    let info: Vec<u8> = Vec.filled(40, 0u8)
+    glass.set(mut info, 0, 4, 40)
+    glass.set(mut info, 8, 8, name)
+    if glass.Win.doc_start(dc, info) > 0 {
+        // Half the printer's own fineness is plenty and keeps pages small.
+        let z = std.f32.max(dx / 300.0, 1.0)
+        let (w, t) = ((pw.to_f32() / z).to_u64(), (ph.to_f32() / z).to_u64())
+        let at: f32 = 0.0
+        for _ in 0..500u64 {
+            let r: (Vec<u32>, f32) = std.hot.with_box_mut<Seat, (Vec<u32>, f32)>(raw, { mut s =>
+                let q = s.o.sheet(path, w, t, dx / z / 96.0, at)
+                // Letters that were never on screen may need a font of Windows first.
+                for _ in 0..4u8 { if s.o.b.u.f.need.len() > 0 { fetch(mut s); q = s.o.sheet(path, w, t, dx / z / 96.0, at) } }
+                q
+            })
+            if r.0.len() == 0 { break }
+            let _ = glass.Win.page_start(dc)
+            let bi = glass.BmpInfo { size: 40, w: w.to_i32(), h: -(t.to_i32()), planes: 1, bits: 32, comp: 0, image: 0, xp: 0, yp: 0, used: 0, important: 0 }
+            let _ = glass.Win.stretch(dc, 0, 0, pw.to_i32(), ph.to_i32(), 0, 0, w.to_i32(), t.to_i32(), r.0, bi, 0, 0x00CC0020)
+            let _ = glass.Win.page_end(dc)
+            at = r.1
+            if at < 0.0 { break }
+        }
+        let _ = glass.Win.doc_end(dc)
+    }
+    let _ = glass.Win.free(name)
+    let _ = glass.Win.dc_free(dc)
+}
+
+// ── Fonts ───────────────────────────────────────────────────────────────────────────────────
+
+const NAMES: [str; 12] = ["soft-r", "soft-b", "soft-x", "soft-i", "soft-z", "book-r", "book-b", "book-i", "book-z", "mono-r", "mono-b", "math"]
+const SYSTEM: [(u8, str); 26] = [(20, "arial.ttf"), (21, "arialbd.ttf"), (22, "ariali.ttf"), (23, "arialbi.ttf"), (24, "times.ttf"), (25, "timesbd.ttf"), (26, "timesi.ttf"), (27, "timesbi.ttf"), (28, "cour.ttf"), (29, "courbd.ttf"), (30, "couri.ttf"), (31, "courbi.ttf"), (12, "segoeui.ttf"), (13, "seguisym.ttf"), (14, "seguiemj.ttf"), (15, "msyh.ttc"), (15, "simsun.ttc"), (16, "YuGothR.ttc"), (16, "meiryo.ttc"), (16, "msgothic.ttc"), (17, "malgun.ttf"), (18, "Nirmala.ttc"), (18, "Nirmala.ttf"), (19, "LeelawUI.ttf"), (19, "tahoma.ttf"), (12, "arial.ttf")]
+
+/// The app's own letters travel at the end of the program file: name, place and length of each.
+/// Answers the bytes, and for a font of Windows also the file it is in.
+fn letters(slot: u8) -> (Vec<u8>, str) needs { glass.Win, std.sys.Fs } {
+    if slot < 12 {
+        let exe = glass.exe_path()
+        let fd = std.sys.Fs.open(exe, .Read) catch { std.sys.IoError { .. } => return ([], "") }
+        let out = part(fd, NAMES[slot.to_u64()])
+        std.sys.Fs.close_quiet(move fd)
+        return (out, "")
+    }
+    let dir = atrium.disk.slashes(glass.known(20))
+    for f in SYSTEM { if f.0 == slot { let p = "${if dir.is_empty() { "C:/Windows/Fonts" } else { dir }}/${f.1}"; let v = std.sys.Fs.read(p) catch { std.sys.IoError { .. } => continue }; if v.len() > 0 { return (v, p) } } }
+    ([], "")
+}
+
+/// Brings the fonts that were asked for. The large ones of Windows stay in their files.
+fn fetch(mut s: Seat) needs { glass.Win, std.sys.Fs } { for q in s.o.b.u.f.need.clone() { if q.to_u64() >= vein.FACES { guest(mut s, q); continue }; let (d, p) = letters(q); if q >= 12 && q < 20 && d.len() > 0 { s.o.font_thin(q, d, p) } else { s.o.font(q, d) } } }
+
+/// Finds the font a presentation asks for by name: in the list Windows keeps, or among those Office
+/// has fetched for itself.
+fn guest(mut s: Seat, slot: u8) needs { glass.Win, std.sys.Fs } {
+    let i = slot.to_u64() - vein.FACES
+    if i >= s.o.b.u.f.guests.len() { return }
+    let (name, style) = (s.o.b.u.f.guests[i].name.clone(), s.o.b.u.f.guests[i].style)
+    if s.fonts.len() == 0 { for q in glass.fonts() { s.fonts.push((std.text.lower(q.0), q.1.clone())) } }
+    let home = atrium.disk.slashes(glass.known(20))
+    if home.is_empty() { home = "C:/Windows/Fonts" }
+    // As it is, then without what can be made up: 1 bold, 2 slanted.
+    let tries: Vec<(str, u8)> = match style { 0 => [("", 0u8), (" regular", 0)], 1 => [(" bold", 0u8), ("", 1), (" regular", 1)], 2 => [(" italic", 0u8), (" oblique", 0), ("", 2), (" regular", 2)], _ => [(" bold italic", 0u8), (" bold oblique", 0), (" bold", 2), (" italic", 1), ("", 3), (" regular", 3)] }
+    for t in tries {
+        let want = "$name${t.0}"
+        for f in s.fonts {
+            // "Cambria & Cambria Math (TrueType)"
+            let n = f.0[0..(std.text.rfind(f.0, " (") catch { _ => f.0.len() })].clone()
+            if n != want && !n.starts_with("$want & ") { continue }
+            let p = if f.1.contains(":") || f.1.starts_with("\\") { atrium.disk.slashes(f.1) } else { "$home/${f.1}" }
+            let d = std.sys.Fs.read(p) catch { std.sys.IoError { .. } => continue }
+            if vein.Face.thin(d, p) is .None { continue }
+            s.o.b.u.f.guests[i].fake = t.1
+            s.o.font_thin(slot, d, p)
+            return
+        }
+    }
+    let own = "${atrium.disk.slashes(glass.known(28))}/Microsoft/FontCache/4/CloudFonts"
+    let best: Option<(u8, str)> = .None
+    for v in std.sys.Fs.list(own) ?? [] {
+        if std.text.lower(v.name) != name { continue }
+        for f in std.sys.Fs.list("$own/${v.name}") ?? [] {
+            let p = "$own/${v.name}/${f.name}"
+            let d = std.sys.Fs.read(p) catch { std.sys.IoError { .. } => continue }
+            let .Some(x) = vein.Face.thin(d, p) else { continue }
+            let (at, _) = x.find(b"head")
+            let is = (vein.u16_at(x.data, at + 44) & 3).to_u8()
+            // What it lacks can be made up; what it has too much of cannot be taken away.
+            if is & style != is { continue }
+            let better = if best is .Some(q) { is > q.0 } else { true }
+            if better { best = .Some((is, p)) }
+        }
+    }
+    if best is .Some(q) { let d = std.sys.Fs.read(q.1) catch { std.sys.IoError { .. } => Vec.new<u8>() }; if d.len() > 0 { s.o.b.u.f.guests[i].fake = style - q.0; s.o.font_thin(slot, d, q.1); return } }
+    s.o.font(slot, [])
+}
+
+fn part(fd: std.os.Fd, name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let n = std.sys.Fs.size(fd) ?? 0
+    if n < 32 { return [] }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, n - 24, 24, mut b) ?? 0
+    if b.len() < 24 || !atrium.txt.starts(b, 0, b"ATRIUMFT") { return [] }
+    let (at, len) = (glass.le(b, 8, 8), glass.le(b, 16, 8))
+    let dir: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, at, len, mut dir) ?? 0
+    for line in std.text.from_utf8_lossy(dir).split("\n") {
+        let v: Vec<str> = [p.clone() for p in line.split(" ")]
+        if v.len() == 3 && v[0] == name {
+            let d: std.bytes.Bytes = std.bytes.Bytes.new()
+            let _ = std.sys.Fs.read_at(fd, std.num.parse_u64(v[1]) ?? 0, std.num.parse_u64(v[2]) ?? 0, mut d) ?? 0
+            return d.view_of().to_vec()
+        }
+    }
+    []
+}
+
+// ── Living ──────────────────────────────────────────────────────────────────────────────────
+
+fn rewatch(raw: u64) needs { glass.Win } {
+    let root = with_root(raw)
+    let old = std.hot.with_box<Seat, u64>(raw, { s => s.watch })
+    if old != 0 { let _ = glass.Win.unwatch(old) }
+    // Names, folders, sizes and write times, all the way down.
+    let w = if root.is_empty() { 0 } else { glass.Win.watch(glass.wide(glass.slash(root)), 1, 0x1 | 0x2 | 0x8 | 0x10) }
+    with(raw, { mut s => s.watch = if w == 0xFFFFFFFFFFFFFFFF { 0 } else { w } })
+}
+
+fn home() -> str needs { glass.Win, std.sys.Fs } {
+    // A folder named "Atrium data" beside the program makes it portable.
+    let here = atrium.disk.slashes(atrium.txt.dir(glass.exe_path().replace("\\", "/")))
+    let roam = atrium.disk.slashes(glass.known(26))
+    let base = if std.sys.Fs.exists("$here/Atrium data") ?? false { "$here/Atrium data" } else { "$roam/Atrium" }
+    // From before the app had this name: beside the program, in the folder next door, or in the
+    // place for settings.
+    let _ = atrium.disk.adopt(base, ["$here/Sanguine data", "${atrium.txt.dir(here)}/Sanguine/Sanguine data", "$roam/Sanguine"])
+    base
+}
+
+/// A window has nowhere to show what went wrong if the program ever stops by itself, so that is
+/// written to a file. Answers the path of the report the last run left, or "".
+fn recorder(base: str) -> str needs { glass.Win, std.sys.Fs } {
+    let now = "$base/running.txt"
+    let kept = "$base/crash report.txt"
+    let left = std.sys.Fs.read(now) ?? []
+    if left.len() > 0 { let _ = std.sys.Fs.write_atomic(kept, std.bytes.of_str("Atrium ${atrium.app.VERSION}\n${atrium.txt.lossy(left)}")) catch { std.sys.IoError { .. } => () }; std.sys.Fs.remove(now) catch { std.sys.IoError { .. } => () } }
+    let h = glass.Win.std_get(-12)
+    if h == 0 || h == 0xFFFFFFFFFFFFFFFF {
+        std.sys.Fs.create_dir(base) catch { std.sys.IoError { .. } => () }
+        // To write, readable and removable by others, always a new file.
+        let f = glass.Win.file(glass.wide(glass.slash(now)), 0x40000000, 7, 0, 2, 0x80, 0)
+        if f != 0xFFFFFFFFFFFFFFFF { let _ = glass.Win.std_set(-12, f) }
+    }
+    if left.len() > 0 { kept } else { "" }
+}
+
+/// All went well: nothing to report.
+fn recorded(base: str) needs { glass.Win, std.sys.Fs } {
+    if !(std.sys.Fs.exists("$base/running.txt") ?? false) { return }
+    let h = glass.Win.std_get(-12)
+    let _ = glass.Win.std_set(-12, 0)
+    if h != 0 && h != 0xFFFFFFFFFFFFFFFF { let _ = glass.Win.close(h) }
+    std.sys.Fs.remove("$base/running.txt") catch { std.sys.IoError { .. } => () }
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { glass.Win, glass.Net, Com, std.sys.Host, Swift } { live() } }
+}
+
+fn live() -> u8 needs { glass.Win, glass.Net, Com, std.sys.Fs, std.sys.Clock, std.sys.Env, atrium.disk.Walk } {
+    let class = glass.wide("AtriumWindow")
+    let args = std.os.args()
+    let wanted = if args.len() > 0 { args[0].clone() } else { "" }
+    let _ = glass.Win.mutex(0, 0, glass.wide("Local\\Atrium-one"))
+    if glass.Win.error() == 183 {
+        // Already open: bring that window forward and pass on what was asked.
+        let other = glass.Win.find(class, 0)
+        if other != 0 {
+            if glass.Win.iconic(other) != 0 { let _ = glass.Win.show(other, 9) }
+            let _ = glass.Win.front(other)
+            if !wanted.is_empty() {
+                let b = std.bytes.of_str(wanted)
+                let p = glass.Win.alloc(0x40, b.len() + 32)
+                glass.Win.poke(p + 32, b, b.len())
+                let c: Vec<u8> = Vec.filled(24, 0u8)
+                glass.set(mut c, 8, 4, b.len())
+                glass.set(mut c, 16, 8, p + 32)
+                glass.Win.poke(p, c, 24)
+                let _ = glass.Win.send(other, 0x004A, 0, p.to_i64())
+            }
+            return 0
+        }
+    }
+    let base = home()
+    // A plain message, because it must be seen even if the window is what fails.
+    let fell = recorder(base)
+    if !fell.is_empty() { let _ = glass.Win.message_box(0, glass.wide("Atrium stopped by itself last time. What happened is written in this file:\n\n${glass.slash(fell)}"), glass.wide("Atrium"), 0x30) }
+    let _ = glass.Win.com(0, 2)
+    let inst = glass.Win.module(0)
+    let name = glass.park("AtriumWindow")
+    let icon = glass.Win.icon(inst, 1, 1, 0, 0, 0x40)
+    let small = glass.Win.icon(inst, 1, 1, glass.Win.metric(49), glass.Win.metric(50), 0)
+    {
+        let c = glass.WndClass { size: 80, style: 0x20, proc: glass.Win.proc(), cls_extra: 0, wnd_extra: 0, inst, icon, cursor: 0, brush: 0, menu: 0, name, small }
+        let _ = glass.Win.register(c)
+    }
+    let k = glass.Win.system_dpi().to_f32() / 96.0
+    let s = Seat {
+        o: atrium.run.World.new(), h: 0, k, cursor: [glass.Win.cursor(0, CURSORS[0]), glass.Win.cursor(0, CURSORS[1]), glass.Win.cursor(0, CURSORS[2]), glass.Win.cursor(0, CURSORS[3]), glass.Win.cursor(0, CURSORS[4])], fingers: [], clicks: 0, click_at: 0.0, click_x: 0.0, click_y: 0.0,
+        tracking: false, fonts: [], spot: ([], 0), blind: false, hot_max: false, high: 0, inner: false, files: [], handed: "", look_at: 0.0, watch: 0, closing: false, beat: 0, small: false, inbox: [], rest_at: 0.0, net: Net.new(), calls: [], ear: Ear.new(),
+    }
+    s.o.b.app.now = glass.now()
+    atrium.disk.boot(mut s.o.d, mut s.o.b, base, glass.known(5), glass.zone())
+    for q in keys(base) { s.o.b.ai.keys.insert(q.0.clone(), q.1.clone()) }
+    for i in 0..3u8 { let (d, _) = letters(i); s.o.font(i, d) }
+    let last = if s.o.d.recents.len() > 0 { s.o.d.recents[0].0.clone() } else { "" }
+    let raw = std.hot.box_new<Seat>(move s)
+    let (sw, sh) = (glass.Win.metric(0), glass.Win.metric(1))
+    let (ww, wh) = (std.num.min((1280.0 * k).to_i32(), sw - 40), std.num.min((820.0 * k).to_i32(), sh - 80))
+    let h = glass.Win.create(0x10, class, glass.wide("Atrium"), 0x02CF0000, std.num.max((sw - ww) / 2, 0), std.num.max((sh - wh) / 2 - 20, 0), ww, wh, 0, 0, inst, 0)
+    if h == 0 { let _ = glass.Win.message_box(0, glass.wide("Windows couldn't open a window for Atrium."), glass.wide("Atrium"), 0x10); return 3 }
+    let _ = glass.Win.set_long(h, -21, raw.to_i64())
+    with(raw, { mut q => q.h = h; q.k = glass.Win.dpi(h).to_f32() / 96.0; size(mut q, h) })
+    // Dark frame and round corners where Windows offers them.
+    let yes: [u32; 1] = [1u32]
+    let _ = glass.Win.dwm(h, 20, yes, 4)
+    let _ = glass.Win.dwm_edge(h, glass.Margins { l: 0, r: 0, t: 1, b: 0 })
+    let _ = glass.Win.place(h, 0, 0, 0, 0, 0, 0x37)
+    glass.Win.drops(h, 1)
+    let first = if wanted.is_empty() { last } else { wanted.replace("\\", "/") }
+    if !first.is_empty() { enter(raw, first) }
+    turn(raw, h)
+    let _ = glass.Win.show(h, 5)
+    let m = glass.WinMsg { hwnd: 0, message: 0, pad: 0, wparam: 0, lparam: 0, time: 0, x: 0, y: 0, private_: 0 }
+    loop {
+        while glass.Win.next(mut m, 0, 0, 0, 1) != 0 {
+            if m.message == 0x0012 { recorded(base); return 0 }
+            let _ = glass.Win.translate(m)
+            let _ = glass.Win.dispatch(m)
+        }
+        let wait = turn(raw, h)
+        if wait < 0.0 { let _ = glass.Win.destroy(h); continue }
+        let watch = std.hot.with_box<Seat, u64>(raw, { q => q.watch })
+        let hs: Vec<u64> = if watch != 0 { [watch] } else { [] }
+        if wait >= 1.0 {
+            let ms = if wait > 1.0e8 { 0xFFFFFFFFu32 } else { std.f64.ceil(wait).to_u32() }
+            let r = glass.Win.wait(hs.len().to_u32(), hs, ms, 0x1CFF, 4)
+            if watch != 0 && r == 0 { if glass.Win.rewatch(watch) == 0 { let _ = glass.Win.unwatch(watch); with(raw, { mut q => q.watch = 0 }) }; let t = glass.now(); with(raw, { mut q => if q.look_at < t { q.look_at = t + 350.0 } }) }
+        }
+    }
+    0
+}
+
+/// Opens a folder, or the folder a file belongs to and then the file.
+fn enter(raw: u64, p: str) needs { glass.Win, std.sys.Fs, std.sys.Clock, atrium.disk.Walk } {
+    if is_folder(p) || !(std.sys.Fs.exists(p) ?? false) { with(raw, { mut s => atrium.disk.open(mut s.o.d, mut s.o.b, p) }) } else {
+        let root = atrium.txt.dir(p)
+        // The nearest folder above that is a corpus already, else the folder itself.
+        let up = root.clone()
+        for _ in 0..12u64 { if (std.sys.Fs.exists("$up/.obsidian") ?? false) || (std.sys.Fs.exists("$up/.atrium") ?? false) || (std.sys.Fs.exists("$up/.sanguine") ?? false) { root = up; break }; let q = atrium.txt.dir(up); if q.is_empty() || q == up { break }; up = q }
+        with(raw, { mut s => atrium.disk.open(mut s.o.d, mut s.o.b, root); while atrium.disk.load(mut s.o.d, mut s.o.b, 1000) { () }; if s.o.d.root != atrium.disk.slashes(root) { return }; atrium.body.tell(mut s.o.b, "opened", [p[std.num.min(root.len() + 1, p.len())..p.len()].clone()]) })
+    }
+    rewatch(raw)
+}
+
+/// One turn: works, paints and answers how long the app can rest. Below zero it is over.
+fn turn(raw: u64, h: u64) -> f64 needs { glass.Win, glass.Net, Com, std.sys.Fs, std.sys.Clock, atrium.disk.Walk } {
+    let t = glass.now()
+    let r = std.hot.with_box_mut<Seat, (f64, bool, str)>(raw, { mut s => work(mut s, h, t) })
+    let asks = std.hot.with_box_mut<Seat, Vec<atrium.app.Fx>>(raw, { mut s => std.mem.replace(mut s.o.b.asks, Vec.new<atrium.app.Fx>()) })
+    for f in asks { ask(raw, h, f) }
+    with(raw, { mut s => if s.ear.got.len() > 0 { let d = std.mem.replace(mut s.ear.got, Vec.new<u8>()); if s.ear.dev != 0 { atrium.ai.sound(mut s.o.b, d, "") } } })
+    let files = std.hot.with_box_mut<Seat, Vec<(str, f32, f32)>>(raw, { mut s => std.mem.replace(mut s.files, Vec.new<(str, f32, f32)>()) })
+    for f in files { attach(raw, f.0, f.1, f.2) }
+    let handed = std.hot.with_box_mut<Seat, str>(raw, { mut s => std.mem.replace(mut s.handed, "") })
+    if !handed.is_empty() { enter(raw, handed.replace("\\", "/")) }
+    if with_root(raw) != r.2 { rewatch(raw) }
+    if r.1 { let _ = glass.Win.flush() }
+    if asks.len() > 0 || files.len() > 0 { 0.0 } else { r.0 }
+}
+
+fn work(mut s: Seat, h: u64, t: f64) -> (f64, bool, str) needs { glass.Win, glass.Net, std.sys.Fs, std.sys.Clock, atrium.disk.Walk } {
+    let root = s.o.d.root.clone()
+    for c in std.mem.replace(mut s.calls, Vec.new<(u32, u64, i64)>()) { for q in s.net.told(c.0, c.1, c.2) { atrium.ai.heard(mut s.o.b, q) } }
+    for q in std.mem.replace(mut s.inbox, Vec.new<(f64, atrium.body.Ev)>()) { s.o.b.app.now = std.f64.max(s.o.b.app.now, q.0); atrium.body.hand(mut s.o.b, q.1.clone()) }
+    if s.closing {
+        s.closing = false
+        // Everything typed is on disk before the window goes.
+        atrium.body.commit(mut s.o.b)
+        atrium.body.close_card(mut s.o.b)
+        atrium.body.tell(mut s.o.b, "flush", [])
+        atrium.disk.chores(mut s.o.d, mut s.o.b)
+        if s.o.b.app.dirty.len() == 0 { return (-1.0, false, root) }
+    }
+    // Reading a big folder again waits for a pause in the typing.
+    if s.look_at > 0.0 && t >= s.look_at { if t - s.o.b.last_key < 900.0 && s.o.b.app.ix.files.len() > 1500 { s.look_at = t + 900.0 } else { s.look_at = 0.0; atrium.disk.look(mut s.o.d, mut s.o.b) } }
+    size(mut s, h)
+    // The pointer goes out of sight when it rests during a presentation, without having to move for it.
+    let blind = atrium.body.show_blind(s.o.b)
+    if blind != s.blind { s.blind = blind; let _ = glass.Win.set_cursor(if blind { 0 } else { s.cursor[0] }) }
+    // Nobody is looking: what isn't needed to keep going is handed back until they are.
+    if s.rest_at > 0.0 && t >= s.rest_at { s.rest_at = 0.0; s.o.ease(); let _ = glass.Win.trim(glass.Win.process(), 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF) }
+    if s.small { atrium.body.tide(mut s.o.b, t); s.o.busy = atrium.ai.work(mut s.o.d, mut s.o.b); atrium.body.settle(mut s.o.b); atrium.disk.chores(mut s.o.d, mut s.o.b) } else {
+        s.o.step(t)
+        show(s, h)
+        // Every look forgets the boxes of the one before, so each is put on screen by itself.
+        if s.o.b.u.f.need.len() > 0 { fetch(mut s); s.o.glance(t); show(s, h) }
+    }
+    if s.o.b.wire.wants.len() > 0 {
+        s.net.begin(h)
+        for x in std.mem.replace(mut s.o.b.wire.wants, Vec.new<atrium.wire.Want>()) { for q in s.net.want(x) { atrium.ai.heard(mut s.o.b, q); s.o.busy = true } }
+    }
+    if s.o.busy { return (0.0, false, root) }
+    let w = atrium.body.patience(s.o.b)
+    if s.look_at > 0.0 { w = if w < 0.0 { s.look_at - t } else { std.f64.min(w, s.look_at - t) } }
+    if s.o.b.dirty && !s.small { w = 0.0 }
+    for q in [s.o.ebb(t), if s.rest_at > 0.0 { std.f64.max(s.rest_at - t, 0.0) } else { -1.0 }] { if q >= 0.0 { w = if w < 0.0 { q } else { std.f64.min(w, q) } } }
+    (if w < 0.0 { 1.0e9 } else { std.f64.max(w, if s.o.smooth { 0.0 } else { 1.0 }) }, s.o.smooth, root)
+}

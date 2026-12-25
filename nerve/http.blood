@@ -1,0 +1,333 @@
+/// HTTP/1.1 as bytes: a reader that takes messages out of a stream, and writers for both sides.
+namespace atrium.http
+
+/// The first line and the headers of a message; header names are in small letters.
+pub struct Head { first: str, heads: Vec<(str, str)> }
+
+pub fn Head.get(h: Head, name: str) -> str {
+    for q in h.heads { if q.0 == name { return q.1.clone() } }
+    ""
+}
+
+/// Status of an answer, 0 when the line makes no sense.
+pub fn Head.status(h: Head) -> u64 {
+    let v = h.first.split(" ")
+    if v.len() < 2 { return 0 }
+    std.num.parse_u64(v[1].clone()) ?? 0
+}
+
+pub enum Part {
+    /// Nothing whole yet.
+    More
+    Head(Head)
+    Body(Vec<u8>)
+    End
+    /// The other side doesn't speak HTTP, or asks for too much: the status to answer with.
+    Bad(u64)
+}
+
+@derive(Copy, Eq)
+enum At { Head, Count(u64), Size, Chunk(u64), Mark, Tail, Rest, Over }
+
+/// Takes messages out of a stream of bytes.
+pub struct Reader { buf: Vec<u8>, at: u64, stage: At, answers: bool, bare: bool, most: u64, got: u64 }
+
+/// `answers` is true for the side that asked; `most` is the largest body that is accepted.
+pub fn Reader.new(answers: bool, most: u64) -> Reader { Reader { buf: [], at: 0, stage: .Head, answers, bare: false, most, got: 0 } }
+
+pub fn Reader.feed(mut r: Reader, d: [u8]) {
+    if r.at > 0 && r.at == r.buf.len() { r.buf.clear(); r.at = 0 } else if r.at > 65536 { r.buf = std.slice.to_vec(r.buf[r.at..r.buf.len()]); r.at = 0 }
+    r.buf.push_bytes(d)
+}
+
+/// How many bytes wait to be read.
+pub fn Reader.held(r: Reader) -> u64 { r.buf.len() - r.at }
+
+/// True between two messages, when nothing of the next one has come.
+pub fn Reader.idle(r: Reader) -> bool { r.stage is .Head && r.at == r.buf.len() }
+
+/// End of a line that starts at `at`: where its text ends and where the next one starts.
+fn line(b: [u8], at: u64) -> Option<(u64, u64)> {
+    for i in at..b.len() { if b[i] == '\n' { return .Some((if i > at && b[i - 1] == '\r' { i - 1 } else { i }, i + 1)) } }
+    .None
+}
+
+pub fn Reader.next(mut r: Reader) -> Part {
+    loop {
+        match r.stage {
+            .Head => {
+                // Empty lines before a message are allowed.
+                while r.at < r.buf.len() && (r.buf[r.at] == '\r' || r.buf[r.at] == '\n') { r.at += 1 }
+                let v: Vec<(u64, u64)> = []
+                let p = r.at
+                loop {
+                    let .Some(e) = line(r.buf, p) else { return if r.buf.len() - r.at > 65536 { r.stage = .Over; .Bad(431) } else { .More } }
+                    if e.0 == p { p = e.1; break }
+                    v.push((p, e.0))
+                    p = e.1
+                    if v.len() > 200 { r.stage = .Over; return .Bad(431) }
+                }
+                let h = Head { first: std.text.from_utf8_lossy(r.buf[v[0].0..v[0].1]), heads: [] }
+                for i in 1..v.len() {
+                    let s = std.text.from_utf8_lossy(r.buf[v[i].0..v[i].1])
+                    let .Some(c) = spot(s, ":") else { r.stage = .Over; return .Bad(400) }
+                    h.heads.push((std.text.lower(s[0..c].trim().clone()), s[c + 1..s.len()].trim().clone()))
+                }
+                r.at = p
+                r.got = 0
+                if r.answers != h.first.starts_with("HTTP/") { r.stage = .Over; return .Bad(400) }
+                let st = if r.answers { h.status() } else { 0 }
+                let n = h.get("content-length")
+                r.stage = if std.text.lower(h.get("transfer-encoding")).contains("chunked") { .Size } else if r.bare || st == 204 || st == 304 || (st >= 100 && st < 200) { .Count(0) } else if !n.is_empty() {
+                    let .Some(k) = number(n) else { r.stage = .Over; return .Bad(400) }
+                    if k > r.most { r.stage = .Over; return .Bad(413) }
+                    .Count(k)
+                } else if r.answers { .Rest } else { .Count(0) }
+                r.bare = false
+                return .Head(h)
+            },
+            .Count(n) => {
+                if n == 0 { r.stage = .Head; return .End }
+                let k = std.num.min(n, r.buf.len() - r.at)
+                if k == 0 { return .More }
+                r.stage = .Count(n - k)
+                return .Body(r.cut(k))
+            },
+            .Size => {
+                let .Some(e) = line(r.buf, r.at) else { return if r.buf.len() - r.at > 4096 { r.stage = .Over; .Bad(400) } else { .More } }
+                let n: u64 = 0
+                let any = false
+                for i in r.at..e.0 { let d = digit(r.buf[i]); if d > 15 { break }; any = true; n = n * 16 + d; if n > 0xFFFFFFFF { break } }
+                if !any || n > 0xFFFFFFFF { r.stage = .Over; return .Bad(400) }
+                r.at = e.1
+                r.got += n
+                if r.got > r.most { r.stage = .Over; return .Bad(413) }
+                r.stage = if n == 0 { .Tail } else { .Chunk(n) }
+            },
+            .Chunk(n) => {
+                let k = std.num.min(n, r.buf.len() - r.at)
+                if k == 0 { return .More }
+                r.stage = if n == k { .Mark } else { .Chunk(n - k) }
+                return .Body(r.cut(k))
+            },
+            .Mark => { let .Some(e) = line(r.buf, r.at) else { return .More }; r.at = e.1; r.stage = .Size },
+            .Tail => { let .Some(e) = line(r.buf, r.at) else { return .More }; let done = e.0 == r.at; r.at = e.1; if done { r.stage = .Head; return .End } },
+            .Rest => {
+                let k = r.buf.len() - r.at
+                if k == 0 { return .More }
+                r.got += k
+                if r.got > r.most { r.stage = .Over; return .Bad(413) }
+                return .Body(r.cut(k))
+            },
+            .Over => return .More,
+        }
+    }
+}
+
+fn Reader.cut(mut r: Reader, n: u64) -> Vec<u8> { let v = std.slice.to_vec(r.buf[r.at..r.at + n]); r.at += n; v }
+
+/// The other side hung up. True when the message had come whole.
+pub fn Reader.shut(mut r: Reader) -> bool { let ok = r.stage is .Rest || r.stage is .Head; r.stage = .Over; ok }
+
+fn digit(b: u8) -> u64 { if b >= '0' && b <= '9' { (b - '0').to_u64() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else if b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 } else { 99 } }
+
+/// Where `p` first stands in `s`.
+pub fn spot(s: str, p: str) -> Option<u64> { try { .Some(std.text.find(s, p)?) } catch { std.NotFound { .. } => .None } }
+pub fn number(s: str) -> Option<u64> { try { .Some(std.num.parse_u64(s)?) } catch { _ => .None } }
+pub fn last(s: str, p: str) -> Option<u64> { try { .Some(std.text.rfind(s, p)?) } catch { std.NotFound { .. } => .None } }
+
+// ── Addresses ───────────────────────────────────────────────────────────────────────────────
+
+pub struct Url { tls: bool, host: str, port: u64, path: str }
+
+/// Takes an address apart. Without `http://` a name with a port or a number is taken as plain HTTP.
+pub fn url(s0: str) -> Option<Url> {
+    let s = s0.trim().clone()
+    let low = std.text.lower(s)
+    let tls = low.starts_with("https://")
+    let rest = if tls { s[8..s.len()].clone() } else if low.starts_with("http://") { s[7..s.len()].clone() } else if low.contains("://") { return .None } else { s.clone() }
+    let cut = rest.len()
+    for c in ["/", "?", "#"] { if spot(rest, c) is .Some(i) { cut = std.num.min(cut, i) } }
+    let place = rest[0..cut].clone()
+    let path = rest[cut..rest.len()].clone()
+    if spot(path, "#") is .Some(i) { path = path[0..i].clone() }
+    if !path.starts_with("/") { path = "/$path" }
+    if last(place, "@") is .Some(i) { place = place[i + 1..place.len()].clone() }
+    let host = place.clone()
+    let port: u64 = if tls { 443 } else { 80 }
+    if last(place, ":") is .Some(i) { if !place.ends_with("]") { host = place[0..i].clone(); let .Some(n) = number(place[i + 1..place.len()].clone()) else { return .None }; port = n } }
+    if host.is_empty() || port == 0 || port > 65535 { return .None }
+    for c in std.bytes.of_str(host) { if c <= 32 || c == '/' || c == '\\' || c >= 127 { return .None } }
+    let clean: str = ""
+    for c in path.split(" ") { if !clean.is_empty() { clean.push("%20") }; clean.push(c) }
+    .Some(Url { tls, host, port, path: clean })
+}
+
+/// Host as it is written in a request.
+pub fn Url.at(u: Url) -> str { if u.port == (if u.tls { 443 } else { 80 }) { u.host.clone() } else { "${u.host}:${u.port}" } }
+
+pub fn Url.text(u: Url) -> str { "${if u.tls { "https" } else { "http" }}://${u.at()}${u.path}" }
+
+/// Where a `Location` leads, seen from `u`.
+pub fn Url.to(u: Url, where_: str) -> Option<Url> {
+    if where_.contains("://") { return url(where_) }
+    if where_.starts_with("//") { return url("${if u.tls { "https:" } else { "http:" }}$where_") }
+    let p = if where_.starts_with("/") { where_.clone() } else { let i = last(u.path, "/") ?? 0; "${u.path[0..i]}/$where_" }
+    .Some(Url { tls: u.tls, host: u.host.clone(), port: u.port, path: p })
+}
+
+/// `a=b` from the question part of a path.
+pub fn query(path: str, key: str) -> str {
+    let .Some(i) = spot(path, "?") else { return "" }
+    let all = path[i + 1..path.len()].clone()
+    let o: str = ""
+    for q in all.split("&") { if q.starts_with("$key=") { o = q[key.len() + 1..q.len()].clone(); break } }
+    o
+}
+
+// ── Writing ─────────────────────────────────────────────────────────────────────────────────
+
+pub fn ask(method: str, u: Url, heads: Vec<(str, str)>, body: [u8]) -> Vec<u8> {
+    let o = ask_head(method, u, heads, body.len())
+    o.push_bytes(body)
+    o
+}
+
+/// The part of a request that comes before its body.
+pub fn ask_head(method: str, u: Url, heads: Vec<(str, str)>, size: u64) -> Vec<u8> {
+    let o: Vec<u8> = Vec.with_capacity(512)
+    o.push_str("$method ${u.path} HTTP/1.1\r\nHost: ${u.at()}\r\n")
+    for h in heads { o.push_str("${line_safe(h.0)}: ${line_safe(h.1)}\r\n") }
+    if size > 0 || method != "GET" { o.push_str("Content-Length: $size\r\n") }
+    o.push_str("Connection: close\r\n\r\n")
+    o
+}
+
+/// A body is made of bytes, and of files that are only read when their turn comes. Those are
+/// pictures, and travel in base64.
+pub enum Piece { Raw(Vec<u8>), File { name: str, size: u64 } }
+
+pub fn length(v: Vec<Piece>) -> u64 { let n: u64 = 0; for p in v { n += match p { .Raw(b) => b.len(), .File { size, .. } => (size + 2) / 3 * 4 } }; n }
+
+/// A body while it is written.
+pub struct Out { parts: Vec<Piece>, raw: Vec<u8> }
+
+pub fn Out.new() -> Out { Out { parts: [], raw: [] } }
+pub fn Out.push_str(mut o: Out, s: str) { o.raw.push_str(s) }
+pub fn Out.file(mut o: Out, name: str, size: u64) { let r = std.mem.replace(mut o.raw, Vec.new<u8>()); if r.len() > 0 { o.parts.push(.Raw(r)) }; o.parts.push(.File { name: name.clone(), size }) }
+/// Puts what was written elsewhere behind it.
+pub fn Out.append(mut o: Out, v: Vec<Piece>) { for p in v { match p { .Raw(b) => o.raw.push_bytes(b), .File { name, size } => o.file(name, size) } } }
+pub fn Out.done(mut o: Out) -> Vec<Piece> { let r = std.mem.replace(mut o.raw, Vec.new<u8>()); if r.len() > 0 { o.parts.push(.Raw(r)) }; std.mem.replace(mut o.parts, Vec.new<Piece>()) }
+
+pub fn answer(status: u64, heads: Vec<(str, str)>, body: [u8], keep: bool) -> Vec<u8> {
+    let o: Vec<u8> = Vec.with_capacity(body.len() + 512)
+    o.push_str("HTTP/1.1 $status ${word(status)}\r\n")
+    for h in heads { o.push_str("${line_safe(h.0)}: ${line_safe(h.1)}\r\n") }
+    if status != 204 { o.push_str("Content-Length: ${body.len()}\r\n") }
+    o.push_str(if keep { "Connection: keep-alive\r\n\r\n" } else { "Connection: close\r\n\r\n" })
+    o.push_bytes(body)
+    o
+}
+
+/// A header can't hold a line break: with one, what follows would be read as something else.
+fn line_safe(s: str) -> str { s.replace("\r", " ").replace("\n", " ") }
+
+fn word(n: u64) -> str {
+    match n { 200 => "OK", 202 => "Accepted", 204 => "No Content", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 413 => "Content Too Large", 429 => "Too Many Requests", 431 => "Request Header Fields Too Large", 500 => "Internal Server Error", 503 => "Service Unavailable", _ => "Answer" }
+}
+
+// ── Server-sent events ──────────────────────────────────────────────────────────────────────
+
+/// Takes events out of a stream of `text/event-stream` bytes.
+pub struct Events { buf: Vec<u8>, name: str, data: str, any: bool }
+
+pub fn Events.new() -> Events { Events { buf: [], name: "", data: "", any: false } }
+
+pub fn Events.feed(mut e: Events, d: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    e.buf.push_bytes(d)
+    let p: u64 = 0
+    loop {
+        // A line ends with \n, \r\n or a lone \r; a \r at the very end may still get its \n.
+        let i = p
+        while i < e.buf.len() && e.buf[i] != '\n' && e.buf[i] != '\r' { i += 1 }
+        if i >= e.buf.len() || (e.buf[i] == '\r' && i + 1 == e.buf.len()) { break }
+        let s = std.text.from_utf8_lossy(e.buf[p..i])
+        p = i + (if e.buf[i] == '\r' && e.buf[i + 1] == '\n' { 2 } else { 1 })
+        if s.is_empty() {
+            if e.any { out.push((std.mem.replace(mut e.name, ""), std.mem.replace(mut e.data, ""))) }
+            e.any = false
+            e.name = ""
+            continue
+        }
+        let k = spot(s, ":") ?? s.len()
+        let v = if k < s.len() { s[k + 1..s.len()].clone() } else { "" }
+        if v.starts_with(" ") { v = v[1..v.len()].clone() }
+        match s[0..k].clone() {
+            "data" => { if e.any { e.data.push("\n") }; e.data.push(v); e.any = true },
+            "event" => e.name = v,
+            _ => (),
+        }
+    }
+    if p > 0 { e.buf = std.slice.to_vec(e.buf[p..e.buf.len()]) }
+    out
+}
+
+/// The stream ended: a last event without its empty line still counts.
+pub fn Events.shut(mut e: Events) -> Vec<(str, str)> { e.feed(b"\n\n") }
+
+// ── Tests ───────────────────────────────────────────────────────────────────────────────────
+
+fn drain(mut r: Reader) -> str {
+    let o: str = ""
+    loop { match r.next() { .More => break, .Head(h) => o.push("[${h.first}|${h.heads.len()}]"), .Body(b) => o.push(std.text.from_utf8_lossy(b)), .End => o.push(";"), .Bad(n) => { o.push("!$n"); break } } }
+    o
+}
+
+test "messages come out of any cut of the stream" {
+    let s = "POST /mcp HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhelloGET / HTTP/1.1\r\n\r\nPOST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\nA;x=y\r\n0123456789\r\n0\r\nT: 1\r\n\r\n"
+    let all: [u8] = s
+    for n in 1..40u64 {
+        let r = Reader.new(false, 1000)
+        let o: str = ""
+        let i: u64 = 0
+        while i < all.len() { let e = std.num.min(i + n, all.len()); r.feed(all[i..e]); o.push(drain(mut r)); i = e }
+        assert o == "[POST /mcp HTTP/1.1|2]hello;[GET / HTTP/1.1|0];[POST /x HTTP/1.1|1]abc0123456789;"
+    }
+}
+
+test "answers end by length, by chunks or by hanging up" {
+    let r = Reader.new(true, 1000)
+    r.feed(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhiHTTP/1.1 204 No\r\n\r\nHTTP/1.0 200 OK\r\n\r\nrest"))
+    assert drain(mut r) == "[HTTP/1.1 200 OK|1]hi;[HTTP/1.1 204 No|0];[HTTP/1.0 200 OK|0]rest"
+    assert r.shut()
+    let q = Reader.new(true, 4)
+    q.feed(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"))
+    assert drain(mut q) == "!413"
+    let z = Reader.new(false, 4)
+    z.feed(std.bytes.of_str("rubbish\r\nmore\r\n\r\n"))
+    assert drain(mut z) == "!400"
+}
+
+test "addresses" {
+    let a = url("https://api.anthropic.com/v1/messages")
+    assert a is .Some(u) && u.tls && u.host == "api.anthropic.com" && u.port == 443 && u.path == "/v1/messages" && u.text() == "https://api.anthropic.com/v1/messages"
+    let b = url("192.168.1.20:3000")
+    assert b is .Some(u) && !u.tls && u.port == 3000 && u.path == "/" && u.at() == "192.168.1.20:3000"
+    let c = url("http://ubuntu:8080/files/a b.pdf#top")
+    assert c is .Some(u) && u.path == "/files/a%20b.pdf"
+    assert url("ftp://x") is .None && url("") is .None && url("http://x:99999") is .None && url("a\r\nb") is .None
+    if c is .Some(u) { assert u.to("../x") is .Some(q) && q.path == "/files/../x"; assert u.to("/y") is .Some(q) && q.path == "/y"; assert u.to("https://z/") is .Some(q) && q.tls }
+    assert query("/mcp?key=ab&x=1", "x") == "1"
+}
+
+test "events, whole or in pieces" {
+    let s: [u8] = "event: a\ndata: {\"x\":1}\n\n: note\r\ndata: one\r\ndata: two\r\n\r\ndata:three\n\nevent: none\n\n"
+    for n in 1..30u64 {
+        let e = Events.new()
+        let o: str = ""
+        let i: u64 = 0
+        while i < s.len() { let k = std.num.min(i + n, s.len()); for q in e.feed(s[i..k]) { o.push("<${q.0}|${q.1}>") }; i = k }
+        assert o == "<a|{\"x\":1}><|one\ntwo><|three>"
+    }
+}

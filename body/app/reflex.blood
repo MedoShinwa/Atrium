@@ -1,0 +1,452 @@
+/// Reflexes: every command, its plain name, its default keys, and the lists the palette shows.
+namespace atrium.app
+
+pub struct Cmd { id: str, name: str, icon: str, key: str, obsidian: str }
+
+priv fn cm(id: str, name: str, icon: str, key: str, obsidian: str) -> Cmd { Cmd { id: id.clone(), name: name.clone(), icon: icon.clone(), key: key.clone(), obsidian: obsidian.clone() } }
+
+/// `key` follows the brief; `obsidian` is what a hand trained on Obsidian expects.
+/// Whether a command makes sense with what is switched on.
+pub fn offered(a: App, c: Cmd) -> bool { !(c.id.starts_with("hand-") && !hand_on(a)) && !(c.id == "chat" && pref(a, "ai") != "on") }
+
+pub fn commands() -> Vec<Cmd> {
+    [
+        cm("reflex", "Reflexes: run any command", "reflex", "Mod+K", "Mod+P"),
+        cm("finder", "Vein finder: jump to a cell", "finder", "Mod+P", "Mod+O"),
+        cm("new", "New cell (note)", "cell-plus", "Mod+N", "Mod+N"),
+        cm("vessel", "New vessel (folder)", "vessel-plus", "", ""),
+        cm("dish", "New Petri dish (canvas)", "dish", "Mod+Shift+M", ""),
+        cm("daily", "Daily draw: open today's cell", "drop", "Mod+Shift+D", ""),
+        cm("daily-prev", "Daily draw: the one before", "back", "", ""),
+        cm("daily-next", "Daily draw: the one after", "fore", "", ""),
+        cm("stem", "Stem cells: insert a template", "stem", "Mod+Shift+N", ""),
+        cm("map", "Circulation: graph of every link", "map", "Mod+G", "Mod+G"),
+        cm("chat", "Chat with cyborgs", "cyborg", "Mod+J", "Mod+J"),
+        cm("assay", "Assay: search every cell", "search", "Mod+Shift+A", "Mod+Shift+F"),
+        cm("tree", "Vascular tree: files", "tree", "Mod+Shift+E", ""),
+        cm("markers", "Markers: tags", "marker", "", ""),
+        cm("pulses", "Pulse points: bookmarks", "pulse", "", ""),
+        cm("pulse", "Add or remove a pulse point", "pulse", "", ""),
+        cm("links", "Links in and out of this cell", "links", "", ""),
+        cm("spine", "Spine: outline of this cell", "spine", "", ""),
+        cm("bloodwork", "Bloodwork: properties of this cell", "vial", "", "Mod+;"),
+        cm("caps", "Capillaries: graph around this cell", "caps", "", ""),
+        cm("sidebar", "Show or hide the left panel", "panel-left", "Mod+B", ""),
+        cm("sidebar-right", "Show or hide the right panel", "panel-right", "Mod+Alt+B", ""),
+        cm("tourniquet", "Tourniquet: cut off everything but the page", "focus", "Mod+Shift+F", ""),
+        cm("read", "Switch between writing and reading", "read", "Mod+E", "Mod+E"),
+        cm("source", "Show plain Markdown", "source", "", ""),
+        cm("find", "Find and replace in this cell", "find", "Mod+F", "Mod+F"),
+        cm("save", "Save now", "save", "Mod+S", "Mod+S"),
+        cm("rename", "Rename this cell", "rename", "F2", "F2"),
+        cm("duplicate", "Duplicate this cell", "copy", "", ""),
+        cm("move", "Move this cell to another vessel", "move", "", ""),
+        cm("delete", "Send this cell to the Spleen", "trash", "", ""),
+        cm("bank", "Blood bank: earlier versions of this cell", "bank", "", ""),
+        cm("spleen", "Spleen: deleted cells", "trash", "", ""),
+        cm("split", "Open this cell in a second column", "split", "Mod+\\", ""),
+        cm("split-down", "Open this cell in a second row", "split-down", "", ""),
+        cm("next-pane", "Go to the next pane", "split", "", ""),
+        cm("tab", "New tab", "plus", "Mod+T", "Mod+T"),
+        cm("close", "Close this tab", "x", "Mod+W", "Mod+W"),
+        cm("next-tab", "Next tab", "fore", "Ctrl+Tab", "Ctrl+Tab"),
+        cm("prev-tab", "Previous tab", "back", "Ctrl+Shift+Tab", "Ctrl+Shift+Tab"),
+        cm("back", "Go back", "back", "Alt+ArrowLeft", "Mod+Alt+ArrowLeft"),
+        cm("fore", "Go forward", "fore", "Alt+ArrowRight", "Mod+Alt+ArrowRight"),
+        cm("print", "Print or save this cell as PDF", "print", "", ""),
+        cm("present", "Present these slides on the whole screen", "present", "F5", "F5"),
+        cm("vitals", "Vitals: settings", "vitals", "Mod+,", "Mod+,"),
+        cm("theme", "Switch between light and dark", "theme", "Mod+Shift+L", ""),
+        cm("open", "Open another corpus (vault)", "body", "Mod+O", ""),
+        cm("reveal", "Show this file in Windows Explorer", "reveal", "", ""),
+        cm("copy-link", "Copy a link to this cell", "link", "", ""),
+        cm("e:bold", "Bold", "bold", "Mod+Shift+B", "Mod+B"),
+        cm("e:italic", "Italic", "italic", "Mod+I", "Mod+I"),
+        cm("e:strike", "Strikethrough", "strike", "", ""),
+        cm("e:mark", "Highlight", "mark", "Mod+Shift+H", ""),
+        cm("e:code", "Inline code", "code", "Mod+`", ""),
+        cm("e:math", "Inline formula", "math", "", ""),
+        cm("e:link", "Insert a web link", "link", "Mod+Shift+K", "Mod+K"),
+        cm("e:wiki", "Link to a cell", "wiki", "Mod+L", ""),
+        cm("e:heading:1", "Heading 1", "h1", "Mod+1", "Mod+1"),
+        cm("e:heading:2", "Heading 2", "h2", "Mod+2", "Mod+2"),
+        cm("e:heading:3", "Heading 3", "h3", "Mod+3", "Mod+3"),
+        cm("e:heading:0", "Plain text", "text", "Mod+0", "Mod+0"),
+        cm("e:bullet", "Bulleted list", "bullet", "Mod+Shift+8", ""),
+        cm("e:number", "Numbered list", "number", "Mod+Shift+7", ""),
+        cm("e:task", "Task list", "task", "Mod+Enter", "Mod+L"),
+        cm("e:quote", "Quote", "quote", "", ""),
+        cm("e:callout:note", "Insert a callout", "callout", "", ""),
+        cm("e:table", "Insert a table", "table", "", ""),
+        cm("e:fence", "Insert a code block", "fence", "", ""),
+        cm("e:formula", "Insert a formula block", "math", "", ""),
+        cm("e:rule", "Insert a divider", "rule", "", ""),
+        cm("e:footnote", "Insert a footnote", "footnote", "", ""),
+        cm("attach", "Insert a picture or file", "attach", "", ""),
+        cm("default-app", "Open this file in its default app", "out", "", ""),
+        cm("copy-file", "Copy this file", "copy", "", ""),
+        cm("in-tree", "Show this file in the tree", "show", "", ""),
+        cm("hand-pen", "Pen: annotate this PDF in its default app", "pen", "", ""),
+        cm("hand-page", "Pen: add a page to a PDF", "leaf-plus", "", ""),
+        cm("hand-new", "Pen: new handwritten note", "pencil", "", ""),
+        cm("hand-embed", "Pen: new handwritten note, placed in this cell", "pencil", "", ""),
+        cm("hand-quick", "Pen: quick handwritten note from the favourite template", "pencil", "", ""),
+        cm("hand-quick-embed", "Pen: quick handwritten note, placed in this cell", "pencil", "", ""),
+        cm("hand-quick-both", "Pen: quick handwritten note, placed in this cell and opened for writing", "pen", "", ""),
+        cm("hand-quick-to", "Pen: quick handwritten note in a vessel you choose", "vessel", "", ""),
+        cm("hand-quick-to-embed", "Pen: quick handwritten note in a vessel you choose, placed in this cell", "vessel", "", ""),
+    ]
+}
+
+/// The keys in force for a command: a person's own choice, else the chosen set.
+pub fn key_for(a: App, c: Cmd) -> str {
+    if a.keys.get_cloned_str(c.id) is .Some(k) { return k }
+    if pref(a, "keys") == "obsidian" { c.obsidian.clone() } else { c.key.clone() }
+}
+
+pub fn key_of_id(a: App, id: str) -> str {
+    for k in commands() { if k.id == id { return key_for(a, k) } }
+    ""
+}
+
+/// `Mod+Shift+K` as a person reads it.
+pub fn key_label(k: str) -> str { k.replace("Mod", "Ctrl").replace("ArrowLeft", "Left").replace("ArrowRight", "Right").replace("ArrowUp", "Up").replace("ArrowDown", "Down").replace("+", " + ") }
+
+pub fn push_keys(mut a: App) {
+    let v: Vec<str> = []
+    for c in commands() { let k = key_for(a, c); if !k.is_empty() { v.push(k) } }
+    fx(mut a, "keys", move v)
+}
+
+/// Shows a presentation, or a PDF, on the whole screen, from the page that is open.
+pub fn present(mut a: App, p: str) {
+    if !atrium.md.paged(ext_of(p)) { drip(mut a, say(a, "Open a presentation or a PDF first."), false); return }
+    let n = pdf_of(a, p).page
+    fx(mut a, "present", [p.clone(), "${std.num.max(n, 1) - 1}"])
+}
+
+pub fn run(mut a: App, id: str) {
+    // Without a corpus there is nothing to write in, draw a map of or search.
+    if !(a.stage is .Ready) { match id { "open" | "vitals" | "theme" | "prefs-in" | "prefs-out" => (), _ => return } }
+    let p = here(a)
+    if id.starts_with("e:") {
+        let rest = id[2..id.len()].clone()
+        let k = std.text.find(rest, ":") ?? rest.len()
+        fx(mut a, "edit", [rest[0..k].clone(), if k < rest.len() { rest[k + 1..rest.len()].clone() } else { "" }])
+        return
+    }
+    if id.starts_with("hand-") { if hand_on(a) { hand_do(mut a, id) } else { drip(mut a, say(a, "Handwritten notes are switched off in Vitals, Prosthetics."), false) }; return }
+    let need = match id { "default-app" | "copy-file" | "in-tree" | "split-down" | "pulse" | "rename" | "duplicate" | "move" | "delete" | "bank" | "reveal" | "copy-link" | "print" | "split" => true, _ => false }
+    if need && p.is_empty() { drip(mut a, say(a, "Open a cell first."), false); return }
+    match id {
+        "reflex" => palette(mut a, .Reflex),
+        "finder" => palette(mut a, .Finder),
+        "new" => { let d = new_dir(a, p); new_cell(mut a, d, HERE) },
+        "vessel" => { let d = new_dir(a, p); new_vessel(mut a, d) },
+        "dish" => { let d = new_dir(a, p); new_dish(mut a, d, HERE) },
+        "daily" => daily(mut a, clock(a)),
+        "daily-prev" => near_daily(mut a, -1),
+        "daily-next" => near_daily(mut a, 1),
+        "stem" => palette(mut a, .Stem),
+        "map" => show(mut a, .Map, HERE),
+        "chat" => chat(mut a),
+        "talks" => palette(mut a, .Talks),
+        "assay" => { left(mut a, "assay"); fx(mut a, "focus", ["assay"]) },
+        "tree" => left(mut a, "tree"),
+        "markers" => left(mut a, "markers"),
+        "pulses" => left(mut a, "pulses"),
+        "pulse" => pulse(mut a, p),
+        "links" => right(mut a, "links"),
+        "spine" => right(mut a, "spine"),
+        "bloodwork" => right(mut a, "bloodwork"),
+        "caps" => right(mut a, "caps"),
+        "sidebar" => { a.left = !a.left; if a.narrow { a.right = false }; remember(mut a) },
+        "sidebar-right" => { a.right = !a.right; if a.narrow { a.left = false }; remember(mut a) },
+        "tourniquet" => { a.focus = !a.focus; fx(mut a, "window", [if a.focus { "full" } else { "unfull" }]) },
+        "read" => on(mut a, .FlipRead, ""),
+        "source" => { let m: Mode = if tab_of(a) is .Some(t) && t.mode is .Source { .Live } else { .Source }; on(mut a, .SetMode(m), "") },
+        "find" => fx(mut a, "find", []),
+        "save" => { save_all(mut a); drip(mut a, "Everything is saved.", false) },
+        "rename" => { a.renaming = p; fx(mut a, "focus", ["title"]) },
+        "duplicate" => duplicate(mut a, p),
+        "move" => palette(mut a, .Folder(p)),
+        "delete" => on(mut a, .Delete(p), ""),
+        "bank" => on(mut a, .Bank(p), ""),
+        "spleen" => { a.modal = .Some(.Spleen); fx(mut a, "spleen", []) },
+        "split" => show(mut a, .File(p), SIDE),
+        "split-down" => { let g = a.active; let i = a.groups[g].at; on(mut a, .SplitCopy { g, i, side: DOWN }, "") },
+        "next-pane" => { next_pane(mut a); arrived(mut a) },
+        "default-app" => on(mut a, .OpenOut(p), ""),
+        "copy-file" => on(mut a, .CopyFile(p), ""),
+        "in-tree" => on(mut a, .ShowInTree(p), ""),
+        "tab" => { let g = a.active; on(mut a, .NewTab(g), "") },
+        "close" => { let g = a.active; let i = a.groups[g].at; on(mut a, .CloseTab { g, i }, "") },
+        "next-tab" => turn(mut a, 1),
+        "prev-tab" => turn(mut a, -1),
+        "back" => on(mut a, .Back, ""),
+        "fore" => on(mut a, .Fore, ""),
+        "print" => { let e = ext_of(p); if e == "md" || atrium.md.paged(e) { fx(mut a, "print", [p]) } else { drip(mut a, say(a, "Only cells, PDFs and slides can be printed from here. Use Show in Explorer for this file."), false) } },
+        "present" => present(mut a, p),
+        "vitals" => { a.modal = .Some(.Vitals("look")) },
+        "theme" => { let t = if is_dark(a) { "chalk" } else { "oxblood" }; set_pref(mut a, "theme", t) },
+        "open" => fx(mut a, "pick", ["open"]),
+        "reveal" => fx(mut a, "show", [p]),
+        "copy-link" => on(mut a, .CopyLink(p), ""),
+        "attach" => fx(mut a, "attach", [p]),
+        _ => (),
+    }
+}
+
+priv fn turn(mut a: App, by: i64) {
+    let g = a.active
+    let n = a.groups[g].tabs.len()
+    if n < 2 { return }
+    let at = if by > 0 { (a.groups[g].at + 1) % n } else { (a.groups[g].at + n - 1) % n }
+    a.groups[g].at = at
+    arrived(mut a)
+}
+
+pub fn left(mut a: App, t: str) {
+    if a.left && a.left_tab == t && a.narrow { a.left = false; return }
+    a.left = true
+    a.left_tab = t.clone()
+    a.focus = false
+    if a.narrow { a.right = false }
+    remember(mut a)
+}
+
+pub fn right(mut a: App, t: str) {
+    a.right = true
+    a.right_tab = t.clone()
+    a.focus = false
+    if a.narrow { a.left = false }
+    remember(mut a)
+}
+
+pub fn pulse(mut a: App, p: str) {
+    if a.pulses.contains(p) {
+        a.pulses.retain { x => x != p }
+        drip(mut a, say(a, "Pulse point removed."), false)
+    } else {
+        a.pulses.push(p.clone())
+        drip(mut a, say(a, "Pulse point added."), false)
+    }
+    fx(mut a, "config", ["pulses", list_json(a.pulses)])
+}
+
+// ── Daily draws ─────────────────────────────────────────────────────────────────────────────
+
+pub fn daily_path(a: App, n: atrium.clock.Now) -> str {
+    let f = atrium.clock.format(n, conf(a, "daily_format"))
+    atrium.txt.join(conf(a, "daily_dir"), "$f.md")
+}
+
+pub fn daily(mut a: App, n: atrium.clock.Now) {
+    let p = daily_path(a, n)
+    if atrium.index.find(a.ix, p) is .None {
+        let body: str = ""
+        let stem = conf(a, "daily_stem")
+        if !stem.is_empty() {
+            let sp = if stem.ends_with(".md") { stem } else { "$stem.md" }
+            if atrium.index.find(a.ix, sp) is .Some(i) {
+                body = atrium.clock.fill(a.ix.files[i].text, atrium.txt.stem(p), n, conf(a, "date"), conf(a, "time")).0
+            } else {
+                drip(mut a, if is_plain(a) { "The daily template $sp is missing, so this note starts empty." } else { "The daily stem cell $sp is missing, so this draw starts empty." }, true)
+            }
+        }
+        write_new(mut a, p, move body)
+    }
+    open(mut a, p, HERE)
+    a.month = 0
+}
+
+/// The nearest existing draw before or after the open one (or today).
+priv fn near_daily(mut a: App, by: i64) {
+    let n = clock(a)
+    let h = here(a)
+    let day: i64 = 0
+    for d in 0..1600u64 { if daily_path(a, atrium.clock.plus(n, d.to_i64() - 800)) == h { day = d.to_i64() - 800; break } }
+    for k in 1..800u64 {
+        let d = day + by * k.to_i64()
+        let p = daily_path(a, atrium.clock.plus(n, d))
+        if atrium.index.find(a.ix, p) is .Some(_) { open(mut a, p, HERE); return }
+    }
+    drip(mut a, say(a, if by < 0 { "There is no earlier daily draw." } else { "There is no later daily draw." }), false)
+}
+
+// ── The palette ─────────────────────────────────────────────────────────────────────────────
+
+pub fn palette(mut a: App, move kind: Pal) {
+    a.menu = .None
+    a.pal = .Some(Palette { kind, q: "", at: 0, list: [] })
+    refill(mut a)
+    fx(mut a, "focus", ["palette"])
+}
+
+priv struct Raw { hay: str, c: Choice }
+
+pub fn refill(mut a: App) {
+    let .Some(p) = a.pal else { return }
+    let q = p.q.trim()
+    let raw: Vec<Raw> = []
+    let make: str = ""
+    match p.kind {
+        .Reflex => {
+            for c in commands() { if !offered(a, c) { continue }; let name = say(a, c.name); raw.push(Raw { hay: name.clone(), c: Choice { text: name, note: "", key: key_label(key_for(a, c)), icon: c.icon.clone(), msg: .Do(c.id.clone()), marks: [] } }) }
+        },
+        .Finder => {
+            if q.is_empty() {
+                for r in a.recent_open {
+                    if atrium.index.find(a.ix, r) is .Some(i) { raw.push(cell_choice(a, i, "")) }
+                    if raw.len() >= 12 { break }
+                }
+            }
+            if !q.is_empty() || raw.len() < 3 {
+                for i in 0..a.ix.files.len() {
+                    if !a.ix.files[i].alive { continue }
+                    raw.push(cell_choice(a, i, ""))
+                    for pr in a.ix.files[i].meta.props { if pr.key == "aliases" || pr.key == "alias" { for v in pr.vals { raw.push(cell_choice(a, i, v)) } } }
+                }
+            }
+            make = q.clone()
+        },
+        .Folder(from) => {
+            raw.push(Raw { hay: "/", c: Choice { text: say(a, "The top of the corpus"), note: "", key: "", icon: "body", msg: .MoveInto { path: from.clone(), dir: "" }, marks: [] } })
+            for d in a.ix.dirs.keys_view() {
+                if d == from || d.starts_with("$from/") { continue }
+                raw.push(Raw { hay: d.clone(), c: Choice { text: d.clone(), note: "", key: "", icon: "vessel", msg: .MoveInto { path: from.clone(), dir: d.clone() }, marks: [] } })
+            }
+            raw.sort_by { x, y => atrium.txt.natural(x.hay, y.hay) }
+        },
+        .Stem => {
+            let d = conf(a, "stem_dir")
+            for i in 0..a.ix.files.len() {
+                let f = a.ix.files[i]
+                if !f.alive || !(f.media is .Note) || !f.path.starts_with("$d/") { continue }
+                raw.push(Raw { hay: atrium.txt.stem(f.path), c: Choice { text: atrium.txt.stem(f.path), note: "", key: "", icon: "stem", msg: .Stem(f.path.clone()), marks: [] } })
+            }
+            raw.sort_by { x, y => atrium.txt.natural(x.hay, y.hay) }
+        },
+        .HandDir(what) => {
+            raw.push(Raw { hay: "/", c: Choice { text: say(a, "The top of the corpus"), note: "", key: "", icon: "body", msg: .HandTo { what: what.clone(), path: "" }, marks: [] } })
+            for d in a.ix.dirs.keys_view() { raw.push(Raw { hay: d.clone(), c: Choice { text: d.clone(), note: "", key: "", icon: "vessel", msg: .HandTo { what: what.clone(), path: d.clone() }, marks: [] } }) }
+            raw.sort_by { x, y => atrium.txt.natural(x.hay, y.hay) }
+        },
+        .Pin => {
+            for i in 0..a.ix.files.len() {
+                let f = a.ix.files[i]
+                if !f.alive || f.media is .Video | .Audio { continue }
+                raw.push(Raw { hay: f.path.clone(), c: Choice { text: atrium.txt.base(f.path), note: atrium.txt.dir(f.path), key: "", icon: icon_of(f.path), msg: .Ai { cmd: "pin-file", arg: f.path.clone() }, marks: [] } })
+            }
+            raw.sort_by { x, y => atrium.txt.natural(x.hay, y.hay) }
+        },
+        .Talks => for t in a.cyb.talks { raw.push(Raw { hay: t.1.clone(), c: Choice { text: t.1.clone(), note: atrium.clock.format(atrium.clock.at(t.2, a.zone), "D MMM YYYY"), key: "", icon: "cyborg", msg: .Ai { cmd: "open", arg: t.0.clone() }, marks: [] } }) },
+        .HandPdf => {
+            for i in 0..a.ix.files.len() {
+                let f = a.ix.files[i]
+                if !f.alive || !(f.media is .Pdf) { continue }
+                raw.push(Raw { hay: f.path.clone(), c: Choice { text: atrium.txt.base(f.path), note: atrium.txt.dir(f.path), key: "", icon: "film", msg: .HandTo { what: "pdf", path: f.path.clone() }, marks: [] } })
+            }
+            raw.sort_by { x, y => atrium.txt.natural(x.hay, y.hay) }
+        },
+        .Marker => {
+            for t in atrium.index.tag_counts(a.ix) { raw.push(Raw { hay: t.0.clone(), c: Choice { text: "#${t.0}", note: "${t.1}", key: "", icon: "marker", msg: .AssayFor("tag:#${t.0}"), marks: [] } }) }
+        },
+    }
+    let list: Vec<Choice> = []
+    if q.is_empty() {
+        for r in raw { if list.len() < 200 { list.push(r.c.clone()) } }
+    } else {
+        let hays: Vec<str> = [r.hay.clone() for r in raw]
+        let m = fuzzy.Matcher.new(.Smart)
+        for r in m.rank_lines(q, hays, 60, .Fuzzy) {
+            let c = raw[r.index].c.clone()
+            c.marks = positions(mut m, q, hays[r.index])
+            // Marks were found in the path; what is shown may be only its last part.
+            let cut = hays[r.index].len() - std.num.min(hays[r.index].len(), c.text.len())
+            if hays[r.index].ends_with(c.text) { c.marks = [x - cut for x in c.marks if x >= cut] } else if hays[r.index] != c.text { c.marks = [] }
+            list.push(move c)
+        }
+        if !make.is_empty() {
+            let exact = false
+            for i in 0..a.ix.files.len() { if a.ix.files[i].alive && std.text.lower(atrium.index.title(a.ix, i)) == std.text.lower(make) { exact = true } }
+            if !exact { list.push(Choice { text: "Create \"$make\"", note: "", key: "Shift + Enter", icon: "cell-plus", msg: .Do("make:$make"), marks: [] }) }
+        }
+    }
+    a.pal = .Some(Palette { kind: p.kind.clone(), q: p.q.clone(), at: std.num.min(p.at, if list.len() > 0 { list.len() - 1 } else { 0 }), list })
+}
+
+priv fn cell_choice(a: App, i: u64, alias: str) -> Raw {
+    let p = a.ix.files[i].path.clone()
+    let t = atrium.index.title(a.ix, i)
+    let d = atrium.txt.dir(p)
+    let bare = if p.ends_with(".md") { p[0..p.len() - 3].clone() } else if p.ends_with(".canvas") { p[0..p.len() - 7].clone() } else { p.clone() }
+    if alias.is_empty() {
+        Raw { hay: bare, c: Choice { text: t, note: d, key: "", icon: icon_of(p), msg: .Open { path: p, how: HERE }, marks: [] } }
+    } else {
+        Raw { hay: alias.clone(), c: Choice { text: alias.clone(), note: t, key: "", icon: "alias", msg: .Open { path: p, how: HERE }, marks: [] } }
+    }
+}
+
+priv fn positions(mut m: fuzzy.Matcher, q: str, hay: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for w in q.split(" ") {
+        if w.is_empty() { continue }
+        if m.match_indices(w, hay) is .Some(x) { for p in x.positions { out.push(p) } }
+    }
+    out.sort_unstable()
+    out.dedup()
+    out
+}
+
+/// Cells and headings that complete `[[…` while typing: label, detail, text to insert.
+pub fn complete(a: App, q0: str, from: str) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    let h = std.text.find(q0, "#") ?? q0.len()
+    if h < q0.len() {
+        let q = std.text.lower(q0[h + 1..q0.len()].clone())
+        if atrium.index.resolve(a.ix, q0[0..h].clone(), from) is .Some(i) {
+            for x in a.ix.files[i].meta.heads {
+                if out.len() >= 40 { break }
+                if std.text.lower(x.text).contains(q) { out.push((x.text.clone(), "Heading ${x.level}", "${q0[0..h]}#${x.text.replace("#", " ").replace("|", " ")}")) }
+            }
+        }
+        return out
+    }
+    let hays: Vec<str> = []
+    let who: Vec<(u64, str)> = []
+    for i in 0..a.ix.files.len() {
+        let f = a.ix.files[i]
+        if !f.alive { continue }
+        hays.push(if f.media is .Note { f.path[0..f.path.len() - 3].clone() } else { f.path.clone() })
+        who.push((i, ""))
+        for pr in f.meta.props { if pr.key == "aliases" || pr.key == "alias" { for v in pr.vals { hays.push(v.clone()); who.push((i, v.clone())) } } }
+    }
+    let q = q0.trim()
+    let order: Vec<u64> = []
+    if q.is_empty() {
+        for r in a.recent_open { for k in 0..who.len() { if who[k].1.is_empty() && a.ix.files[who[k].0].path == r { order.push(k) } } }
+        if order.len() < 8 { for k in 0..std.num.min(who.len(), 30) { if !order.contains(k) { order.push(k) } } }
+    } else {
+        let m = fuzzy.Matcher.new(.Smart)
+        for r in m.rank_lines(q, hays, 40, .Fuzzy) { order.push(r.index) }
+    }
+    for k in order {
+        if out.len() >= 40 { break }
+        let (i, alias) = who[k].clone()
+        let link = atrium.index.link_text(a.ix, i, from)
+        if alias.is_empty() { out.push((atrium.index.title(a.ix, i), atrium.txt.dir(a.ix.files[i].path), link)) } else { out.push((alias, "Another name for ${atrium.index.title(a.ix, i)}", "$link|$alias")) }
+    }
+    out
+}
+
+test "every command has its own name and keys in both sets" {
+    let ids: Set<str> = Set.new()
+    let k1: Set<str> = Set.new()
+    let k2: Set<str> = Set.new()
+    for c in commands() {
+        assert ids.insert(c.id.clone())
+        if !c.key.is_empty() { assert k1.insert(c.key.clone()) }
+        if !c.obsidian.is_empty() { assert k2.insert(c.obsidian.clone()) }
+    }
+}

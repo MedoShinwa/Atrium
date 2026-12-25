@@ -1,0 +1,281 @@
+/// What to do when a conversation outgrows the memory of a model. Its older part is put into a few
+/// words by the model itself, and what comes after goes on from there, as in llama.cpp's own chat.
+/// Nothing is lost for the person: the whole conversation stays where it was.
+namespace atrium.talk
+
+/// Bytes a token takes on average. Numbers and names of drugs take more tokens than plain English.
+const BYTES: f64 = 3.6
+/// How much of the memory a conversation may fill before it is folded, in per cent.
+pub const BUDGET: u64 = 80
+/// Steps that are kept word for word, and the share of the memory they may take, in per cent.
+pub const KEEP: u64 = 10
+const TAIL: u64 = 20
+
+pub const FOLD_ASK: str = "Summarize this conversation so that it can go on in an empty memory. You are writing for the assistant that will take over. If it begins with an earlier summary, keep everything in it that still holds. Use these sections and leave out empty ones:\n\n## Goal\n## Wishes and limits\n## Done\n## Under way\n## What was learned\nKeep facts, numbers, doses, names of files and page numbers exactly as they were.\n## Next steps\n\nBe brief and concrete. Use no tools. Answer with the summary alone."
+
+const USED: str = "Files used so far:"
+
+/// What the model reads in place of what was folded.
+fn framed(b: Bit) -> str {
+    let .Fold { text, ask, .. } = b else { return "" }
+    let o = "This conversation was compacted to make room. Summary of what came before:\n\n$text"
+    if !ask.is_empty() { o.push("\n\nThe latest message of the person, which you are still working on:\n$ask") }
+    o
+}
+
+pub fn is_fold(t: Turn) -> bool { t.bits.find_index({ b => b is .Fold { .. } }) is .Some(_) }
+
+/// Whether a turn only brings what tools gave: it belongs to the turn that called them.
+pub fn brings(t: Turn) -> bool { t.mine && t.bits.find_index({ b => b is .Result { .. } }) is .Some(_) }
+
+/// Where each step begins: a question, or an answer with everything its tools gave.
+pub fn steps(v: Vec<Turn>) -> Vec<u64> { [k for k in 0..v.len() if !is_fold(v[k]) && !brings(v[k])] }
+
+/// About how many tokens something takes that no server has counted yet.
+pub fn guess(s: str) -> u64 { (s.len().to_f64() / BYTES).to_u64() + 1 }
+
+fn weigh_pieces(v: Vec<atrium.mcp.Piece>) -> u64 { let n: u64 = 0; for p in v { n += match p { .Text(t) => guess(t), .Picture { data, .. } => atrium.mcp.weight(data), .Filed { toks, .. } => toks } }; n }
+
+pub fn weigh(t: Turn) -> u64 {
+    let n: u64 = 6
+    for b in t.bits { n += match b {
+        .Text(s) => guess(s),
+        .Thought { .. } => 0,
+        .Call { tool, args, .. } => guess(tool) + guess(args) + 12,
+        .Result { pieces, .. } | .Sheet { pieces, .. } => weigh_pieces(pieces) + 8,
+        .Fold { text, ask, .. } => guess(text) + guess(ask) + 20,
+    } }
+    n
+}
+
+/// The turns as the model reads them: the last fold, the steps it kept, and all that came after.
+pub fn view(v: Vec<Turn>) -> Vec<Turn> {
+    let f: Option<u64> = .None
+    for k in 0..v.len() { if is_fold(v[k]) { f = .Some(k) } }
+    let .Some(at) = f else { return v.clone() }
+    let kept: u64 = 0
+    for b in v[at].bits { if b is .Fold { kept: n, .. } { kept = n } }
+    let before = v[0..at].to_vec()
+    let s = steps(before)
+    let o: Vec<Turn> = [v[at].clone()]
+    if kept > 0 && s.len() > 0 { let from = s[s.len() - std.num.min(kept, s.len())]; for k in from..at { if !is_fold(v[k]) { o.push(v[k].clone()) } } }
+    for k in at + 1..v.len() { o.push(v[k].clone()) }
+    o
+}
+
+/// How many tokens the next question has in front of it: what the server counted last, and a guess
+/// for all that has been said since. `more` is what comes with every question, such as the tools.
+pub fn load_of(v: Vec<Turn>, more: u64) -> (u64, u64) {
+    let n: u64 = 0
+    let k = v.len()
+    while k > 0 {
+        k -= 1
+        if v[k].stat.all() > 0 { return (v[k].stat.all(), n) }
+        n += weigh(v[k])
+        if is_fold(v[k]) { let r: u64 = more; for t in view(v) { r += weigh(t) }; return (0, r) }
+    }
+    (0, n + more)
+}
+
+/// Makes the largest pieces smaller until all of it takes about `room` tokens, so that even a talk
+/// that outgrew the memory can be read once more to be put into few words.
+pub fn slim(mut v: Vec<Turn>, room: u64) {
+    for _ in 0..200u64 {
+        let (all, big, at): (u64, u64, u64) = (0, 0, 0)
+        for k in 0..v.len() { let w = weigh(v[k]); all += w; if w > big { big = w; at = k } }
+        if all <= room || big < 60 { return }
+        let over = all - room
+        let to = std.num.max(if big > over { big - over } else { 0 }, big / 2)
+        let one: Vec<Turn> = [v[at].clone()]
+        if !squeeze(mut one, to) {
+            // Words of a person or a model: their beginning stays.
+            let bits: Vec<Bit> = []
+            for b in one[0].bits { bits.push(match b { .Text(s) => .Text(if guess(s) > to { "${s[0..std.text.floor_char_boundary(s, (to.to_f64() * BYTES).to_u64())]}…" } else { s.clone() }), .Fold { text, kept, was, ask } => .Fold { text: if guess(text) > to { "${text[0..std.text.floor_char_boundary(text, (to.to_f64() * BYTES).to_u64())]}…" } else { text.clone() }, kept, was, ask: ask.clone() }, _ => b.clone() }) }
+            one[0].bits = bits
+        }
+        if weigh(one[0]) >= big { return }
+        v[at] = one[0].clone()
+    }
+}
+
+/// Tokens at which a conversation is folded, leaving room for an answer of `most`. 0 for never.
+pub fn brim(ctx: u64, percent: u64, most: u64) -> u64 {
+    if ctx == 0 || percent == 0 { return 0 }
+    let b = ctx * std.num.min(percent, 100) / 100
+    if most > 0 && most < ctx { std.num.min(b, ctx - most) } else { b }
+}
+
+/// How many of the latest steps stay word for word.
+pub fn keeps(v: Vec<Turn>, most: u64, ctx: u64) -> u64 {
+    let s = steps(v)
+    let room = if ctx == 0 { 1u64 << 40 } else { ctx * TAIL / 100 }
+    let (n, w): (u64, u64) = (0, 0)
+    let i = s.len()
+    while i > 0 && n < most {
+        i -= 1
+        let end = if i + 1 < s.len() { s[i + 1] } else { v.len() }
+        for k in s[i]..end { w += weigh(v[k]) }
+        if w > room { break }
+        n += 1
+    }
+    n
+}
+
+/// Where a view is cut when its last `keep` steps stay: everything before is put into few words.
+/// None when there is nothing before.
+pub fn cut(v: Vec<Turn>, keep: u64) -> Option<u64> {
+    let s = steps(v)
+    if s.len() <= keep { return .None }
+    .Some(if keep == 0 { v.len() } else { s[s.len() - keep] })
+}
+
+/// The question that is still being worked on, when folding takes it away.
+pub fn open_ask(v: Vec<Turn>, cut: u64) -> str {
+    let last: Option<u64> = .None
+    for k in 0..v.len() { if v[k].mine && !brings(v[k]) && !is_fold(v[k]) { last = .Some(k) } }
+    let k = last ?? v.len()
+    // Folded before, and still open: it is carried on.
+    if last is .None { for t in v { for b in t.bits { if b is .Fold { ask, .. } { return ask.clone() } } }; return "" }
+    if k >= cut || (v.len() > k + 1 && !v[v.len() - 1].mine) { return "" }
+    let o: str = ""
+    for b in v[k].bits { match b { .Text(s) => { if !o.is_empty() { o.push("\n") }; o.push(s) }, .Sheet { name, .. } => { if !o.is_empty() { o.push("\n") }; o.push("[With it: $name]") }, _ => () } }
+    if o.len() > 4000 { "${o[0..std.text.floor_char_boundary(o, 4000)]}…" } else { o }
+}
+
+/// Which files the tools touched, so that this needs no words of the model.
+pub fn used(v: Vec<Turn>) -> str {
+    let o: Vec<str> = []
+    for t in v { for b in t.bits { match b {
+        .Fold { text, .. } => if atrium.http.spot(text, USED) is .Some(i) { let tail = text[i + USED.len()..text.len()].clone(); for l in tail.split("\n") { let x = l.trim(); if x.starts_with("- ") && !o.contains(x) { o.push(x.clone()) } } },
+        .Call { tool, args, .. } => {
+            let a = atrium.mcp.read(std.bytes.of_str(args)) ?? std.json.Value.Null
+            let p = atrium.mcp.text(a, "path")
+            if p.is_empty() { p = atrium.mcp.text(a, "note") }
+            if p.is_empty() { continue }
+            let g = atrium.mcp.text(a, "pages")
+            let how = match tool { "read_pages" => "read", "search_pages" => "searched", "save_pdf" | "link_in_note" | "append_to_note" | "edit_note" | "create_note" => "changed", _ => "looked at" }
+            let l = "- $how $p${if g.is_empty() { "" } else { ", pages $g" }}"
+            if !o.contains(l) { o.push(l) }
+        },
+        _ => (),
+    } } }
+    while o.len() > 60 { let _ = o.remove(0) catch { _ => break } }
+    if o.len() == 0 { "" } else { "$USED\n${std.text.join(o, "\n")}" }
+}
+
+/// Few words without a model, for when it gives none: what was asked, and how the last answer began.
+pub fn by_hand(v: Vec<Turn>) -> str {
+    let o: str = ""
+    let asked: Vec<str> = []
+    let last: str = ""
+    for t in v { for b in t.bits { match b {
+        .Fold { text, .. } => { let n = std.text.floor_char_boundary(text, std.num.min(text.len(), 3000)); o.push(text[0..n]); o.push("\n\n") },
+        .Text(s) => if t.mine { let l = s.trim().replace("\n", " "); let n = std.text.floor_char_boundary(l, std.num.min(l.len(), 240)); asked.push("- ${l[0..n]}${if n < l.len() { "…" } else { "" }}") } else if !s.trim().is_empty() { last = s.clone() },
+        _ => (),
+    } } }
+    while asked.len() > 12 { let _ = asked.remove(0) catch { _ => break } }
+    if asked.len() > 0 { o.push("## What the person asked\n${std.text.join(asked, "\n")}\n") }
+    if !last.is_empty() { let n = std.text.floor_char_boundary(last, std.num.min(last.len(), 1500)); o.push("\n## How the last answer began\n${last[0..n]}\n") }
+    if o.is_empty() { "Nothing of it is known any more." } else { o.trim().clone() }
+}
+
+/// Makes what tools gave last small enough for `room` tokens: the first pages stay, and the model is
+/// told that there is more. False when that wouldn't help.
+pub fn squeeze(mut v: Vec<Turn>, room: u64) -> bool {
+    if v.len() == 0 { return false }
+    let k = v.len() - 1
+    if weigh(v[k]) <= room { return false }
+    // What is said about the rest takes room too.
+    let left = if room > 45 { room - 45 } else { 0 }
+    let did = false
+    let bits: Vec<Bit> = []
+    for b in v[k].bits {
+        let pieces: Vec<atrium.mcp.Piece> = match b { .Result { pieces, .. } | .Sheet { pieces, .. } => pieces.clone(), _ => { bits.push(b.clone()); continue } }
+        let o: Vec<atrium.mcp.Piece> = []
+        let cut_ = false
+        for p in pieces {
+            let w = match p { .Text(t) => guess(t), .Picture { data, .. } => atrium.mcp.weight(data), .Filed { toks, .. } => toks }
+            if w <= left && !cut_ { left -= w; o.push(p.clone()); continue }
+            if !cut_ { if p is .Text(t) { let n = std.text.floor_char_boundary(t, std.num.min((left.to_f64() * BYTES).to_u64(), t.len())); if n > 200 { o.push(.Text(t[0..n].clone())) }; left = 0 } }
+            cut_ = true
+        }
+        if cut_ { did = true; o.push(.Text("[The rest did not fit into your memory. Go on with fewer pages at a time.]")) }
+        match b { .Result { id, tool, bad, .. } => bits.push(.Result { id: id.clone(), tool: tool.clone(), pieces: o, bad }), .Sheet { name, .. } => bits.push(.Sheet { name: name.clone(), pieces: o }), _ => () }
+    }
+    v[k].bits = bits
+    did
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────────────────────────
+
+fn long(n: u64) -> str { let s: str = ""; for i in 0..n { s.push("word$i ") }; s }
+
+fn chain() -> Vec<Turn> {
+    let v: Vec<Turn> = []
+    for i in 0..3u64 {
+        v.push(turn(true, [.Text("question $i")]))
+        v.push(turn(false, [.Call { id: "c$i", tool: "read_pages", args: "{\"path\":\"L$i.pdf\",\"pages\":\"1-9\"}" }]))
+        v.push(turn(true, [.Result { id: "c$i", tool: "read_pages", pieces: [.Text(long(200))], bad: false }]))
+        v.push(turn(false, [.Text("answer $i")]))
+    }
+    v
+}
+
+test "steps keep tools together with what they gave" {
+    let v = chain()
+    assert steps(v) == [0u64, 1, 3, 4, 5, 7, 8, 9, 11]
+    assert cut(v, 2) == .Some(9) && cut(v, 0) == .Some(12) && cut(v, 9) is .None
+    // The big answers of tools don't fit into a fifth of a small memory.
+    assert keeps(v, 10, 1000) == 1 && keeps(v, 10, 0) == 9 && keeps(v, 2, 0) == 2
+}
+
+test "after a fold the model reads the summary, the kept steps and the rest" {
+    let v = chain()
+    v.push(turn(true, [.Fold { text: "SUM", kept: 2, was: 900, ask: "" }]))
+    v.push(turn(true, [.Text("next")]))
+    let w = view(v)
+    assert w.len() == 5 && is_fold(w[0]) && w[1].bits[0] is .Call { .. } && brings(w[2]) && w[4].bits[0] is .Text(t) && t == "next"
+    let o = atrium.http.Out.new()
+    open(mut o, Request { kind: .Open, model: "m", system: "", most: 0, sees: true, llama: true, tools: [], extra: "" }, w)
+    let s: str = ""
+    for p in o.done() { if p is .Raw(b) { s.push(std.text.from_utf8_lossy(b)) } }
+    assert s.contains("SUM") && !s.contains("question 0") && atrium.mcp.read(std.bytes.of_str(s)) is .Some(_)
+}
+
+test "a question that is still open is carried over the fold" {
+    let v = chain()
+    v.truncate(11)
+    assert open_ask(v, 11) == "question 2" && open_ask(v, 8) == ""
+    v = chain()
+    assert open_ask(v, 12) == ""
+    let u = used(v)
+    assert u.starts_with(USED) && u.contains("- read L2.pdf, pages 1-9")
+    let again = used([turn(true, [.Fold { text: "x\n\n$u", kept: 0, was: 0, ask: "" }]), v[1].clone()])
+    assert again == "$USED\n- read L0.pdf, pages 1-9\n- read L1.pdf, pages 1-9\n- read L2.pdf, pages 1-9"
+}
+
+test "a talk is put into few words without a model" {
+    let s = by_hand(chain())
+    assert s.contains("- question 0") && s.contains("- question 2") && s.ends_with("answer 2")
+    assert !by_hand([]).is_empty()
+}
+
+test "the load is what the server counted and a guess for the rest" {
+    let v = chain()
+    v[7].stat = Stat { read: 100, held: 300, read_ms: 1.0, wrote: 50, write_ms: 1.0 }
+    let (a, g) = load_of(v, 1000)
+    assert a == 450 && g > 400 && g < 800
+    assert load_of([turn(true, [.Text("hi")])], 1000).1 > 1000
+    slim(mut v, 900)
+    let n: u64 = 0
+    for t in v { n += weigh(t) }
+    assert n <= 900 && v.len() == 12
+    assert brim(16384, 80, 0) == 13107 && brim(16384, 80, 8000) == 8384 && brim(0, 80, 0) == 0
+}
+
+test "too much from a tool is cut down to what fits" {
+    let v: Vec<Turn> = [turn(true, [.Result { id: "c", tool: "read_pages", pieces: [.Text("[Page 1]"), .Filed { mime: "image/jpeg", name: "a/b.jpg", size: 9, toks: 1000 }, .Text("[Page 2]"), .Filed { mime: "image/jpeg", name: "a/c.jpg", size: 9, toks: 1000 }], bad: false }])]
+    assert !squeeze(mut v, 9000) && squeeze(mut v, 1500)
+    let .Result { pieces, .. } = v[0].bits[0] else { assert false; return }
+    assert pieces.len() == 4 && pieces[1] is .Filed { .. } && pieces[3] is .Text(t) && t.contains("did not fit")
+}

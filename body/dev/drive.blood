@@ -1,0 +1,234 @@
+/// Runs the app without a window, for looking at it: a script of presses and keys in, pictures out.
+namespace atrium.drive
+
+const FILES: [(u8, str); 12] = [(0, "soft-r"), (1, "soft-b"), (2, "soft-x"), (3, "soft-i"), (4, "soft-z"), (5, "book-r"), (6, "book-b"), (7, "book-i"), (8, "book-z"), (9, "mono-r"), (10, "mono-b"), (11, "math")]
+
+/// `s` is what a person would see: only the pieces that were painted ever reach it.
+struct Seat { o: atrium.run.World, s: vein.Surface, now: f64, clip: str, frames: u64, worst: u64, total: u64 }
+
+/// Fonts of this system stand in for those of Windows, left in their files as there.
+fn fonts(mut q: Seat) needs { std.sys.Fs } {
+    for s in q.o.b.u.f.need.clone() {
+        if s.to_u64() >= 20 {
+            // name|style|file, made beforehand from what is installed here.
+            let f = q.o.b.u.f.guests.len()
+            let g = s.to_u64() - std.num.min(s.to_u64(), vein.FACES)
+            let (n, k): (str, u64) = if s.to_u64() >= vein.FACES { if g >= f { continue }; (q.o.b.u.f.guests[g].name.clone(), q.o.b.u.f.guests[g].style.to_u64()) } else { (match (s - 20) / 4 { 0 => "arial", 1 => "times new roman", _ => "courier new" }, (s % 4).to_u64()) }
+            let at = ""
+            for l in std.text.from_utf8_lossy(std.sys.Fs.read("/tmp/fonts.map") ?? []).split("\n") { if l.starts_with("$n|$k|") && at.is_empty() { at = l["$n|$k|".len()..l.len()].clone() } }
+            let d: Vec<u8> = if at.is_empty() { [] } else { std.sys.Fs.read(at) ?? [] }
+            if d.len() > 0 { q.o.font_thin(s, d, at) } else { q.o.font(s, []) }
+            continue
+        }
+        let p = match s { 12 => "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 13 => "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", 14 => "/tmp/emoji.ttf", _ => "" }
+        let d: Vec<u8> = if p.is_empty() { [] } else { std.sys.Fs.read(p) ?? [] }
+        if d.len() > 0 { q.o.font_thin(s, d, p) } else { q.o.font(s, []) }
+    }
+}
+
+fn pump(mut q: Seat, ms: f64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, atrium.disk.Walk } {
+    let end = q.now + ms
+    let guard: u64 = 0
+    let still: u64 = 0
+    loop {
+        guard += 1
+        let t0 = std.perf.now_ns()
+        q.o.step(q.now)
+        let t = std.perf.now_ns() - t0
+        land(mut q)
+        if q.o.painted { q.frames += 1; q.total += t; q.worst = std.num.max(q.worst, t) }
+        let asks = std.mem.replace(mut q.o.b.asks, Vec.new<atrium.app.Fx>())
+        for a in asks {
+            if a.name == "copy" { q.clip = a.args[0].clone() }
+            if a.name == "new-key" { q.o.b.ai.keys.insert(a.args[0].clone(), "testkey"); q.o.b.dirty = true }
+            if a.name == "paste" { atrium.body.hand(mut q.o.b, .Paste(q.clip.clone())) }
+        }
+        fonts(mut q)
+        if q.o.busy || q.o.b.dirty { still += 1; if still > 3000 { say("SPINNING busy ${q.o.busy} want ${q.o.b.u.want} pics ${q.o.b.g.want.len()} dirty ${q.o.b.dirty}\n"); assert still < 3000 }; continue }
+        still = 0
+        let w = atrium.body.patience(q.o.b)
+        if w < 0.0 || q.now + w > end { break }
+        q.now += std.f64.max(w, 1.0)
+        if guard > 100000 { break }
+    }
+    q.now = end
+}
+
+/// Lays the pieces that were just painted on the window, as Windows does.
+fn land(mut q: Seat) {
+    if q.s.w != q.o.w || q.s.h != q.o.h { q.s = vein.Surface { w: q.o.w, h: q.o.h, px: Vec.filled(q.o.w * q.o.h, 0xFF00FF00u32) } }
+    for k in 0..q.o.n {
+        let (x, y, w, h) = (q.o.parts[k].x.to_u64(), q.o.parts[k].y.to_u64(), q.o.parts[k].w, q.o.parts[k].h)
+        for j in 0..h { for i in 0..w { q.s.px[(y + j) * q.s.w + x + i] = q.o.parts[k].px[j * w + i] } }
+    }
+}
+
+/// Paints everything anew and compares: a difference is a piece that should have been painted.
+fn stale(mut q: Seat, what: str) needs { std.sys.Stdio, std.sys.Fs } {
+    let a = q.o.again(vein.Box.new(0, 0, q.o.w.to_i64(), q.o.h.to_i64()))
+    let (n, x0, y0, x1, y1): (u64, u64, u64, u64, u64) = (0, 100000, 100000, 0, 0)
+    let far: i64 = 0
+    if a.px.len() != q.s.px.len() { return }
+    for i in 0..a.px.len() { if a.px[i] != q.s.px[i] { for h in [0u32, 8, 16] { let d = (a.px[i] >> h & 255).to_i64() - (q.s.px[i] >> h & 255).to_i64(); far = std.num.max(far, if d < 0 { -d } else { d }) }; n += 1; let (x, y) = (i % q.s.w, i / q.s.w); x0 = std.num.min(x0, x); y0 = std.num.min(y0, y); x1 = std.num.max(x1, x); y1 = std.num.max(y1, y) } }
+    // One step of rounding is nothing anyone can see.
+    // With a folder to put them in, what was seen and what should have been.
+    if n > 0 && far > 2 && (std.sys.Fs.exists("/tmp/stale") ?? false) { try { shot(q, "/tmp/stale/$x0-$y0-seen.png")?; let b = std.mem.replace(mut q.s, a); shot(q, "/tmp/stale/$x0-$y0-true.png")?; q.s = b } catch { _ => () } }
+    if n > 0 && far > 2 { say("STALE $n pixels by $far in $x0,$y0..$x1,$y1 $what\n") }
+}
+
+fn save(w: u32, h: u32, move v: Vec<u8>, path: str) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } { std.sys.Fs.write(path, image.png_encode(image.Image { w, h, pixels: v })?)? }
+
+fn shot(q: Seat, path: str) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let v: Vec<u8> = Vec.with_capacity(q.o.w * q.o.h * 4)
+    for p in q.s.px { v.push((p >> 16).to_u8()); v.push((p >> 8 & 255).to_u8()); v.push((p & 255).to_u8()); v.push(255u8) }
+    save(q.o.w.to_u32(), q.o.h.to_u32(), v, path)?
+}
+
+fn n(v: Vec<str>, i: u64) -> f32 { (std.num.parse_f64(v.get_cloned(i) ?? "") ?? 0.0).to_f32() }
+
+fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? () }
+
+fn mods(s: str) -> u8 { let m: u8 = 0; if s.contains("c") { m = m | 1 }; if s.contains("s") { m = m | 2 }; if s.contains("a") { m = m | 4 }; m }
+
+fn spot(q: Seat, tip: str) -> Option<(f32, f32)> {
+    let i = q.o.b.u.zones.len()
+    while i > 0 { i -= 1; let z = q.o.b.u.zones[i]; if z.tip == tip { return .Some((z.x + z.w / 2.0, z.y + z.h / 2.0)) } }
+    .None
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Net } fails { std.sys.IoError, std.Malformed, image.Error } {
+    provide { atrium.disk.Plain } {
+        let args = std.os.args()
+        let (root, script, base) = (args[0].clone(), std.sys.Fs.read_text(args[1])?, args[2].clone())
+        // The same moment can be asked for again, to repeat a run.
+        let start = if args.len() > 3 { std.num.parse_f64(args[3])? } else { std.f64.floor(std.sys.Clock.wall().ns.to_f64() / 1000000.0) }
+        say("now ${start.to_u64()}\n")
+        let q = Seat { o: atrium.run.World.new(), s: vein.Surface.new(0, 0), now: start, clip: "", frames: 0, worst: 0, total: 0 }
+        for x in FILES { let _ = q.o.b.u.f.load(x.0, std.sys.Fs.read("fonts/${x.1}.ttf")?) }
+        q.o.b.app.now = q.now
+        atrium.disk.boot(mut q.o.d, mut q.o.b, base, "/tmp", 120)
+        q.o.resize(1280, 800, 1.0)
+        if root != "-" { atrium.disk.open(mut q.o.d, mut q.o.b, root); pump(mut q, 60.0) }
+        // Lines stay open from one stretch to the next, as if the shots in between took no time.
+        let wired = Wired.new()
+        let touch = false
+        let mark = std.perf.now_ns()
+        for line in script.split("\n") {
+            let v: Vec<str> = [p.clone() for p in line.trim().split(" ")]
+            let rest = if line.contains(" ") { line[(std.text.find(line, " ") ?? 0) + 1..line.len()].clone() } else { "" }
+            match v[0].clone() {
+                "" | "#" => continue,
+                "size" => { q.o.resize(n(v, 1).to_u64(), n(v, 2).to_u64(), if v.len() > 3 { n(v, 3) } else { 1.0 }) },
+                "touch" => { touch = v[1] == "1"; q.o.b.app.touch = touch; q.o.b.dirty = true },
+                "click" => { let c = std.num.max(n(v, 3).to_u64(), 1); let m = mods(v.get_cloned(4) ?? ""); if !touch { atrium.body.hand(mut q.o.b, .Move { x: n(v, 1), y: n(v, 2) }) }; atrium.body.hand(mut q.o.b, .Down { x: n(v, 1), y: n(v, 2), btn: 0, clicks: c, touch, mods: m }); pump(mut q, 30.0); atrium.body.hand(mut q.o.b, .Up { x: n(v, 1), y: n(v, 2), mods: m }) },
+                "tap" => { if spot(q, rest) is .Some(p) { atrium.body.hand(mut q.o.b, .Move { x: p.0, y: p.1 }); atrium.body.hand(mut q.o.b, .Down { x: p.0, y: p.1, btn: 0, clicks: 1, touch, mods: 0 }); atrium.body.hand(mut q.o.b, .Up { x: p.0, y: p.1, mods: 0 }) } else { say("no zone with the tip: $rest\n") } },
+                "right" => { atrium.body.hand(mut q.o.b, .Move { x: n(v, 1), y: n(v, 2) }); atrium.body.hand(mut q.o.b, .Down { x: n(v, 1), y: n(v, 2), btn: 2, clicks: 1, touch: false, mods: 0 }) },
+                // Takes something from one place to another, with a pause at the end to look at it.
+                "haul" => {
+                    let (x0, y0, x1, y1) = (n(v, 1), n(v, 2), n(v, 3), n(v, 4))
+                    if !touch { atrium.body.hand(mut q.o.b, .Move { x: x0, y: y0 }) }
+                    atrium.body.hand(mut q.o.b, .Down { x: x0, y: y0, btn: 0, clicks: 1, touch, mods: 0 })
+                    pump(mut q, std.f64.max(n(v, 5).to_f64(), 30.0))
+                    for i in 1..11u64 { let z = i.to_f32() / 10.0; atrium.body.hand(mut q.o.b, .Move { x: x0 + (x1 - x0) * z, y: y0 + (y1 - y0) * z }); pump(mut q, 20.0) }
+                },
+                // What the process holds right now, as the system counts it.
+                "mem" => { let _ = std.mem.trim_heap(); let t = std.sys.Fs.read_text("/proc/self/smaps_rollup") ?? ""; for l in t.split("\n") { if l.starts_with("Private_Dirty") { say("${l.trim()} $rest\n") } }; continue },
+                "flow" => { let g = q.o.b.app.circ.clone(); for i in 0..std.num.min(g.edges.len(), 6) { say("${std.text.fmt_f64_fixed(g.edges[i].u, 3)} ") }; say("\n"); continue },
+                "plan" => { say("${q.o.b.app.plan.text([g.id for g in q.o.b.app.groups])}"); for g in q.o.b.app.groups { say(" | ${g.id}:"); for i in 0..g.tabs.len() { say(" ${if i == g.at { "*" } else { "" }}${match g.tabs[i].at { .File(p) => p.clone(), .Map => "MAP", .Chat(_) => "CHAT", .Blank => "BLANK" }}") } }; say(" | here ${q.o.b.app.active}\n"); continue },
+                "conf" => { atrium.body.send(mut q.o.b, .ConfSet { key: v[1].clone(), val: v.get_cloned(2) ?? "" }, "") },
+                "down" => atrium.body.hand(mut q.o.b, .Down { x: n(v, 1), y: n(v, 2), btn: 0, clicks: 1, touch, mods: 0 }),
+                "move" => atrium.body.hand(mut q.o.b, .Move { x: n(v, 1), y: n(v, 2) }),
+                "up" => atrium.body.hand(mut q.o.b, .Up { x: n(v, 1), y: n(v, 2), mods: 0 }),
+                "wheel" => atrium.body.hand(mut q.o.b, .Wheel { x: n(v, 1), y: n(v, 2), dx: 0.0, dy: n(v, 3), mods: mods(v.get_cloned(4) ?? "") }),
+                "type" => { let i: u64 = 0; while i < rest.len() { let e = atrium.ed.step_from(rest, i, true); atrium.body.hand(mut q.o.b, .Text(rest[i..e].clone())); pump(mut q, 20.0); i = e } },
+                "key" => atrium.body.hand(mut q.o.b, .Key { name: v[1].clone(), mods: mods(v.get_cloned(2) ?? "") }),
+                "do" => atrium.body.send(mut q.o.b, .Do(rest), ""),
+                "goto" => { atrium.body.send(mut q.o.b, .Open { path: rest, how: 0 }, "") },
+                "set" => atrium.body.send(mut q.o.b, .Set { key: v[1].clone(), val: v[2].clone() }, ""),
+                "wait" => { pump(mut q, n(v, 1).to_f64()); continue },
+                // What the folder window does, the moment a person has chosen; "blur" is the window opening.
+                "open" => { atrium.disk.open(mut q.o.d, mut q.o.b, rest); continue },
+                "leave" => { atrium.body.send(mut q.o.b, .Leave, ""); continue },
+                "blur" => { atrium.body.hand(mut q.o.b, .Active(false)); continue },
+                // A file dropped on the window, words from the clipboard, and what a microphone would hear.
+                "bring" => { atrium.disk.bring(mut q.o.d, mut q.o.b, rest, -1.0, -1.0) },
+                "paste" => { let t: str = ""; for _ in 0..std.num.max(n(v, 1).to_u64(), 1) { t.push("Heart failure is a syndrome in which the heart can't pump enough. ") }; atrium.body.hand(mut q.o.b, .Paste(t)) },
+                "noise" => { for i in 0..n(v, 1).to_u64() { let d: Vec<u8> = []; for k in 0..1600u64 { let a = (k * 397 + i * 91) % (400 + (i * 977) % 14000); d.push((a & 255).to_u8()); d.push((a >> 8).to_u8()) }; atrium.ai.sound(mut q.o.b, d, ""); pump(mut q, 100.0) } },
+                "look" => { pump(mut q, 10.0); atrium.disk.look(mut q.o.d, mut q.o.b) },
+                // Runs with the clock on the wall and the network, for so many milliseconds or until nobody is busy.
+                "live" => {
+                    let end = std.perf.now_ns() + n(v, 1).to_u64() * 1000000
+                    let from = std.perf.now_ns()
+                    let t0 = q.now
+                    let calm: u64 = 0
+                    q.o.b.ai.ears = ""
+                    while std.perf.now_ns() < end {
+                        q.now = t0 + (std.perf.now_ns() - from).to_f64() / 1000000.0
+                        wired.turn(mut q.o.b)
+                        q.o.step(q.now)
+                        land(mut q)
+                        for a in std.mem.replace(mut q.o.b.asks, Vec.new<atrium.app.Fx>()) { if a.name == "copy" { q.clip = a.args[0].clone() }; if a.name == "new-key" { q.o.b.ai.keys.insert(a.args[0].clone(), "testkey") } }
+                        fonts(mut q)
+                        let idle = !q.o.busy && q.o.b.wire.wants.len() == 0
+                        for c in q.o.b.ai.chats { if !(c.busy is .No) { idle = false } }
+                        if v.len() > 2 && idle { calm += 1; if calm > 40 { break } } else { calm = 0 }
+                        if idle || !q.o.busy { std.sys.Clock.sleep(std.time.millis(4)) }
+                    }
+                    continue
+                },
+                "key-of" => { q.o.b.ai.keys.insert(v[1].clone(), v[2].clone()); continue },
+                "vitals" => atrium.body.send(mut q.o.b, .Vitals(v[1].clone()), ""),
+                // The same for the talk that is open: `chat pin-file Path to a.pdf#3`.
+                "chat" => {
+                    let c = v[1].clone()
+                    let r = if v.len() > 2 { rest[c.len() + 1..rest.len()].clone() } else { "" }
+                    let id = if q.o.b.ai.chats.len() > 0 { q.o.b.ai.chats[q.o.b.ai.chats.len() - 1].id.clone() } else { "" }
+                    atrium.body.send(mut q.o.b, .Ai { cmd: c.clone(), arg: if c == "pin-file" { r.clone() } else if r.is_empty() { id } else { "$id|$r" } }, "600,500")
+                },
+                "ai" => atrium.body.send(mut q.o.b, .Ai { cmd: v[1].clone(), arg: v.get_cloned(2) ?? "" }, if v.len() > 3 { rest[v[1].len() + v[2].len() + 2..rest.len()].clone() } else { "" }),
+                // One tool with the arguments in a file, and what it answers.
+                "tool" => {
+                    let a = atrium.mcp.read(std.sys.Fs.read(v[2]) catch { std.sys.IoError { .. } => Vec.new<u8>() }) ?? std.json.Value.Null
+                    let j = atrium.tools.begin(mut q.o.d, mut q.o.b, 1, v[1], a, "")
+                    let t0 = std.perf.now_ns()
+                    let n: u64 = 0
+                    while !j.done && j.fetch == 0 && n < 200 { atrium.tools.step(mut q.o.d, mut q.o.b, mut j); n += 1; if q.o.b.u.f.need.len() > 0 { fonts(mut q) }; pump(mut q, 16.0) }
+                    say("${v[1]}: ${if j.bad { "refused" } else { "ok" }} after $n steps, ${(std.perf.now_ns() - t0) / 1000000} ms\n")
+                    for p in j.out { if p is .Text(s) { say("  $s\n") } }
+                    continue
+                },
+                // What an open document and the wall of pictures hold.
+                "holds" => {
+                    say("wall ${q.o.b.g.bytes / 1024} kB in ${q.o.b.g.kept.len()}, glyphs ${q.o.b.u.f.ink.len() / 1024} kB, window ${[(r * 4 / 1024) for r in q.o.room]} kB\n")
+                    for x in q.o.b.films { if x.book.len() > 0 { say("  ${x.path}: plates ${x.plates.len()}, ${x.book[0].holds()}\n") } }
+                    continue
+                },
+                "clip" => { say("clip [${q.clip.replace("\n", "/")}] $rest\n"); q.clip = ""; continue },
+                "time" => { let t = std.perf.now_ns(); say("${(t - mark) / 1000000} ms $rest\n"); mark = std.perf.now_ns(); continue },
+                "stat" => { say("frames ${q.frames}, mean ${q.total / std.num.max(q.frames, 1) / 1000} us, worst ${q.worst / 1000} us, cmds ${q.o.b.u.l.cmds.len()}, notes ${q.o.b.app.ix.files.len()}\n"); q.frames = 0; q.total = 0; q.worst = 0; continue },
+                "text" => { if atrium.body.ed_here(mut q.o.b) is .Some(i) { say("[${q.o.b.eds[i].a},${q.o.b.eds[i].b}] ${std.json.encode(q.o.b.eds[i].text)}\n") }; continue },
+                "print" => {
+                    // The sheets a printer would get, as pictures.
+                    let at: f32 = 0.0
+                    for k in 0..20u64 {
+                        let r = q.o.sheet(rest, 1240, 1754, 150.0 / 96.0, at)
+                        for _ in 0..4u8 { if q.o.b.u.f.need.len() > 0 { fonts(mut q); r = q.o.sheet(rest, 1240, 1754, 150.0 / 96.0, at) } }
+                        if r.0.len() == 0 { break }
+                        let v: Vec<u8> = Vec.with_capacity(r.0.len() * 4)
+                        for p in r.0 { v.push((p >> 16 & 255).to_u8()); v.push((p >> 8 & 255).to_u8()); v.push((p & 255).to_u8()); v.push(255u8) }
+                        save(1240, 1754, v, "$base/sheet$k.png") catch { _ => { say("no $base/sheet$k.png\n"); break } }
+                        at = r.1
+                        if at < 0.0 { break }
+                    }
+                    continue
+                },
+                "monkey" => { monkey(mut q, mut wired, n(v, 1).to_u64(), n(v, 2).to_u64(), true); continue },
+                "shot" => { pump(mut q, 40.0); stale(mut q, v[1]); shot(q, v[1]) catch { _ => say("no ${v[1]}\n") }; continue },
+                _ => say("unknown: $line\n"),
+            }
+            pump(mut q, 40.0)
+        }
+        wired.over()
+    }
+    0
+}

@@ -1,0 +1,670 @@
+/// One TrueType font, read straight from its bytes: outlines, widths, the character map, and the
+/// OpenType tables that join Arabic letters, set ligatures, place marks and kern.
+namespace vein
+
+pub struct Face {
+    /// For a large font of the system: the file it stays in, where its outlines lie there, and those
+    /// that were fetched so far. Everything else is in `data`.
+    home: str = ""
+    away: u64 = 0
+    bits: Map<u64, Vec<u8>> = Map.new()
+    data: Vec<u8>
+    base: u64
+    upem: f32
+    ascent: f32
+    descent: f32
+    glyphs: u64
+    metrics: u64
+    long_loca: bool
+    loca: u64
+    glyf: u64
+    glyf_len: u64
+    hmtx: u64
+    cmap: u64
+    cmap_kind: u16
+    gsub: u64
+    gpos: u64
+    colr: u64
+    cpal: u64
+    /// Lookup lists per feature, gathered once.
+    subst: Vec<Feature>
+    place: Vec<Feature>
+}
+
+pub struct Feature { tag: u32, script: u32, lookups: Vec<u64> }
+
+pub fn u16_at(d: [u8], i: u64) -> u64 { if i + 2 > d.len() { 0 } else { d[i].to_u64() * 256 + d[i + 1].to_u64() } }
+pub fn i16_at(d: [u8], i: u64) -> i64 { let v = u16_at(d, i).to_i64(); if v >= 32768 { v - 65536 } else { v } }
+pub fn u32_at(d: [u8], i: u64) -> u64 { u16_at(d, i) * 65536 + u16_at(d, i + 2) }
+
+pub fn tag(a: [u8]) -> u32 { u32_at(a, 0).to_u32() }
+
+priv fn table(d: [u8], base: u64, t: [u8]) -> (u64, u64) {
+    let n = u16_at(d, base + 4)
+    for i in 0..n {
+        let r = base + 12 + i * 16
+        if u32_at(d, r) == u32_at(t, 0) { return (u32_at(d, r + 8), u32_at(d, r + 12)) }
+    }
+    (0, 0)
+}
+
+/// `.None` when the bytes are not a TrueType font with outlines. `index` picks from a collection.
+pub fn Face.read(move data: Vec<u8>, index: u64) -> Option<Face> {
+    let .Some(f0) = Face.bare(move data, index) else { return .None }
+    let f = f0
+    if f.cmap == 0 || f.hmtx == 0 { return .None }
+    f.subst = features(f.data, f.gsub)
+    f.place = features(f.data, f.gpos)
+    .Some(f)
+}
+
+/// The same for fonts cut down to their outlines, as documents carry them: no character map needed, and
+/// the tables that join letters are left unread.
+pub fn Face.bare(move data: Vec<u8>, index: u64) -> Option<Face> {
+    let d: [u8] = data
+    if d.len() < 12 { return .None }
+    let base: u64 = if u32_at(d, 0) == 0x74746366 { u32_at(d, 12 + 4 * index) } else { 0 }
+    let (head, hl) = table(d, base, b"head")
+    let (maxp, _) = table(d, base, b"maxp")
+    let (hhea, _) = table(d, base, b"hhea")
+    let (hmtx, _) = table(d, base, b"hmtx")
+    let (loca, _) = table(d, base, b"loca")
+    let (glyf, glyf_len) = table(d, base, b"glyf")
+    let (cm, _) = table(d, base, b"cmap")
+    if hl == 0 || maxp == 0 || glyf == 0 || loca == 0 { return .None }
+    let best: u64 = 0
+    let kind: u16 = 0
+    let maps = if cm == 0 { 0 } else { u16_at(d, cm + 2) }
+    for i in 0..maps {
+        let r = cm + 4 + i * 8
+        let sub = cm + u32_at(d, r + 4)
+        let f = u16_at(d, sub).to_u16()
+        let plat = u16_at(d, r)
+        if (f == 12 && kind != 12) || (f == 4 && kind == 0 && (plat == 3 || plat == 0)) { best = sub; kind = f }
+    }
+    let (gsub, _) = table(d, base, b"GSUB")
+    let (gpos, _) = table(d, base, b"GPOS")
+    let (colr, _) = table(d, base, b"COLR")
+    let (cpal, _) = table(d, base, b"CPAL")
+    let f = Face {
+        base, upem: std.num.max(u16_at(d, head + 18), 1).to_f32(), ascent: if hhea == 0 { 0.0 } else { i16_at(d, hhea + 4).to_f32() }, descent: if hhea == 0 { 0.0 } else { i16_at(d, hhea + 6).to_f32() },
+        glyphs: u16_at(d, maxp + 4), metrics: if hhea == 0 { 1 } else { std.num.max(u16_at(d, hhea + 34), 1) }, long_loca: u16_at(d, head + 50) == 1,
+        loca, glyf, glyf_len, hmtx, cmap: best, cmap_kind: kind, gsub, gpos, colr, cpal, subst: [], place: [], data: [],
+    }
+    f.data = data
+    .Some(f)
+}
+
+priv fn features(d: [u8], t: u64) -> Vec<Feature> {
+    let out: Vec<Feature> = []
+    if t == 0 { return out }
+    let sl = t + u16_at(d, t + 4)
+    let fl = t + u16_at(d, t + 6)
+    for i in 0..u16_at(d, sl) {
+        let st = u32_at(d, sl + 2 + i * 6).to_u32()
+        let sc = sl + u16_at(d, sl + 6 + i * 6)
+        let ls = u16_at(d, sc)
+        // The default language system; the first named one when there is none.
+        let lang = if ls > 0 { sc + ls } else if u16_at(d, sc + 2) > 0 { sc + u16_at(d, sc + 8) } else { continue }
+        for k in 0..u16_at(d, lang + 4) {
+            let fi = u16_at(d, lang + 6 + 2 * k)
+            let ft = u32_at(d, fl + 2 + fi * 6).to_u32()
+            let fo = fl + u16_at(d, fl + 6 + fi * 6)
+            let lookups: Vec<u64> = []
+            for m in 0..u16_at(d, fo + 2) { lookups.push(u16_at(d, fo + 4 + 2 * m)) }
+            out.push(Feature { tag: ft, script: st, lookups })
+        }
+    }
+    out
+}
+
+pub fn Face.gid(f: Face, c: u32) -> u64 {
+    let d: [u8] = f.data
+    let t = f.cmap
+    if f.cmap_kind == 12 {
+        let lo: u64 = 0
+        let hi = u32_at(d, t + 12)
+        while lo < hi {
+            let m = (lo + hi) / 2
+            let g = t + 16 + m * 12
+            if c.to_u64() < u32_at(d, g) { hi = m } else if c.to_u64() > u32_at(d, g + 4) { lo = m + 1 } else { return u32_at(d, g + 8) + c.to_u64() - u32_at(d, g) }
+        }
+        return 0
+    }
+    if c > 0xFFFF { return 0 }
+    let x = c.to_u64()
+    let sc = u16_at(d, t + 6)
+    let lo: u64 = 0
+    let hi = sc / 2
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if u16_at(d, t + 14 + 2 * m) < x { lo = m + 1 } else { hi = m }
+    }
+    if lo * 2 >= sc { return 0 }
+    let start = u16_at(d, t + 16 + sc + 2 * lo)
+    if x < start { return 0 }
+    let delta = u16_at(d, t + 16 + 2 * sc + 2 * lo)
+    let ra = t + 16 + 3 * sc + 2 * lo
+    let ro = u16_at(d, ra)
+    if ro == 0 { return (x + delta) % 65536 }
+    let g = u16_at(d, ra + ro + 2 * (x - start))
+    if g == 0 { 0 } else { (g + delta) % 65536 }
+}
+
+pub fn Face.advance(f: Face, g: u64) -> f32 {
+    let i = std.num.min(g, f.metrics - 1)
+    u16_at(f.data, f.hmtx + 4 * i).to_f32()
+}
+
+priv fn Face.where_is(f: Face, g: u64) -> (u64, u64) {
+    if g >= f.glyphs { return (0, 0) }
+    let d: [u8] = f.data
+    if f.long_loca { (u32_at(d, f.loca + 4 * g), u32_at(d, f.loca + 4 * g + 4)) } else { (u16_at(d, f.loca + 2 * g) * 2, u16_at(d, f.loca + 2 * g + 2) * 2) }
+}
+
+/// The bytes of a glyph as the font has them, for a document that carries its letters along. Empty
+/// for one without an outline, and for one that has not been fetched.
+pub fn Face.raw(f: Face, g: u64) -> Vec<u8> {
+    let (a, b) = f.where_is(g)
+    if b <= a || b > f.glyf_len { return [] }
+    if f.away > 0 { return if f.bits.get_cloned(g) is .Some(v) { v } else { [] } }
+    std.slice.to_vec(f.data[f.glyf + a..f.glyf + b])
+}
+
+/// Appends a glyph's outline: `k` font units to pixels, `ox, oy` its origin, y down.
+pub fn Face.outline(f: Face, g: u64, k: f32, ox: f32, oy: f32, mut out: Path) { glyph(f, g, [k, 0.0, 0.0, -k, ox, oy], 0, mut out) }
+
+/// The same through any matrix, for pages that turn and slant their letters.
+pub fn Face.outline_in(f: Face, g: u64, m: [f32; 6], mut out: Path) { glyph(f, g, m, 0, mut out) }
+
+/// Where a table of the font file lies: offset and length.
+pub fn Face.find(f: Face, tag: [u8]) -> (u64, u64) { table(f.data, f.base, tag) }
+
+priv fn glyph(f: Face, g: u64, m: [f32; 6], depth: u64, mut out: Path) {
+    let (a, b) = f.where_is(g)
+    if b <= a || depth > 6 || b > f.glyf_len { return }
+    if f.away > 0 { if f.bits.get_view(g) is .Some(v) { trace(f, v.view_of(), 0, m, depth, mut out) } } else { trace(f, f.data, f.glyf + a, m, depth, mut out) }
+}
+
+/// The glyphs still to be fetched before `g` can be drawn, its parts included.
+pub fn Face.lacks(f: Face, g: u64, depth: u64, mut out: Vec<u64>) {
+    if f.away == 0 || depth > 6 { return }
+    let (a, b) = f.where_is(g)
+    if b <= a || b > f.glyf_len || b - a > 1000000 { return }
+    if f.bits.get_view(g) is .Some(v) {
+        let d: [u8] = v.view_of()
+        if i16_at(d, 0) >= 0 { return }
+        let q: u64 = 10
+        for _ in 0..200u64 {
+            let flags = u16_at(d, q)
+            f.lacks(u16_at(d, q + 2), depth + 1, mut out)
+            q += 4 + (if flags & 1 != 0 { 4 } else { 2 }) + (if flags & 8 != 0 { 2 } else if flags & 0x40 != 0 { 4 } else if flags & 0x80 != 0 { 8 } else { 0 })
+            if flags & 0x20 == 0 { return }
+        }
+        return
+    }
+    if !out.contains(g) { out.push(g) }
+}
+
+/// How far lines set in this font reach above and below their baseline, and what is left between two
+/// of them, in ems, the way Windows works it out.
+pub fn Face.reach(f: Face) -> (f32, f32, f32) {
+    let d: [u8] = f.data
+    let (up, down) = (f.ascent / f.upem, -f.descent / f.upem)
+    let (hh, hl) = table(d, f.base, b"hhea")
+    let gap = if hl == 0 { 0.0 } else { i16_at(d, hh + 8).to_f32() / f.upem }
+    let (os, ol) = table(d, f.base, b"OS/2")
+    if ol < 78 { return (up, down, std.f32.max(gap, 0.0)) }
+    let (a, b) = (u16_at(d, os + 74).to_f32() / f.upem, u16_at(d, os + 76).to_f32() / f.upem)
+    if a + b < 0.2 || a + b > 4.0 { return (up, down, std.f32.max(gap, 0.0)) }
+    (a, b, std.f32.max(gap - (a + b - up - down), 0.0))
+}
+
+/// Whether this is a font of signs, whose characters sit at F000 and up.
+pub fn Face.signs(f: Face) -> bool { f.gid(0x41) == 0 && (f.gid(0xF041) != 0 || f.gid(0xF0A7) != 0) }
+
+/// Where the outline of `g` lies in the font's own file.
+pub fn Face.spot(f: Face, g: u64) -> (u64, u64) { let (a, b) = f.where_is(g); if b <= a || b > f.glyf_len { (0, 0) } else { (f.away + a, b - a) } }
+
+const KEPT: [str; 11] = ["cmap", "head", "hhea", "hmtx", "loca", "maxp", "OS/2", "GSUB", "GPOS", "COLR", "CPAL"]
+
+/// A font without its outlines, which stay in the file `home`: most of them are never drawn, and
+/// they are most of its size.
+pub fn Face.thin(data: [u8], home: str) -> Option<Face> {
+    if data.len() < 12 { return .None }
+    let base: u64 = if u32_at(data, 0) == 0x74746366 { u32_at(data, 12) } else { 0 }
+    let (glyf, len) = table(data, base, b"glyf")
+    if glyf == 0 { return .None }
+    let head: Vec<u8> = []
+    let body: Vec<u8> = []
+    let from = 12 + 16 * (KEPT.len() + 1)
+    put32(mut head, 0x00010000)
+    put16(mut head, KEPT.len() + 1)
+    for _ in 0..3u64 { put16(mut head, 0) }
+    for t in KEPT {
+        let (a, n) = table(data, base, t)
+        for c in std.bytes.of_str(t) { head.push(c) }
+        put32(mut head, 0)
+        if a == 0 || a + n > data.len() { put32(mut head, 0); put32(mut head, 0); continue }
+        put32(mut head, from + body.len())
+        if t == "COLR" {
+            // The flat layers only; newer fonts carry a second, far larger description.
+            let (bn, ba, la, ln) = (u16_at(data, a + 2), a + u32_at(data, a + 4), a + u32_at(data, a + 8), u16_at(data, a + 12))
+            if ba + 6 * bn > data.len() || la + 4 * ln > data.len() { put32(mut head, 0); continue }
+            put32(mut head, 14 + 6 * bn + 4 * ln)
+            put16(mut body, 0)
+            put16(mut body, bn)
+            put32(mut body, 14)
+            put32(mut body, 14 + 6 * bn)
+            put16(mut body, ln)
+            for i in 0..6 * bn { body.push(data[ba + i]) }
+            for i in 0..4 * ln { body.push(data[la + i]) }
+        } else {
+            put32(mut head, n)
+            for i in 0..n { body.push(data[a + i]) }
+        }
+        while body.len() % 4 != 0 { body.push(0u8) }
+    }
+    for c in b"glyf" { head.push(c) }
+    put32(mut head, 0)
+    put32(mut head, 12)
+    put32(mut head, len)
+    let all: Vec<u8> = Vec.with_capacity(head.len() + body.len())
+    for x in head { all.push(x) }
+    for x in body { all.push(x) }
+    let .Some(f0) = Face.read(all, 0) else { return .None }
+    let f = f0
+    f.away = glyf
+    f.home = home.clone()
+    .Some(f)
+}
+
+priv fn put16(mut o: Vec<u8>, v: u64) { o.push((v >> 8 & 255).to_u8()); o.push((v & 255).to_u8()) }
+priv fn put32(mut o: Vec<u8>, v: u64) { put16(mut o, v >> 16); put16(mut o, v & 0xFFFF) }
+
+priv fn trace(f: Face, d: [u8], p: u64, m: [f32; 6], depth: u64, mut out: Path) {
+    let nc = i16_at(d, p)
+    let q = p + 10
+    if nc < 0 {
+        loop {
+            let flags = u16_at(d, q)
+            let sub = u16_at(d, q + 2)
+            q += 4
+            let (dx, dy): (f32, f32) = (0.0, 0.0)
+            if flags & 1 != 0 { dx = i16_at(d, q).to_f32(); dy = i16_at(d, q + 2).to_f32(); q += 4 } else {
+                dx = i8_at(d, q).to_f32()
+                dy = i8_at(d, q + 1).to_f32()
+                q += 2
+            }
+            if flags & 2 == 0 { dx = 0.0; dy = 0.0 }
+            let (xx, xy, yx, yy): (f32, f32, f32, f32) = (1.0, 0.0, 0.0, 1.0)
+            if flags & 8 != 0 { xx = f2(d, q); yy = xx; q += 2 } else if flags & 0x40 != 0 { xx = f2(d, q); yy = f2(d, q + 2); q += 4 } else if flags & 0x80 != 0 { xx = f2(d, q); xy = f2(d, q + 2); yx = f2(d, q + 4); yy = f2(d, q + 6); q += 8 }
+            let t: [f32; 6] = [
+                m[0] * xx + m[2] * xy, m[1] * xx + m[3] * xy, m[0] * yx + m[2] * yy, m[1] * yx + m[3] * yy,
+                m[0] * dx + m[2] * dy + m[4], m[1] * dx + m[3] * dy + m[5],
+            ]
+            glyph(f, sub, t, depth + 1, mut out)
+            if flags & 0x20 == 0 { break }
+        }
+        return
+    }
+    if nc == 0 { return }
+    let n = u16_at(d, q + 2 * (nc.to_u64() - 1)) + 1
+    let ends = q
+    q += 2 * nc.to_u64()
+    q += 2 + u16_at(d, q)
+    let flags: Vec<u8> = Vec.with_capacity(n)
+    while flags.len() < n {
+        if q >= d.len() { return }
+        let fl = d[q]
+        q += 1
+        flags.push(fl)
+        if fl & 8 != 0 {
+            if q >= d.len() { return }
+            let r = d[q]
+            q += 1
+            for _ in 0..r { if flags.len() < n { flags.push(fl) } }
+        }
+    }
+    let xs: Vec<f32> = Vec.with_capacity(n)
+    let ys: Vec<f32> = Vec.with_capacity(n)
+    let x: i64 = 0
+    for i in 0..n {
+        let fl = flags[i]
+        if fl & 2 != 0 { let v = byte(d, q); q += 1; x += if fl & 16 != 0 { v } else { -v } } else if fl & 16 == 0 { x += i16_at(d, q); q += 2 }
+        xs.push(x.to_f32())
+    }
+    let y: i64 = 0
+    for i in 0..n {
+        let fl = flags[i]
+        if fl & 4 != 0 { let v = byte(d, q); q += 1; y += if fl & 32 != 0 { v } else { -v } } else if fl & 32 == 0 { y += i16_at(d, q); q += 2 }
+        ys.push(y.to_f32())
+    }
+    for i in 0..n {
+        let (px, py) = (xs[i], ys[i])
+        xs[i] = m[0] * px + m[2] * py + m[4]
+        ys[i] = m[1] * px + m[3] * py + m[5]
+    }
+    let from: u64 = 0
+    for c in 0..nc.to_u64() {
+        let e = std.num.min(u16_at(d, ends + 2 * c) + 1, n)
+        if e > from + 1 { contour(xs, ys, flags, from, e, mut out) }
+        from = e
+    }
+}
+
+priv fn byte(d: [u8], i: u64) -> i64 { if i < d.len() { d[i].to_i64() } else { 0 } }
+priv fn i8_at(d: [u8], i: u64) -> i64 { let v = byte(d, i); if v >= 128 { v - 256 } else { v } }
+priv fn f2(d: [u8], i: u64) -> f32 { i16_at(d, i).to_f32() / 16384.0 }
+
+priv fn contour(xs: Vec<f32>, ys: Vec<f32>, fl: Vec<u8>, a: u64, b: u64, mut out: Path) {
+    let n = b - a
+    let s: u64 = 0
+    while s < n && fl[a + s] & 1 == 0 { s += 1 }
+    let (px, py): (f32, f32) = (0.0, 0.0)
+    if s == n {
+        // Every point is a control point: start halfway between two.
+        px = (xs[a] + xs[b - 1]) / 2.0
+        py = (ys[a] + ys[b - 1]) / 2.0
+        s = 0
+    } else {
+        px = xs[a + s]
+        py = ys[a + s]
+        s += 1
+    }
+    let (sx, sy) = (px, py)
+    out.point(px, py)
+    let ctl = false
+    let (cx, cy): (f32, f32) = (0.0, 0.0)
+    for k in 0..n {
+        let i = a + (s + k) % n
+        let (x, y) = (xs[i], ys[i])
+        if fl[i] & 1 != 0 {
+            if ctl { quad_to(mut out, px, py, cx, cy, x, y) } else { out.point(x, y) }
+            px = x
+            py = y
+            ctl = false
+        } else {
+            if ctl {
+                let mx = (cx + x) / 2.0
+                let my = (cy + y) / 2.0
+                quad_to(mut out, px, py, cx, cy, mx, my)
+                px = mx
+                py = my
+            }
+            cx = x
+            cy = y
+            ctl = true
+        }
+    }
+    if ctl { quad_to(mut out, px, py, cx, cy, sx, sy) }
+    out.end(true)
+}
+
+priv fn quad_to(mut p: Path, ax: f32, ay: f32, cx: f32, cy: f32, bx: f32, by: f32) {
+    let ddx = ax - 2.0 * cx + bx
+    let ddy = ay - 2.0 * cy + by
+    let n = vein.within32(std.f32.ceil(std.f32.sqrt(std.f32.sqrt(ddx * ddx + ddy * ddy) * 2.0)), 1.0, 20.0).to_u64()
+    for i in 1..n + 1 {
+        let t = i.to_f32() / n.to_f32()
+        let u = 1.0 - t
+        p.point(u * u * ax + 2.0 * u * t * cx + t * t * bx, u * u * ay + 2.0 * u * t * cy + t * t * by)
+    }
+}
+
+// ── OpenType layout ─────────────────────────────────────────────────────────────────────────
+
+@derive(Copy)
+pub struct Glyph { gid: u64, at: u64, adv: f32, dx: f32, dy: f32, form: u8, mark: bool }
+
+/// Position of `g` in a coverage table, or -1.
+pub fn cover(d: [u8], t: u64, g: u64) -> i64 {
+    let n = u16_at(d, t + 2)
+    let lo: u64 = 0
+    let hi = n
+    if u16_at(d, t) == 1 {
+        while lo < hi {
+            let m = (lo + hi) / 2
+            let v = u16_at(d, t + 4 + 2 * m)
+            if v == g { return m.to_i64() }
+            if v < g { lo = m + 1 } else { hi = m }
+        }
+        return -1
+    }
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let r = t + 4 + 6 * m
+        if g < u16_at(d, r) { hi = m } else if g > u16_at(d, r + 2) { lo = m + 1 } else { return (u16_at(d, r + 4) + g - u16_at(d, r)).to_i64() }
+    }
+    -1
+}
+
+priv fn class(d: [u8], t: u64, g: u64) -> u64 {
+    if u16_at(d, t) == 1 {
+        let s = u16_at(d, t + 2)
+        if g < s || g >= s + u16_at(d, t + 4) { return 0 }
+        return u16_at(d, t + 6 + 2 * (g - s))
+    }
+    let lo: u64 = 0
+    let hi = u16_at(d, t + 2)
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let r = t + 4 + 6 * m
+        if g < u16_at(d, r) { hi = m } else if g > u16_at(d, r + 2) { lo = m + 1 } else { return u16_at(d, r + 4) }
+    }
+    0
+}
+
+/// The real subtable: extension lookups point somewhere else.
+priv fn sub_at(d: [u8], lk: u64, i: u64) -> (u64, u64) {
+    let kind = u16_at(d, lk)
+    let s = lk + u16_at(d, lk + 6 + 2 * i)
+    if kind == 7 || kind == 9 { return (u16_at(d, s + 2), s + u32_at(d, s + 4)) }
+    (kind, s)
+}
+
+/// Joining forms: which substitution a letter wants.
+pub const ISOL: u8 = 0
+pub const INIT: u8 = 1
+pub const MEDI: u8 = 2
+pub const FINA: u8 = 3
+
+pub fn Face.substitute(f: Face, ft: u32, form: u8, mut run: Vec<Glyph>) {
+    if f.gsub == 0 { return }
+    let d: [u8] = f.data
+    let list = f.gsub + u16_at(d, f.gsub + 8)
+    let done: Vec<u64> = []
+    for x in f.subst {
+        if x.tag != ft { continue }
+        for l in x.lookups {
+            if done.contains(l) { continue }
+            done.push(l)
+            let lk = list + u16_at(d, list + 2 + 2 * l)
+            let i: u64 = 0
+            while i < run.len() {
+                if form == 0 || run[i].form == form { lookup(d, lk, mut run, i) }
+                i += 1
+            }
+        }
+    }
+}
+
+priv fn lookup(d: [u8], lk: u64, mut run: Vec<Glyph>, i: u64) {
+    for s in 0..u16_at(d, lk + 4) {
+        let (kind, t) = sub_at(d, lk, s)
+        let c = cover(d, t + u16_at(d, t + 2), run[i].gid)
+        if c < 0 { continue }
+        if kind == 1 {
+            run[i].gid = if u16_at(d, t) == 1 { (run[i].gid + u16_at(d, t + 4)) % 65536 } else { u16_at(d, t + 6 + 2 * c.to_u64()) }
+            return
+        }
+        if kind == 4 {
+            let set = t + u16_at(d, t + 6 + 2 * c.to_u64())
+            for k in 0..u16_at(d, set) {
+                let lg = set + u16_at(d, set + 2 + 2 * k)
+                let n = u16_at(d, lg + 2)
+                let j = i
+                let hit = true
+                let used: Vec<u64> = []
+                for m in 0..n - 1 {
+                    j += 1
+                    // Marks between the letters stay, attached to the ligature.
+                    while j < run.len() && run[j].mark { j += 1 }
+                    if j >= run.len() || run[j].gid != u16_at(d, lg + 4 + 2 * m) { hit = false; break }
+                    used.push(j)
+                }
+                if !hit { continue }
+                run[i].gid = u16_at(d, lg)
+                while used.len() > 0 {
+                    let u = used[used.len() - 1]
+                    used.truncate(used.len() - 1)
+                    let _ = run.remove(u) catch { NotFound { .. } => return }
+                }
+                return
+            }
+        }
+    }
+}
+
+/// Kerning and mark placement, in font units.
+pub fn Face.position(f: Face, script: u32, mut run: Vec<Glyph>) {
+    if f.gpos == 0 { return }
+    let d: [u8] = f.data
+    let list = f.gpos + u16_at(d, f.gpos + 8)
+    let done: Vec<u64> = []
+    let named = f.place.find_index({ x => x.script == script }) is .Some(_)
+    let dflt = tag(b"DFLT")
+    for x in f.place {
+        if x.script != (if named { script } else { dflt }) { continue }
+        let kern = x.tag == tag(b"kern")
+        let mark = x.tag == tag(b"mark") || x.tag == tag(b"mkmk")
+        if !kern && !mark { continue }
+        for l in x.lookups {
+            if done.contains(l) { continue }
+            done.push(l)
+            let lk = list + u16_at(d, list + 2 + 2 * l)
+            for i in 0..run.len() { if kern { kern_pair(d, lk, mut run, i) } else if run[i].mark { attach(d, lk, mut run, i) } }
+        }
+    }
+}
+
+priv fn kern_pair(d: [u8], lk: u64, mut run: Vec<Glyph>, i: u64) {
+    if i + 1 >= run.len() { return }
+    for s in 0..u16_at(d, lk + 4) {
+        let (kind, t) = sub_at(d, lk, s)
+        if kind != 2 { continue }
+        let c = cover(d, t + u16_at(d, t + 2), run[i].gid)
+        if c < 0 { continue }
+        let v1 = u16_at(d, t + 4)
+        let v2 = u16_at(d, t + 6)
+        let n1 = bits(v1)
+        let n2 = bits(v2)
+        let skip = bits(v1 & 3)
+        if u16_at(d, t) == 1 {
+            let ps = t + u16_at(d, t + 10 + 2 * c.to_u64())
+            let size = 2 + 2 * (n1 + n2)
+            let lo: u64 = 0
+            let hi = u16_at(d, ps)
+            while lo < hi {
+                let m = (lo + hi) / 2
+                let r = ps + 2 + m * size
+                let g = u16_at(d, r)
+                if g == run[i + 1].gid {
+                    if v1 & 4 != 0 { run[i].adv += i16_at(d, r + 2 + 2 * skip).to_f32() }
+                    return
+                }
+                if g < run[i + 1].gid { lo = m + 1 } else { hi = m }
+            }
+        } else {
+            let c1 = class(d, t + u16_at(d, t + 8), run[i].gid)
+            let c2 = class(d, t + u16_at(d, t + 10), run[i + 1].gid)
+            let n = u16_at(d, t + 14)
+            if c1 >= u16_at(d, t + 12) || c2 >= n { continue }
+            let r = t + 16 + (c1 * n + c2) * 2 * (n1 + n2)
+            if v1 & 4 != 0 { run[i].adv += i16_at(d, r + 2 * skip).to_f32() }
+            return
+        }
+    }
+}
+
+priv fn bits(v0: u64) -> u64 {
+    let v = v0
+    let n: u64 = 0
+    while v != 0 { n += v & 1; v = v >> 1 }
+    n
+}
+
+/// Mark to base (4), to ligature (5, its last part) or to another mark (6).
+priv fn attach(d: [u8], lk: u64, mut run: Vec<Glyph>, i: u64) {
+    if i == 0 { return }
+    for s in 0..u16_at(d, lk + 4) {
+        let (kind, t) = sub_at(d, lk, s)
+        if kind != 4 && kind != 5 && kind != 6 { continue }
+        let c = cover(d, t + u16_at(d, t + 2), run[i].gid)
+        if c < 0 { continue }
+        let j = i - 1
+        if kind != 6 { while j > 0 && run[j].mark { j -= 1 } }
+        let b = cover(d, t + u16_at(d, t + 4), run[j].gid)
+        if b < 0 { continue }
+        let nc = u16_at(d, t + 6)
+        let ma = t + u16_at(d, t + 8)
+        let ba = t + u16_at(d, t + 10)
+        let mr = ma + 2 + 4 * c.to_u64()
+        let cl = u16_at(d, mr)
+        let m = ma + u16_at(d, mr + 2)
+        let a: u64 = 0
+        if kind == 5 {
+            let lig = ba + u16_at(d, ba + 2 + 2 * b.to_u64())
+            let parts = u16_at(d, lig)
+            let o = u16_at(d, lig + 2 + 2 * ((parts - 1) * nc + cl))
+            if o == 0 { continue }
+            a = lig + o
+        } else {
+            let o = u16_at(d, ba + 2 + 2 * (b.to_u64() * nc + cl))
+            if o == 0 { continue }
+            a = ba + o
+        }
+        run[i].dx = run[j].dx + (i16_at(d, a + 2) - i16_at(d, m + 2)).to_f32()
+        run[i].dy = run[j].dy + (i16_at(d, a + 4) - i16_at(d, m + 4)).to_f32()
+        return
+    }
+}
+
+/// Layers of a colour glyph (emoji): glyph and colour from the first palette. Empty when plain.
+pub fn Face.layers(f: Face, g: u64) -> Vec<(u64, u32)> {
+    let out: Vec<(u64, u32)> = []
+    if f.colr == 0 || f.cpal == 0 { return out }
+    let d: [u8] = f.data
+    let t = f.colr
+    let lo: u64 = 0
+    let hi = u16_at(d, t + 2)
+    let base = t + u32_at(d, t + 4)
+    let lay = t + u32_at(d, t + 8)
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let r = base + 6 * m
+        let v = u16_at(d, r)
+        if v == g {
+            let first = u16_at(d, r + 2)
+            for k in 0..u16_at(d, r + 4) {
+                let e = lay + 4 * (first + k)
+                let ci = u16_at(d, e + 2)
+                let col: u32 = 0
+                if ci != 0xFFFF {
+                    let c = f.cpal + u32_at(d, f.cpal + 8) + 4 * (u16_at(d, f.cpal + 12) + ci)
+                    if c + 4 <= d.len() { col = (d[c + 3].to_u32() << 24) | (d[c + 2].to_u32() << 16) | (d[c + 1].to_u32() << 8) | d[c].to_u32() }
+                }
+                out.push((u16_at(d, e), col))
+            }
+            return out
+        }
+        if v < g { lo = m + 1 } else { hi = m }
+    }
+    out
+}
+
+test "bytes that are not a font are refused" {
+    assert Face.read([1, 2, 3], 0) is .None
+    let junk: Vec<u8> = Vec.filled(400, 7u8)
+    assert Face.read(junk, 0) is .None
+}

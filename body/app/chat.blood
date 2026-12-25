@@ -1,0 +1,1031 @@
+/// The room where one talks with cyborgs: what was said, what tools did, and the page to write on.
+namespace atrium.body
+
+/// Where the writing of a leaf that isn't a page of its own was last drawn.
+pub struct Lay { key: str, x: f32, y: f32, w: f32 }
+
+priv fn ai_msg(cmd: str, arg: str) -> atrium.app.Msg { .Ai { cmd: cmd.clone(), arg: arg.clone() } }
+
+/// The editor a question is written in: one for each tab.
+priv fn pen_of(mut b: Body, tab: u64, id: str) -> u64 {
+    let p = "chat:$id"
+    if b.eds.find_index({ e => e.id == tab }) is .Some(i) { if b.eds[i].path == p { return i }; let e = atrium.ed.Ed.new(tab, p, ""); e.source = true; e.focused = true; b.eds[i] = e; return i }
+    let e = atrium.ed.Ed.new(tab, p, "")
+    e.source = true
+    e.focused = true
+    b.eds.push(e)
+    b.eds.len() - 1
+}
+
+/// The conversation in the tab that has the keys.
+priv fn chat_here(b: Body) -> Option<(u64, str)> { if atrium.app.tab_of(b.app) is .Some(t) { if t.at is .Chat(c) { return .Some((t.id, c.clone())) } }; .None }
+
+priv fn chat(mut b: Body, g: u64, t: atrium.app.Tab, id: str, x0: f32, y0: f32, w0: f32, h0: f32) {
+    let i = atrium.ai.chat_of(mut b, id)
+    let (x, y, w, h) = (x0, y0, w0, h0)
+    b.ai.roomy = w >= WIDE
+    if !b.app.focus {
+        if w >= WIDE {
+            let sw = side_width(b, w)
+            room_side(mut b, id, x, y, sw, h, atrium.app.pref(b.app, "ai_side") == "on", false)
+            x += sw
+            w -= sw
+        } else { let ch = chat_bar(mut b, i, id, x, y, w, h); y += ch; h -= ch }
+    }
+    let pen = pen_of(mut b, t.id, id)
+    let live = b.eds[pen].focused && b.u.input is .None && g == b.app.active && b.ai.panel.is_empty()
+    let ww = std.f32.min(w - 24.0, 780.0)
+    let wx = x + (w - ww) / 2.0
+    let empty = b.ai.chats[i].turns.len() == 0 && b.ai.chats[i].live is .None && b.ai.chats[i].busy is .No && b.ai.chats[i].error.is_empty()
+    if empty && b.ai.chats[i].loaded { chat_blank(mut b, i, t, id, pen, live, x, y, w, h, wx, ww); return }
+    // The page to write on comes first: how tall it is says how much is left for the talk.
+    let ph = chat_pen(mut b, i, t, id, pen, live, wx, y + h, ww, h)
+    let top = y
+    let room = std.f32.max(h - ph, 40.0)
+    let sk = b.u.s
+    let key = "chat:${t.id}"
+    // A page that was at its end stays there while words come in.
+    let si = b.u.scroll_of(key)
+    if b.ai.chats[i].follow { b.u.scrolls[si].at = std.f32.max(b.u.scrolls[si].all - room, 0.0) }
+    let at = b.u.open(key, x, top, w, room)
+    let cw = std.f32.min(w - 40.0, 740.0)
+    let cx = x + (w - cw) / 2.0
+    let all = talk(mut b, i, t, id, cx, top - at + 18.0, cw, top, room) + 40.0
+    b.u.close(key, all)
+    if b.ai.chats[i].follow && std.f32.abs(b.u.scrolls[si].at - std.f32.max(all - room, 0.0)) > 0.5 { b.u.scrolls[si].at = std.f32.max(all - room, 0.0); b.u.wake(1.0) }
+    b.ai.chats[i].rest = b.u.scrolls[si].at
+    if !b.ai.chats[i].follow && all - room - b.u.scrolls[si].at > 60.0 {
+        let s: f32 = if b.app.touch { 42.0 } else { 34.0 }
+        let bx = x + w / 2.0 - s / 2.0
+        let by = top + room - s - 10.0
+        let hot = b.u.tap(bx, by, s, s, ai_msg("end", id))
+        b.u.tip("To the last words")
+        b.u.l.round(bx, by, s, s, s / 2.0, if hot { sk.art } else { sk.lift })
+        b.u.l.ring(bx, by, s, s, s / 2.0, 1.0, sk.line)
+        b.u.icon("down", bx + s / 2.0 - 8.0, by + s / 2.0 - 8.0, 16.0, if hot { sk.on_art } else { sk.ink })
+    }
+}
+
+/// Whether the view is at the end is a person's choice: scrolling up lets go, scrolling down holds on.
+priv fn chat_scrolled(mut b: Body) {
+    for g in b.app.groups { if g.at < g.tabs.len() { if g.tabs[g.at].at is .Chat(c) {
+        let key = "chat:${g.tabs[g.at].id}"
+        let .Some(s) = b.u.scrolls.find_index({ q => q.key == key }) else { continue }
+        let .Some(i) = atrium.ai.index(b, c) else { continue }
+        let v = b.u.scrolls[s]
+        if v.at < b.ai.chats[i].rest - 0.5 { b.ai.chats[i].follow = false } else if v.at > b.ai.chats[i].rest + 0.5 && v.at >= v.all - v.h - 24.0 { b.ai.chats[i].follow = true }
+    } } }
+}
+
+/// In a narrow place the list of talks lies behind a button.
+priv fn chat_bar(mut b: Body, i: u64, id: str, x: f32, y: f32, w: f32, room: f32) -> f32 {
+    let h: f32 = if b.app.touch { 46.0 } else { 36.0 }
+    let s = b.u.unit()
+    let by = y + (h - s) / 2.0
+    b.ai.dock = (x, y, room)
+    b.u.button("panel-left", "Show earlier talks", x + 6.0, by, s, false, ai_msg("drawer", id))
+    b.u.button("vitals", "Settings of the cyborgs", x + w - s - 6.0, by, s, false, .Vitals("ai"))
+    b.u.button("chat-new", "New talk", x + w - 2.0 * s - 6.0, by, s, false, ai_msg("new", id))
+    let c = b.u.s.faint
+    let name = if b.ai.chats[i].name.is_empty() { "New talk" } else { b.ai.chats[i].name.clone() }
+    let _ = b.u.word(vein.SOFT, 12.5, name, x + s + 14.0, y + h / 2.0, w - 3.0 * s - 30.0, c)
+    h
+}
+
+/// `claude-sonnet-5-6` reads as Claude Sonnet 5.6, `/models/Qwen3-8B-Q4_K_M.gguf` as its file name.
+pub fn model_name(m: str) -> str {
+    let s = atrium.txt.base(m.replace("\\", "/"))
+    if s.ends_with(".gguf") { s = s[0..s.len() - 5].clone() }
+    if !s.starts_with("claude-") { return s }
+    let o: str = "Claude"
+    let digits = false
+    let rest = s[7..s.len()].clone()
+    for p in rest.split("-") {
+        let num = !p.is_empty() && atrium.txt.is_digit(std.bytes.of_str(p)[0])
+        if num && p.len() > 3 { break }
+        if num && digits { o.push(".") } else { o.push(" ") }
+        digits = num
+        if num { o.push(p) } else { o.push(std.text.upper(p[0..1].clone())); o.push(p[1..p.len()]) }
+    }
+    o
+}
+
+// ── The page to write on ────────────────────────────────────────────────────────────────────
+
+/// Draws from the bottom up and answers the height it took.
+priv fn chat_pen(mut b: Body, i: u64, t: atrium.app.Tab, id: str, pen: u64, live: bool, x: f32, bottom: f32, w: f32, room: f32) -> f32 {
+    let sk = b.u.s
+    let s: f32 = if b.app.touch { 40.0 } else { 32.0 }
+    let st = style(b)
+    st.size = 15.0
+    let e = std.mem.replace(mut b.eds[pen], atrium.ed.Ed.new(0, "", ""))
+    e.source = true
+    let ear = !atrium.ai.ear(b).is_empty()
+    let mic = b.ai.mic.on && b.ai.mic.chat == id
+    let tw = w - (if ear { 3.0 } else { 2.0 }) * s - 40.0
+    let most = std.f32.max(std.f32.min(room * 0.4, 260.0), 24.0)
+    let _ = e.layout(mut b.u.f, st, tw, 0.0, 100000.0)
+    let th = std.f32.min(std.f32.max(e.all, 22.0), most)
+    let ph = th + 20.0
+    if ph < s + 12.0 { ph = s + 12.0 }
+    // Chips of what goes along, in as many rows as they need.
+    let pins = b.ai.chats[i].pins.clone()
+    let rh: f32 = if b.app.touch { 40.0 } else { 30.0 }
+    let rows: u64 = if pins.len() > 0 { 1 } else { 0 }
+    let px = x + 10.0
+    let ws: Vec<f32> = []
+    for p in pins { let cw = pin_width(mut b, p, w - 20.0); if px + cw > x + w - 10.0 && px > x + 10.0 { rows += 1; px = x + 10.0 }; px += cw + 6.0; ws.push(cw) }
+    let chips = rows.to_f32() * (rh + 6.0)
+    let fh: f32 = if b.app.touch { 42.0 } else { 30.0 }
+    // Lines above the page: a question that is being changed, and what waits for its turn.
+    let line: f32 = if b.app.touch { 36.0 } else { 26.0 }
+    let extra: f32 = 0.0
+    if b.ai.chats[i].changing is .Some(_) { extra += line }
+    extra += b.ai.chats[i].queue.len().to_f32() * line
+    let h = ph + chips + fh + 8.0 + extra
+    let y = bottom - h + extra
+    let ly = bottom - h
+    if b.ai.chats[i].changing is .Some(_) {
+        b.u.icon("rename", x + 14.0, ly + line / 2.0 - 7.0, 13.0, sk.art)
+        let _ = b.u.word(vein.SOFT, 12.5, "Changing an earlier question", x + 34.0, ly + line / 2.0, w - 90.0, sk.soft)
+        b.u.button("x", "Leave it as it was", x + w - line - 6.0, ly, line - 2.0, false, ai_msg("unchange", id))
+        ly += line
+    }
+    for k in 0..b.ai.chats[i].queue.len() {
+        let q = b.ai.chats[i].queue[k].text.replace("\n", " ")
+        b.u.icon("clock", x + 14.0, ly + line / 2.0 - 7.0, 13.0, sk.soft)
+        let _ = b.u.word(vein.SOFT, 12.5, "Next: ${if q.is_empty() { "what is attached" } else { q }}", x + 34.0, ly + line / 2.0, w - 90.0, sk.soft)
+        b.u.button("x", "Don't send this", x + w - line - 6.0, ly, line - 2.0, false, ai_msg("unqueue", "$id|$k"))
+        ly += line
+    }
+    let py = y + chips + 2.0
+    b.u.l.round(x, y, w, ph + chips + 4.0, 16.0, sk.side)
+    b.u.l.ring(x, y, w, ph + chips + 4.0, 16.0, if live { 1.5 } else { 1.0 }, if live { vein.blend(sk.line, sk.art, 0.7) } else { sk.line })
+    px = x + 10.0
+    let cy = y + 8.0
+    for k in 0..pins.len() {
+        if px + ws[k] > x + w - 10.0 && px > x + 10.0 { px = x + 10.0; cy += rh + 6.0 }
+        pin_chip(mut b, id, k, pins[k], px, cy, ws[k], rh)
+        px += ws[k] + 6.0
+    }
+    let mid = py + ph - s - 6.0
+    b.u.button("plus", "Add a file or pages", x + 6.0, mid, s, false, ai_msg("add", id))
+    let busy = !(b.ai.chats[i].busy is .No)
+    let waits = pins.find_index({ p => !p.ready }) is .Some(_)
+    let empty = e.text.trim().is_empty() && pins.len() == 0
+    let sx = x + w - s - 6.0
+    // While it is busy the button stops it, unless there is something new to say.
+    if busy && empty {
+        let hot = b.u.tap(sx, mid, s, s, ai_msg("stop", id))
+        b.u.tip("Stop")
+        b.u.l.round(sx, mid, s, s, s / 2.0, if hot { sk.lift } else { sk.bg })
+        b.u.l.ring(sx, mid, s, s, s / 2.0, 1.5, sk.art)
+        b.u.l.round(sx + s / 2.0 - 5.0, mid + s / 2.0 - 5.0, 10.0, 10.0, 2.0, sk.art)
+    } else {
+        let can = !empty && !waits
+        let hot = b.u.tap(sx, mid, s, s, ai_msg("send", id))
+        b.u.tip(if busy { "Say this next" } else if atrium.app.pref(b.app, "ai_enter") == "on" { "Send (Enter)" } else { "Send (Ctrl + Enter)" })
+        b.u.l.round(sx, mid, s, s, s / 2.0, if can { if hot { vein.blend(sk.art, sk.ink, 0.16) } else { sk.art } } else { sk.lift })
+        b.u.icon("send", sx + s / 2.0 - 8.0, mid + s / 2.0 - 8.0, 16.0, if can { sk.on_art } else { sk.faint })
+    }
+    if ear {
+        let mx = sx - s - 2.0
+        if atrium.ai.writing(b, id) { b.movers.push(.Heart { x: mx + s / 2.0 - 8.0, y: mid + s / 2.0 - 9.0, h: 18.0 }) } else { b.u.button("mic", if mic { "Write down what was said" } else { "Speak" }, mx, mid, s, mic, ai_msg("mic", id)) }
+    }
+    // The words themselves; a long question scrolls with its caret.
+    let ex = x + s + 16.0
+    let ey = py + (ph - th) / 2.0
+    if mic {
+        // How loud it has been, and for how long.
+        let sec = std.f64.max((b.app.now - b.ai.mic.began) / 1000.0, 0.0).to_i64()
+        let _ = b.u.word(vein.SOFT_BOLD, 13.0, "${sec / 60}:${if sec % 60 < 10 { "0" } else { "" }}${sec % 60}", ex, py + ph / 2.0, 60.0, sk.art)
+        let n = ((tw - 60.0 - s) / 4.0).to_u64()
+        let v = b.ai.mic.loud
+        let from = if v.len() > n { v.len() - n } else { 0 }
+        for k in from..v.len() { let a = std.f32.max(v[k] * (ph - 14.0), 2.0); b.u.l.round(ex + 50.0 + (k - from).to_f32() * 4.0, py + ph / 2.0 - a / 2.0, 2.5, a, 1.25, sk.art) }
+        b.u.button("x", "Throw it away", ex + tw - s, mid, s, false, ai_msg("unmic", id))
+        b.u.wake(120.0)
+        b.eds[pen] = e
+        let _ = room_foot(mut b, i, id, x, bottom - fh - 2.0, w)
+        return h
+    }
+    let off: f32 = 0.0
+    if e.caret() is .Some(q) { if q.1 + q.2 > th { off = q.1 + q.2 - th } }
+    b.u.l.clip_to(ex - 4.0, ey - 2.0, tw + 8.0, th + 4.0)
+    let n0 = b.u.zones.len()
+    let q = atrium.leaf.editor(mut b.u, mut b.g, e, ex, ey - off)
+    b.u.zones.truncate(n0)
+    if e.text.is_empty() { let say = b.u.say(if tw > 270.0 { "Ask about your notes, a PDF, anything" } else { "Type a message" }); let _ = b.u.word(vein.SOFT, 15.0, say, ex, ey + th / 2.0, tw, sk.faint) }
+    b.u.l.pop_clip()
+    let _ = b.u.zone(ex - 8.0, py, tw + 16.0, ph, .Edit(t.id))
+    if live { if q is .Some(c) { if c.1 + c.2 > ey && c.1 < ey + th { b.movers.push(.Caret { x: c.0, y: c.1 + (c.2 - e.size * 1.36) / 2.0, h: e.size * 1.36 }) } } }
+    b.pens.retain { p => p.0 != t.id }
+    b.pens.push((t.id, ex, ey - off))
+    b.eds[pen] = e
+    let _ = room_foot(mut b, i, id, x, bottom - fh - 2.0, w)
+    h
+}
+
+priv fn pin_width(mut b: Body, p: atrium.ai.Pin, most: f32) -> f32 {
+    let pages = has_pages(p.path)
+    std.f32.min(b.u.measure(vein.SOFT, 12.5, pin_name(p)) + 66.0 + (if pages { 92.0 } else { 0.0 }) + (if b.app.touch { 14.0 } else { 0.0 }), most)
+}
+
+priv fn has_pages(p: str) -> bool { let k = atrium.tools.kind_of(p); k == "pdfs" || k == "slides" }
+priv fn pin_name(p: atrium.ai.Pin) -> str { if !p.bad.is_empty() { "${atrium.txt.base(p.path)}: ${p.bad}" } else { p.name.clone() } }
+
+priv fn pin_chip(mut b: Body, id: str, k: u64, p: atrium.ai.Pin, x: f32, y: f32, w: f32, h: f32) {
+    let sk = b.u.s
+    let hot = b.u.tap(x, y, w - h, h, ai_msg("pinned", "$id|$k"))
+    b.u.tip(if has_pages(p.path) { "Choose other pages" } else { "" })
+    b.u.l.round(x, y, w, h, 8.0, if hot { sk.lift } else { sk.bg })
+    b.u.l.ring(x, y, w, h, 8.0, 1.0, if p.bad.is_empty() { sk.line } else { sk.warn })
+    b.u.icon(atrium.app.icon_of(p.path), x + 9.0, y + h / 2.0 - 7.0, 14.0, if p.ready { sk.art } else { sk.faint })
+    let right = x + w - h
+    b.u.button("x", "Leave this out", right + 1.0, y + 1.0, h - 2.0, false, ai_msg("unpin", "$id|$k"))
+    if has_pages(p.path) {
+        let ch: f32 = h - 8.0
+        for q in [("Picture", p.picture), ("Text", !p.picture)] {
+            let cw = b.u.measure(vein.SOFT, 11.0, q.0) + 12.0
+            right -= cw
+            let hot2 = b.u.tap(right, y + 4.0, cw, ch, ai_msg(if q.0 == "Text" { "pin-text" } else { "pin-picture" }, "$id|$k"))
+            b.u.l.round(right, y + 4.0, cw, ch, 5.0, if q.1 { sk.art } else { b.u.lit(false, hot2) })
+            b.u.word_mid(vein.SOFT, 11.0, q.0, right + cw / 2.0, y + h / 2.0, if q.1 { sk.on_art } else { sk.soft })
+        }
+        right -= 6.0
+    }
+    let _ = b.u.word(vein.SOFT, 12.5, if p.ready { pin_name(p) } else { "${p.name} …" }, x + 29.0, y + h / 2.0, right - x - 32.0, if p.bad.is_empty() { sk.ink } else { sk.warn })
+}
+
+// ── Nothing said yet ────────────────────────────────────────────────────────────────────────
+
+/// An empty talk greets like the page of llama.cpp: the page to write on stands in the middle.
+priv fn chat_blank(mut b: Body, i: u64, t: atrium.app.Tab, id: str, pen: u64, live: bool, x: f32, y: f32, w: f32, h: f32, wx: f32, ww: f32) {
+    let sk = b.u.s
+    let lacks = atrium.ai.lacks(b)
+    let mid = x + w / 2.0
+    if !lacks.is_empty() || !b.ai.models_why.is_empty() {
+        // Nobody to talk to yet: two ways to have one.
+        let cw = std.f32.min(w - 32.0, 560.0)
+        let cx = x + (w - cw) / 2.0
+        let two = cw > 440.0
+        let bw = if two { (cw - 12.0) / 2.0 } else { cw }
+        let bh: f32 = 156.0
+        let tall = 130.0 + (if two { bh } else { 2.0 * bh + 12.0 })
+        let key = "chat-blank"
+        let at = b.u.open(key, x, y, w, h)
+        let cy = y + std.f32.max((h - tall) / 2.0, 16.0) - at
+        let top = cy
+        b.u.icon("cyborg", mid - 20.0, cy, 40.0, sk.art)
+        cy += 58.0
+        b.u.word_mid(vein.SOFT_HEAVY, 21.0, b.u.say("Chat with cyborgs"), mid, cy, sk.ink)
+        cy += 22.0
+        cy += b.u.para_in(vein.SOFT, 14.0, if lacks.is_empty() { "${atrium.ai.base(b.app)}: ${b.ai.models_why}" } else { b.u.say("They can look through your cells and PDFs, read the pages you name, and file what they make.") }, cx, cy, cw, if lacks.is_empty() { sk.warn } else { sk.soft }, vein.CENTRE) + 20.0
+        let on = b.wire.port != 0
+        for k in 0..2u64 {
+            let bx = if two { cx + k.to_f32() * (bw + 12.0) } else { cx }
+            let by = if two { cy } else { cy + k.to_f32() * (bh + 12.0) }
+            b.u.l.round(bx, by, bw, bh, 12.0, sk.side)
+            b.u.l.ring(bx, by, bw, bh, 12.0, 1.0, sk.line)
+            b.u.icon(if k == 0 { "chat-new" } else { "server" }, bx + 14.0, by + 14.0, 17.0, sk.art)
+            let _ = b.u.word(vein.SOFT_BOLD, 14.0, if k == 0 { "Talk here" } else { "Let a model in from outside" }, bx + 40.0, by + 22.0, bw - 50.0, sk.ink)
+            let say = if k == 0 { "With llama.cpp on any of your computers, with its models, tools and context as they are set there. Or with Gemini or Claude, for which you need an API key." } else if on { "The MCP server is listening on port ${b.wire.port}. Its address is in the settings." } else { "An MCP server for llama.cpp and others, so that a model on any of your computers can use this corpus." }
+            let _ = b.u.para(vein.SOFT, 12.5, b.u.say(say), bx + 14.0, by + 42.0, bw - 28.0, sk.soft)
+            let bx2 = bx + 12.0
+            let by2 = by + bh - (if b.app.touch { 50.0 } else { 44.0 })
+            if k == 0 && lacks.is_empty() { bx2 += b.u.words("Try again", bx2, by2, true, ai_msg("check", id)) + 8.0 }
+            let _ = b.u.words(if k == 0 { if lacks.is_empty() { "Settings" } else { "Set it up" } } else if on { "Show the address" } else { "Set it up" }, bx2, by2, k == 0 && !lacks.is_empty(), .Vitals(if k == 0 { "ai" } else { "ai-mcp" }))
+        }
+        cy += if two { bh } else { 2.0 * bh + 12.0 }
+        b.u.close(key, cy - top + 32.0)
+        return
+    }
+    // The greeting stands above the page wherever that is, so its height is needed first.
+    let tall = 170.0
+    let bottom = y + std.f32.min(h, std.f32.max(h / 2.0 + tall / 2.0 + 24.0, 230.0))
+    let ph = chat_pen(mut b, i, t, id, pen, live, wx, bottom, ww, h)
+    let ty = bottom - ph
+    if ty - y > 90.0 {
+        b.u.word_mid(vein.SOFT_HEAVY, 28.0, "Hello there", mid, ty - 66.0, sk.ink)
+        b.u.word_mid(vein.SOFT, 14.5, "Type a message or attach files to begin", mid, ty - 30.0, sk.soft)
+    }
+}
+
+// ── What was said ───────────────────────────────────────────────────────────────────────────
+
+/// Lays out one piece of Markdown, or takes it as it was. Answers its place among the leaves.
+priv fn sheet_for(mut b: Body, key: str, text: str, w: f32, size: f32) -> u64 {
+    let sig = talk_sig(b, text, w, size)
+    let have = b.leaves.find_index { l => l.key == key }
+    let k = if have is .Some(i) && b.leaves[i].sig == sig { i } else {
+        if have is .Some(i) { drop_leaf(mut b, i) }
+        let html = atrium.app.card_html(b.app, text, "")
+        let (f, head) = faces(b.app)
+        let doc = atrium.doc.build(mut b.u.f, html, atrium.doc.Look { skin: b.u.s, size, faces: f, head, width: w, turned: Map.new(), sizes: b.g.sizes.clone(), lead: 1.55 })
+        b.leaves.push(Leaf { key: key.clone(), sig, doc, seen: b.u.frame })
+        b.leaves.len() - 1
+    }
+    b.leaves[k].seen = b.u.frame
+    // The space after the last paragraph belongs to a page, not to a sheet.
+    let h: f32 = 0.0
+    let d = b.leaves[k].doc
+    for t in d.texts { h = std.f32.max(h, t.y + t.laid.h) }
+    for p in d.puts { h = std.f32.max(h, p.y + p.h) }
+    for q in d.backs { h = std.f32.max(h, q.y + q.h) }
+    b.leaves[k].doc.h = std.f32.min(h, b.leaves[k].doc.h)
+    h = b.leaves[k].doc.h
+    b.tall.insert(key.clone(), (sig, h))
+    k
+}
+
+priv fn talk_sig(b: Body, text: str, w: f32, size: f32) -> u64 { std.hash.wymix(std.hash.wyhash(std.bytes.of_str(text), b.app.ix.rev), (w * 8.0).to_u64() * 64 + (size * 4.0).to_u64() + (if atrium.app.is_dark(b.app) { 1 } else { 2 }) * 0x100000000) }
+
+/// One piece of Markdown in the talk, laid out when it is in sight or has changed. Answers its height.
+priv fn said(mut b: Body, key: str, text: str, x: f32, y: f32, w: f32, size: f32, top: f32, room: f32, tab: u64) -> f32 {
+    let sig = talk_sig(b, text, w, size)
+    if b.tall.get_cloned_str(key) is .Some(t) { if t.0 == sig && (y > top + room + 200.0 || y + t.1 < top - 200.0) { return t.1 } }
+    let k = sheet_for(mut b, key, text, w, size)
+    let h = b.leaves[k].doc.h
+    let _ = b.u.zone(x, y, w, h, .Read(key.clone()))
+    selection(mut b, key, k, x, y)
+    let d = std.mem.replace(mut b.leaves[k].doc, atrium.doc.blank(1.0))
+    atrium.leaf.page(mut b.u, mut b.g, d, x, y, "", tab)
+    b.leaves[k].doc = d
+    b.lays.retain { l => l.key != key }
+    b.lays.push(Lay { key: key.clone(), x, y, w })
+    h
+}
+
+/// A row that can be opened: what was thought, or what a tool did.
+priv fn fold_row(mut b: Body, i: u64, id: str, key: str, ic: str, line: str, note: str, tone: u32, x: f32, y: f32, w: f32) -> (f32, bool) {
+    let sk = b.u.s
+    let h: f32 = if b.app.touch { 38.0 } else { 28.0 }
+    let open = b.ai.chats[i].open.contains(key)
+    let hot = b.u.tap(x - 6.0, y, w + 12.0, h, ai_msg("flip", "$id|$key"))
+    if hot { b.u.l.round(x - 6.0, y, w + 12.0, h, 7.0, b.u.lit(false, true)) }
+    b.u.icon(ic, x, y + h / 2.0 - 7.0, 14.0, tone)
+    let nw = if note.is_empty() { 0.0 } else { b.u.measure(vein.SOFT, 12.0, note) + 12.0 }
+    let tw = b.u.word(vein.SOFT, 13.0, line, x + 23.0, y + h / 2.0, w - 50.0 - nw, sk.soft)
+    if !note.is_empty() { let _ = b.u.word(vein.SOFT, 12.0, note, x + 31.0 + tw, y + h / 2.0, nw, sk.faint) }
+    b.u.icon(if open { "down" } else { "chev" }, x + 31.0 + tw + nw, y + h / 2.0 - 5.0, 10.0, sk.faint)
+    (h, open)
+}
+
+/// "‹ 2/3 ›" where a talk went more than one way. Answers the width.
+priv fn ways(mut b: Body, i: u64, id: str, at: u64, x: f32, y: f32) -> f32 {
+    let .Some(z) = b.ai.chats[i].forks.find_index({ f => f.at == at }) else { return 0.0 }
+    let (on, n) = (b.ai.chats[i].forks[z].on, b.ai.chats[i].forks[z].tails.len())
+    let s = b.u.unit()
+    let c = b.u.s.soft
+    let say = "${on + 1}/$n"
+    let w = b.u.measure(vein.SOFT, 12.0, say)
+    if on > 0 { b.u.button("back", "The version before", x, y, s, false, ai_msg("hop", "$id|$at|${on - 1}")) } else { b.u.idle_button("back", x, y, s) }
+    let _ = b.u.word(vein.SOFT, 12.0, say, x + s, y + s / 2.0, w + 4.0, c)
+    if on + 1 < n { b.u.button("fore", "The version after", x + s + w, y, s, false, ai_msg("hop", "$id|$at|${on + 1}")) } else { b.u.idle_button("fore", x + s + w, y, s) }
+    2.0 * s + w + 4.0
+}
+
+/// Which model answered, and what it took.
+priv fn stats_line(mut b: Body, m: str, s: atrium.talk.Stat, x: f32, y: f32, w: f32) -> f32 {
+    if atrium.app.pref(b.app, "ai_stats") != "on" || (m.is_empty() && s.all() == 0) { return 0.0 }
+    let sk = b.u.s
+    let cx = x
+    if !m.is_empty() { cx += model_badge(mut b, m, x, y + 11.0, w * 0.5, 12.5, sk.soft) + 14.0 }
+    let o: Vec<str> = []
+    if s.wrote > 0 { o.push("${atrium.txt.group(s.wrote)} tokens") }
+    if s.write_ms > 0.0 { let t = (s.read_ms + s.write_ms) / 1000.0; if w > 430.0 { o.push(if t < 60.0 { "${std.text.fmt_f64_fixed(t, 1)} s" } else { "${(t / 60.0).to_i64()} min ${(t.to_i64() % 60)} s" }) }; o.push("${std.text.fmt_f64_fixed(s.wrote.to_f64() * 1000.0 / s.write_ms, 1)} tokens/s") }
+    if o.len() > 0 { let _ = b.u.word(vein.SOFT, 11.5, std.text.join(o, "   ·   "), cx, y + 11.0, x + w - cx, sk.faint) }
+    26.0
+}
+
+priv fn talk(mut b: Body, i: u64, t: atrium.app.Tab, id: str, x: f32, y0: f32, w: f32, top: f32, room: f32) -> f32 {
+    let sk = b.u.s
+    let size = vein.within32(pref_f(b.app, "size").to_f32(), 14.0, 20.0) - 0.5
+    let y = y0
+    let turns = std.mem.replace(mut b.ai.chats[i].turns, Vec.new<atrium.talk.Turn>())
+    let n = turns.len()
+    let loaded = b.ai.chats[i].loaded
+    let idle = b.ai.chats[i].busy is .No
+    let s = b.u.unit()
+    // Where the answer that is being drawn began, and what all of its steps took together.
+    let start: u64 = 0
+    let sum = atrium.talk.NOTHING
+    let changing = b.ai.chats[i].changing
+    for k in 0..n {
+        if atrium.talk.is_fold(turns[k]) {
+            for q in turns[k].bits { if q is .Fold { text, was, .. } {
+                let key = "chat:$id:$k:fold"
+                let (h, open) = fold_row(mut b, i, id, key, "squeeze", "Made room: what came before was put into few words", if was > 0 { "${few(was)} tokens before" } else { "" }, sk.ven, x, y, w)
+                y += h
+                if open { let th = said(mut b, "$key:t", text, x + 23.0, y + 4.0, w - 23.0, 13.0, top, room, t.id); b.u.l.rect(x + 6.0, y + 2.0, 2.0, th, sk.line); y += th + 10.0 }
+                y += 6.0
+            } }
+            continue
+        }
+        if atrium.talk.brings(turns[k]) && turns[k].bits.find_index({ q => q is .Text(_) | .Sheet { .. } }) is .None { continue }
+        if turns[k].mine {
+            y += own_words(mut b, turns[k], "chat:$id:$k", x, y, w, size, top, room, t.id)
+            start = k + 1
+            sum = atrium.talk.NOTHING
+            if changing == .Some(k) { b.u.l.round(x + w + 6.0, y - 40.0, 3.0, 34.0, 1.5, sk.art) }
+            // A question can be asked in another way; the way it went stays beside it.
+            if idle {
+                let bx = x + w - s
+                b.u.button("trash", "Take away from here on", bx, y, s, false, ai_msg("cut", "$id|$k"))
+                bx -= s
+                b.u.button("branch", "Go on from here in a talk of its own", bx, y, s, false, ai_msg("split", "$id|$k"))
+                bx -= s
+                b.u.button("rename", "Change this question", bx, y, s, false, ai_msg("edit", "$id|$k"))
+                bx -= s
+                b.u.button("copy", "Copy", bx, y, s, false, ai_msg("copy", "$id|$k"))
+                if b.ai.chats[i].forks.find_index({ f => f.at == k }) is .Some(_) { let nw = 2.0 * s + 28.0; let _ = ways(mut b, i, id, k, bx - nw, y) }
+            }
+            y += s + 8.0
+            continue
+        }
+        let st = turns[k].stat
+        sum = atrium.talk.Stat { read: sum.read + st.read, held: st.held, read_ms: sum.read_ms + st.read_ms, wrote: sum.wrote + st.wrote, write_ms: sum.write_ms + st.write_ms }
+        for q in 0..turns[k].bits.len() {
+            let key = "chat:$id:$k:$q"
+            match turns[k].bits[q] {
+                .Text(z) => if !z.trim().is_empty() { y += said(mut b, key, with_links(mut b, key, z), x, y + 6.0, w, size, top, room, t.id) + 16.0 },
+                .Thought { text, .. } => if !text.trim().is_empty() { y += thought(mut b, i, id, key, text, false, x, y, w, top, room, t.id) },
+                .Call { id: cid, tool, args } => {
+                    let r: Option<u64> = if k + 1 < n { turns[k + 1].bits.find_index { z => z is .Result { id: rid, .. } && rid == cid } } else { .None }
+                    let st2: u8 = if r is .Some(z) { if turns[k + 1].bits[z] is .Result { bad, .. } && bad { 2 } else { 1 } } else { 0 }
+                    let (h, open) = fold_row(mut b, i, id, key, if st2 == 2 { "c-warning" } else { tool_icon(tool) }, if st2 == 0 { atrium.tools.line_now(tool, args) } else { atrium.tools.line_of(tool, args) }, if st2 == 2 { "didn't work" } else { "" }, if st2 == 2 { sk.warn } else { sk.art }, x, y, w)
+                    y += h
+                    if open { if r is .Some(z) { if turns[k + 1].bits[z] is .Result { pieces, .. } { y += result(mut b, "$key:r", tool, args, pieces, x + 23.0, y, w - 23.0) } } }
+                },
+                _ => (),
+            }
+        }
+        // Under a finished answer: who gave it, what it took, and what can be done with it.
+        let has = turns[k].bits.find_index({ q => q is .Text(z) && !z.trim().is_empty() }) is .Some(_)
+        let more = turns[k].bits.find_index({ q => q is .Call { .. } }) is .Some(_)
+        if has && !more {
+            y += stats_line(mut b, turns[k].model, sum, x, y - 6.0, w)
+            let bx = x - 6.0
+            b.u.button("copy", "Copy this answer", bx, y, s, false, ai_msg("copy", "$id|$k"))
+            bx += s
+            b.u.button("cell-plus", "Make a cell of this answer", bx, y, s, false, ai_msg("note", "$id|$k"))
+            bx += s
+            if idle {
+                b.u.button("again", "Answer once more", bx, y, s, false, ai_msg("again", "$id|$k"))
+                bx += s
+                b.u.button("branch", "Go on from here in a talk of its own", bx, y, s, false, ai_msg("split", "$id|$k"))
+                bx += s
+                b.u.button("trash", "Take away from here on", bx, y, s, false, ai_msg("cut", "$id|$k"))
+                bx += s + 6.0
+                let _ = ways(mut b, i, id, start, bx, y)
+            }
+            y += s + 12.0
+        } else { y += 4.0 }
+    }
+    b.ai.chats[i].turns = turns
+    // What is coming in right now.
+    let busy = b.ai.chats[i].busy
+    let (done, of): (u64, u64) = (0, 0)
+    if std.mem.replace(mut b.ai.chats[i].live, .None) is .Some(l) {
+        let last = l.bits.len()
+        done = l.done
+        of = l.of
+        if busy is .Folding { last = 0 }
+        for q in 0..last {
+            let key = "chat:$id:live:$q"
+            let v = l.bits[q]
+            if v.what == 't' { if !v.text.trim().is_empty() { y += said(mut b, key, v.text, x, y + 6.0, w, size, top, room, t.id) + 16.0 } } else if v.what == 'h' { if !v.text.trim().is_empty() { y += thought(mut b, i, id, key, v.text, q + 1 == last, x, y, w, top, room, t.id) } } else {
+                let (h, _) = fold_row(mut b, i, id, key, tool_icon(v.tool), atrium.tools.line_now(v.tool, v.text), "", sk.faint, x, y, w)
+                y += h
+            }
+        }
+        b.ai.chats[i].live = .Some(l)
+    }
+    let sec = std.f64.floor((b.app.now - b.ai.chats[i].began) / 1000.0).to_i64()
+    let timed = if sec < 3 { "" } else { "  $sec s" }
+    // How far the question has been read: with many pages this is what takes long.
+    let far = if of > 0 && done < of { "${done * 100 / of}% of ${few(of)} tokens" } else { "" }
+    if busy is .Using {
+        let v = b.ai.chats[i].waits.clone()
+        for k in 0..v.len() { if v[k].gate == 1 { y += asks_card(mut b, id, k, v[k], x, y + 4.0, w) } }
+        // The calls themselves are drawn with their turn; here is only what is still going on.
+        let left = [q.job for q in v if !q.done && q.gate != 1].len()
+        if left > 0 { y += pulse_line(mut b, if left == 1 { "At work…" } else { "At work on $left things…" }, x, y) }
+    } else if busy is .Meeting {
+        let m = atrium.ai.model(b.app)
+        let load = if atrium.ai.chosen(b) is .Some(k) && b.ai.models[k].state is .Loading { "Loading ${atrium.llama.name(m).0}… ${(b.ai.models[k].part * 100.0).to_i64()}%" } else { "Getting ready…" }
+        y += pulse_line(mut b, "$load$timed", x, y)
+        b.u.wake(1000.0)
+    } else if busy is .Asking {
+        y += pulse_line(mut b, "${if far.is_empty() { "Thinking…" } else { "Reading… $far" }}$timed", x, y)
+        b.u.wake(1000.0)
+    } else if busy is .Folding {
+        y += pulse_line(mut b, "Making room in its memory: what came before is put into few words…${if far.is_empty() { "" } else { " $far" }}$timed", x, y)
+        b.u.wake(1000.0)
+    } else if busy is .Hearing { y += pulse_line(mut b, "", x, y) }
+    // A question nobody has answered yet, as at the end of a talk that was split there.
+    if idle && loaded && n > 0 && b.ai.chats[i].error.is_empty() {
+        let q = b.ai.chats[i].turns[n - 1].clone()
+        if q.mine && !atrium.talk.is_fold(q) { y += 4.0; let _ = b.u.words("Answer this", x, y, false, ai_msg("retry", id)); y += if b.app.touch { 52.0 } else { 44.0 } }
+    }
+    if !b.ai.chats[i].error.is_empty() {
+        let e = b.ai.chats[i].error.clone()
+        let eh = std.f32.max(b.u.para(vein.SOFT, 13.5, e, -9000.0, 0.0, w - 60.0, sk.ink), 20.0)
+        let bh: f32 = if b.app.touch { 34.0 } else { 24.0 }
+        let all = eh + 24.0 + bh + 10.0
+        b.u.l.round(x, y, w, all, 10.0, vein.blend(sk.bg, sk.warn, 0.12))
+        b.u.l.ring(x, y, w, all, 10.0, 1.0, sk.warn)
+        b.u.icon("c-warning", x + 14.0, y + 13.0, 16.0, sk.warn)
+        let _ = b.u.para(vein.SOFT, 13.5, e, x + 40.0, y + 11.0, w - 60.0, sk.ink)
+        let bw = b.u.measure(vein.SOFT_BOLD, 12.0, "Try again") + 20.0
+        let _ = b.u.small("Try again", x + 40.0 + bw, y + eh + 20.0, ai_msg("retry", id))
+        let sw = b.u.measure(vein.SOFT_BOLD, 12.0, "Settings") + 20.0
+        let _ = b.u.small("Settings", x + 48.0 + bw + sw, y + eh + 20.0, .Vitals("ai"))
+        y += all + 10.0
+    }
+    if !loaded { y += pulse_line(mut b, "Fetching what was said…", x, y) }
+    y - y0
+}
+
+/// An answer with its links, worked out once for each text.
+priv fn with_links(mut b: Body, key: str, s: str) -> str {
+    let sig = std.hash.wyhash(std.bytes.of_str(s), b.app.ix.rev)
+    if b.ai.linked.get_cloned_str(key) is .Some(v) { if v.0 == sig { return if v.1.is_empty() { s.clone() } else { v.1 } } }
+    let o = linked(b, s)
+    if b.ai.linked.len() > 400 { b.ai.linked.clear() }
+    b.ai.linked.insert(key.clone(), (sig, if o == s { "" } else { o.clone() }))
+    o
+}
+
+/// Names of files in an answer become links, also when the model only put them in bold or in code.
+priv fn linked(b: Body, s: str) -> str {
+    let low = std.text.lower(s)
+    if low.len() != s.len() { return s.clone() }
+    let t: [u8] = low
+    // Where a name could end.
+    let v: Vec<u64> = []
+    let i: u64 = 0
+    let code = false
+    while i < t.len() {
+        // Blocks of code, links and addresses stay as they are.
+        if t[i] == '`' && i + 2 < t.len() && t[i + 1] == '`' && t[i + 2] == '`' { code = !code; i += 3; continue }
+        if code { i += 1; continue }
+        if t[i] == '[' && i + 1 < t.len() && t[i + 1] == '[' { if atrium.http.spot(low[i..t.len()], "]]") is .Some(k) { i += k + 2; continue } }
+        if t[i] == ']' && i + 1 < t.len() && t[i + 1] == '(' { if atrium.http.spot(low[i..t.len()], ")") is .Some(k) { i += k + 1; continue } }
+        if t[i] == 'h' && (low[i..t.len()].starts_with("http://") || low[i..t.len()].starts_with("https://")) { while i < t.len() && t[i] != ' ' && t[i] != '\n' && t[i] != ')' { i += 1 }; continue }
+        if t[i] == '.' { for e in [".pdf", ".md", ".pptx", ".canvas", ".png", ".jpg", ".jpeg"] {
+            let z = i + e.len()
+            if low[i..t.len()].starts_with(e) && (z == t.len() || !(atrium.txt.is_alnum(t[z]) || (t[z] == '.' && z + 1 < t.len() && atrium.txt.is_alnum(t[z + 1])))) { v.push(z); break }
+        } }
+        i += 1
+    }
+    if v.len() == 0 { return s.clone() }
+    // The longest name of a file that ends there, with as much of its path as stands before it.
+    let hits: Vec<(u64, u64)> = [(0u64, 0u64) for _ in v]
+    for f in 0..b.app.ix.files.len() {
+        if !b.app.ix.files[f].alive { continue }
+        let p = std.text.lower(b.app.ix.files[f].path)
+        let base = atrium.txt.base(p)
+        if base.is_empty() { continue }
+        for k in 0..v.len() {
+            if !low[0..v[k]].ends_with(base) { continue }
+            let a = v[k] - base.len()
+            if a > 0 && (atrium.txt.is_alnum(t[a - 1]) || t[a - 1] >= 0x80) { continue }
+            let n = base.len()
+            for q in 0..p.len() { if (q == 0 || p[q - 1..q] == "/") && low[0..v[k]].ends_with(p[q..p.len()]) { n = p.len() - q; break } }
+            if n > hits[k].1 { hits[k] = (f, n) }
+        }
+    }
+    let o: str = ""
+    let from: u64 = 0
+    for k in 0..v.len() {
+        let (f, n) = hits[k]
+        if n == 0 || v[k] - n < from { continue }
+        let (p, q) = (v[k] - n, v[k])
+        // Marks for bold and code, and quotes, right around it go.
+        while p > from && q < t.len() && t[q] == t[p - 1] && (t[q] == '*' || t[q] == '`' || t[q] == '_' || t[q] == '"') { p -= 1; q += 1 }
+        let path = b.app.ix.files[f].path.clone()
+        let short = atrium.txt.base(path)
+        o.push(s[from..p])
+        o.push(if atrium.index.resolve(b.app.ix, short, "") is .Some(g) && g == f { "[[$short]]" } else { "[[$path]]" })
+        from = q
+    }
+    if from == 0 { return s.clone() }
+    o.push(s[from..t.len()])
+    o
+}
+
+/// A small heart that beats while something is going on.
+priv fn pulse_line(mut b: Body, say: str, x: f32, y: f32) -> f32 {
+    b.movers.push(.Heart { x, y: y + 5.0, h: 18.0 })
+    let c = b.u.s.soft
+    if !say.is_empty() { let _ = b.u.word(vein.SOFT, 13.0, say, x + 26.0, y + 14.0, 400.0, c) }
+    32.0
+}
+
+priv fn tool_icon(t: str) -> str {
+    match t {
+        "list_vault" | "make_vault_folder" => "vessel", "find_file" | "search_notes" | "search_pages" => "search", "read_note" => "cell", "read_pages" | "document_info" | "create_pdf" | "make_pdf" => "film", "save_pdf" => "save",
+        "link_in_note" => "link", "create_note" | "append_to_note" | "edit_note" => "rename", "view_image" | "inspect_image" | "search_images" | "fetch_image" | "find_pictures" | "fetch_picture" => "image", _ => "tool",
+    }
+}
+
+priv fn thought(mut b: Body, i: u64, id: str, key: str, text: str, now: bool, x: f32, y: f32, w: f32, top: f32, room: f32, tab: u64) -> f32 {
+    let (h, open) = fold_row(mut b, i, id, key, "brain", if now { "Thinking it through" } else { "What it thought" }, "", b.u.s.faint, x, y, w)
+    if !open { return h + 4.0 }
+    let c = b.u.s.line
+    let th = said(mut b, "$key:t", text, x + 23.0, y + h, w - 23.0, 13.0, top, room, tab)
+    b.u.l.rect(x + 6.0, y + h, 2.0, th, c)
+    h + th + 10.0
+}
+
+/// What a tool was told and what it gave, for whoever wants to know.
+/// The pictures among some pieces in rows, small, `tall` high and at most `most` of them. From the
+/// right for what the person attached.
+priv fn shots(mut b: Body, v: Vec<atrium.mcp.Piece>, x: f32, y: f32, w: f32, tall: f32, end: bool, most: u64) -> f32 {
+    let list: Vec<(str, f32)> = []
+    for p in v { if list.len() < most { if p is .Filed { name, .. } {
+        let src = "talk:$name"
+        let (pw, ph): (f32, f32) = b.g.sizes.get_cloned(src) ?? (4.0, 3.0)
+        list.push((src, vein.within32(tall * pw / std.f32.max(ph, 1.0), 40.0, w)))
+    } } }
+    if list.len() == 0 { return 0.0 }
+    let cy = y
+    let i: u64 = 0
+    while i < list.len() {
+        let (n, all) = (i, 0.0f32)
+        while n < list.len() && (n == i || all + list[n].1 <= w) { all += list[n].1 + 6.0; n += 1 }
+        let cx = if end { x + w - all + 6.0 } else { x }
+        for k in i..n { let had = b.u.hung.len(); atrium.leaf.picture(mut b.u, mut b.g, list[k].0, cx, cy, list[k].1, tall); b.u.hung.truncate(had); b.u.l.ring(cx, cy, list[k].1, tall, 4.0, 1.0, b.u.s.line); cx += list[k].1 + 6.0 }
+        cy += tall + 6.0
+        i = n
+    }
+    cy - y
+}
+
+priv fn result(mut b: Body, key: str, tool: str, args: str, pieces: Vec<atrium.mcp.Piece>, x: f32, y: f32, w: f32) -> f32 {
+    let sk = b.u.s
+    let o: str = ""
+    let pics: u64 = 0
+    for p in pieces { match p { .Text(s) => { if !o.is_empty() { o.push("\n") }; o.push(s) }, _ => pics += 1 } }
+    if o.len() > 1500 { o = "${o[0..std.text.floor_char_boundary(o, 1500)]}…" }
+    if pics > 0 { o.push("\n${atrium.txt.plural(pics, "picture", "pictures")}") }
+    let said_ = "$tool ${if args.trim() == "{}" { "" } else { args.clone() }}"
+    let cy = y + 8.0
+    let _ = key
+    let h1 = b.u.para(vein.MONO, 11.5, said_, x + 10.0, cy, w - 20.0, sk.faint)
+    let h2 = b.u.para(vein.SOFT, 12.5, o.trim(), x + 10.0, cy + h1 + 6.0, w - 20.0, sk.soft)
+    let h3 = if pics > 0 { shots(mut b, pieces, x + 10.0, cy + h1 + h2 + 14.0, w - 20.0, 120.0, false, 24) + 8.0 } else { 0.0 }
+    b.u.l.ring(x, y + 2.0, w, h1 + h2 + h3 + 20.0, 8.0, 1.0, sk.line)
+    h1 + h2 + h3 + 30.0
+}
+
+/// What the person said stands to the right, on a sheet of its own.
+priv fn own_words(mut b: Body, t: atrium.talk.Turn, key: str, x: f32, y0: f32, w: f32, size: f32, top: f32, room: f32, tab: u64) -> f32 {
+    let sk = b.u.s
+    let y = y0
+    for q in 0..t.bits.len() {
+        match t.bits[q] {
+            .Sheet { name, pieces } => {
+                let cw = std.f32.min(b.u.measure(vein.SOFT, 12.5, name) + 42.0, w)
+                b.u.l.round(x + w - cw, y, cw, 28.0, 8.0, sk.side)
+                b.u.l.ring(x + w - cw, y, cw, 28.0, 8.0, 1.0, sk.line)
+                b.u.icon("clip", x + w - cw + 10.0, y + 7.0, 14.0, sk.art)
+                let _ = b.u.word(vein.SOFT, 12.5, name, x + w - cw + 31.0, y + 14.0, cw - 40.0, sk.ink)
+                y += 34.0
+                y += shots(mut b, pieces, x, y, w, 130.0, true, 6)
+            },
+            .Text(s) => {
+                let k = "$key:$q"
+                // As wide as the words need, up to most of the column.
+                let most = w * 0.86 - 28.0
+                let long: f32 = 0.0
+                if s.len() < 300 { for l in s.split("\n") { long = std.f32.max(long, b.u.measure(vein.SOFT_BOLD, size, l) + 4.0) } } else { long = most }
+                let tw = vein.within32(long, 24.0, most)
+                let bx = x + w - tw - 28.0
+                // The sheet lies under the words, so their height comes first.
+                let h = if b.tall.get_cloned_str(k) is .Some(z) && z.0 == talk_sig(b, s, tw, size) { z.1 } else { let l = sheet_for(mut b, k, s, tw, size); b.leaves[l].doc.h }
+                b.u.l.round(bx, y, tw + 28.0, h + 18.0, 14.0, sk.lift)
+                let _ = said(mut b, k, s, bx + 14.0, y + 9.0, tw, size, top, room, tab)
+                y += h + 22.0
+            },
+            _ => (),
+        }
+    }
+    y - y0
+}
+
+// ── What the buttons do ─────────────────────────────────────────────────────────────────────
+
+/// A link in a talk: a file that is open is shown where it is. Another opens in the other pane when
+/// there is one, else in a tab of its own, so that the talk is still there.
+priv fn talk_link(mut b: Body, tab: u64, to: str, how: str) needs { std.sys.Fs } {
+    let .Some(q) = atrium.app.where_tab(b.app, tab) else { return }
+    let h = std.text.find(to, "#") ?? to.len()
+    let name = to[0..h].trim().clone()
+    let part = to[h..to.len()].clone()
+    let i = atrium.index.resolve(b.app.ix, name, "") ?? (atrium.tools.locate(b.app, name) ?? b.app.ix.files.len())
+    if i >= b.app.ix.files.len() || !b.app.ix.files[i].alive { atrium.app.drip(mut b.app, "There is no \"$name\" ${if atrium.app.is_plain(b.app) { "in this vault" } else { "in this corpus" }}.", true); return }
+    let p = b.app.ix.files[i].path.clone()
+    b.app.active = q.0
+    if how == "0" { for g in 0..b.app.groups.len() { for k in 0..b.app.groups[g].tabs.len() { if b.app.groups[g].tabs[k].at is .File(f) && f == p {
+        b.app.active = g
+        b.app.groups[g].at = k
+        tell(mut b, "follow", ["$p$part", "", "0"])
+        return
+    } } } }
+    let way = "1"
+    if b.app.groups.len() > 1 && !b.app.narrow && how == "0" { atrium.app.next_pane(mut b.app); if atrium.app.tab_of(b.app) is .Some(t) { if !(t.at is .Chat(_)) && !t.pinned { way = "0" } } }
+    tell(mut b, "follow", ["$p$part", "", way])
+}
+
+/// Carries out something for the cyborgs. `val` is what a field holds or where a menu hangs.
+fn ai_do(mut b: Body, cmd: str, arg: str, val: str) needs { std.sys.Fs } {
+    b.dirty = true
+    let bar = atrium.http.spot(arg, "|") ?? arg.len()
+    let id = arg[0..bar].clone()
+    let rest = if bar < arg.len() { arg[bar + 1..arg.len()].clone() } else { "" }
+    match cmd {
+        "open" => { b.app.menu = .None; b.app.pal = .None; b.ai.drawer = false; b.ai.panel = ""; if chat_here(b) is .Some(c) { if c.1 != id { atrium.app.swap_chat(mut b.app, c.1, id) } } else { atrium.app.show_chat(mut b.app, id) }; return },
+        "new" => { b.ai.drawer = false; b.ai.panel = ""; b.app.menu = .None; let n = atrium.app.chat_id(mut b.app); atrium.app.swap_chat(mut b.app, id, n); return },
+        "side" => { atrium.app.set_pref(mut b.app, "ai_side", if atrium.app.pref(b.app, "ai_side") == "on" { "off" } else { "on" }); return },
+        "drawer" => { b.ai.drawer = !b.ai.drawer; return },
+        "find" => { if !b.ai.drawer { atrium.app.set_pref(mut b.app, "ai_side", "on") }; b.u.input = .None; b.u.want = "talkseek"; return },
+        "seek" => { atrium.ai.seek(mut b, val); return },
+        "unseek" => { atrium.ai.seek(mut b, ""); b.u.input = .None; b.u.want = ""; return },
+        "panel" => { b.u.input = .None; if b.ai.panel == rest { b.ai.panel = "" } else { b.ai.panel = rest.clone(); if rest == "models" { atrium.ai.ask_models(mut b); if !b.app.touch { b.u.want = "findmodel" } } }; return },
+        "shut" => { b.ai.panel = ""; b.ai.drawer = false; b.u.input = .None; b.u.want = ""; return },
+        "asking" => { atrium.app.set_pref(mut b.app, "ai_ask", rest); b.ai.panel = ""; return },
+        "think" => { atrium.app.set_pref(mut b.app, "ai_think", rest); return },
+        "load" => { atrium.ai.load(mut b, rest); return },
+        "unload" => { atrium.ai.unload(mut b, rest); return },
+        "fav" => { let v = [l.clone() for l in atrium.app.pref(b.app, "ai_fav").split("\n") if !l.is_empty()]; if v.contains(rest) { v.retain { l => l != rest } } else { v.push(rest.clone()) }; atrium.app.set_pref(mut b.app, "ai_fav", std.text.join(v, "\n")); return },
+        "model" => { b.app.menu = .None; b.ai.panel = ""; b.u.input = .None; atrium.ai.choose(mut b, if bar < arg.len() { rest } else { arg }); return },
+        "auto-fold" => { atrium.app.set_pref(mut b.app, "ai_fold", if atrium.app.pref(b.app, "ai_fold") == "on" { "off" } else { "on" }); return },
+        "talk-menu" => { talk_menu(mut b, id, val); return },
+        "rename-talk" => { b.app.menu = .None; b.ai.renaming = id; b.u.input = .None; b.u.want = "talkname"; return },
+        "named" => { if b.ai.renaming == id { b.ai.renaming = ""; atrium.ai.rename(mut b, id, val) }; return },
+        "unnamed" => { b.ai.renaming = ""; b.u.input = .None; return },
+        "hold" => { b.app.menu = .None; atrium.ai.hold(mut b, id); return },
+        "forget" => { b.app.menu = .None; forget_talk(mut b, id); return },
+        "secret" => { if !val.trim().is_empty() { let v = val.trim().clone(); b.ai.keys.insert(arg.clone(), v.clone()); b.asks.push(atrium.app.Fx { name: "secret", args: [arg.clone(), v] }); if arg.starts_with("srv-") { let s = arg[4..arg.len()].clone(); atrium.ai.change_kin(mut b, s, "", "") } else if arg == "pdf" { atrium.ai.change_kin(mut b, "pdf", "", "") } else { atrium.ai.changed(mut b, "ai_url"); atrium.ai.ask_models(mut b) } }; return },
+        "web" => { b.fs.push(atrium.app.Fx { name: "url", args: [arg.clone()] }); return },
+        "unkey" => { let _ = b.ai.keys.remove(arg); b.asks.push(atrium.app.Fx { name: "secret", args: [arg.clone(), ""] }); if arg == "claude" || arg == "gemini" || arg == "open" { atrium.ai.changed(mut b, "ai_url") }; return },
+        "pref" => { if atrium.app.pref(b.app, arg) != val.trim() { atrium.app.set_pref(mut b.app, arg, val.trim()); atrium.ai.changed(mut b, arg) }; return },
+        "check" => { atrium.ai.changed(mut b, "ai_url"); atrium.ai.ask_models(mut b); return },
+                "kin-new" => { b.ai.adding = !b.ai.adding; b.u.input = .None; if b.ai.adding { b.u.want = "kin:url:" }; return },
+        "kin-add" | "kin-made" => { let v = (if cmd == "kin-add" { arg } else { val }).trim().clone(); b.ai.adding = false; b.u.input = .None; if !v.is_empty() { b.ai.kin = atrium.ai.add_kin(mut b, "", if v.contains("://") { v } else { "http://$v" }, false) }; return },
+        "kin-open" => { b.ai.kin = if b.ai.kin == arg { "" } else { arg.clone() }; b.u.input = .None; return },
+        "kin-drop" => { atrium.ai.drop_kin(mut b, arg); b.ai.kin = ""; return },
+        "kin-set" => { let k = atrium.http.spot(rest, "|") ?? rest.len(); let what = rest[0..k].clone(); let to = if k < rest.len() { rest[k + 1..rest.len()].clone() } else { val.clone() }; atrium.ai.change_kin(mut b, id, what, to); return },
+        "kin-try" => { atrium.ai.change_kin(mut b, arg, "", ""); return },
+        "tool-switch" => { atrium.ai.switch_tool(mut b, id, rest); return },
+        "tool-free" => { let v = [l.clone() for l in atrium.app.pref(b.app, "ai_free").split("\n") if !l.is_empty()]; if v.contains(arg) { v.retain { l => l != arg } } else { v.push(arg.clone()) }; atrium.app.set_pref(mut b.app, "ai_free", std.text.join(v, "\n")); return },
+        "copy-text" => { b.asks.push(atrium.app.Fx { name: "copy", args: [arg.clone()] }); atrium.app.drip(mut b.app, "Copied.", false); return },
+        "words" => { own_note(mut b); return },
+        "pages" => { let t = if val.is_empty() { if b.u.input is .Some(n) && n.key == "pages" { n.text.clone() } else { "" } } else { val.clone() }; b.u.input = .None; pages_chosen(mut b, t); return },
+        "pin-file" => { b.app.pal = .None; b.app.menu = .None; if chat_here(b) is .Some(c) { pin_file(mut b, c.1, arg) }; return },
+        "add-from" => { b.app.menu = .None; atrium.app.palette(mut b.app, .Pin); return },
+        "add-out" => { b.app.menu = .None; b.asks.push(atrium.app.Fx { name: "chat-file", args: [] }); return },
+        _ => (),
+    }
+    let .Some(i) = atrium.ai.index(b, id) else { return }
+    let k = std.num.parse_u64(rest) ?? 0
+    match cmd {
+        "send" => talk_send(mut b, id),
+        "stop" => atrium.ai.stop(mut b, i),
+        "again" => atrium.ai.again(mut b, i, k + 1),
+        "retry" => { b.ai.chats[i].follow = true; atrium.ai.retry(mut b, i) },
+        "end" => b.ai.chats[i].follow = true,
+        "flip" => { if b.ai.chats[i].open.contains(rest) { let _ = b.ai.chats[i].open.remove(rest) } else { b.ai.chats[i].open.insert(rest, true) }; b.ai.chats[i].follow = false },
+        "hop" => { let v = [std.num.parse_u64(x) ?? 0 for x in rest.split("|")]; if v.len() == 2 { b.ai.chats[i].follow = false; atrium.ai.hop(mut b, i, v[0], v[1]) } },
+        "decide" => if atrium.http.spot(rest, "|") is .Some(c) { atrium.ai.decide(mut b, i, std.num.parse_u64(rest[0..c].clone()) ?? 0, rest[c + 1..rest.len()].clone()) },
+        "fold" => { b.ai.panel = ""; b.ai.chats[i].follow = true; atrium.ai.fold_talk(mut b, i) },
+        "cut" => { atrium.ai.cut_from(mut b, i, k); atrium.app.drip_act(mut b.app, "Taken away.", false, "Put it back", ai_msg("uncut", id)) },
+        "uncut" => atrium.ai.uncut(mut b, i),
+        "split" => { let n = atrium.app.chat_id(mut b.app); atrium.ai.split(mut b, i, k, n); atrium.app.swap_chat(mut b.app, id, n) },
+        "unqueue" => if k < b.ai.chats[i].queue.len() { let _ = b.ai.chats[i].queue.remove(k) catch { _ => return } },
+        "mic" => if b.ai.mic.on { atrium.ai.hush(mut b, true) } else { atrium.ai.listen_to(mut b, id) },
+        "unmic" => atrium.ai.hush(mut b, false),
+        "add" => add_menu(mut b, id, val),
+        "unpin" => if k < b.ai.chats[i].pins.len() { let _ = b.ai.chats[i].pins.remove(k) catch { _ => return } },
+        "pin-text" | "pin-picture" => if k < b.ai.chats[i].pins.len() { let on = cmd == "pin-picture"; if b.ai.chats[i].pins[k].picture != on { b.ai.chats[i].pins[k].picture = on; atrium.ai.fill_pin(mut b, i, k) } },
+        "pinned" => if k < b.ai.chats[i].pins.len() { let p = b.ai.chats[i].pins[k].clone(); if has_pages(p.path) { ask_pages(mut b, p.path, p.pages, "$id|$k") } },
+        "copy" => if k < b.ai.chats[i].turns.len() { let t = turn_text(b.ai.chats[i].turns[k]); b.asks.push(atrium.app.Fx { name: "copy", args: [t] }); atrium.app.drip(mut b.app, "Copied.", false) },
+        "note" => if k < b.ai.chats[i].turns.len() {
+            let t = turn_text(b.ai.chats[i].turns[k])
+            let name = atrium.app.clean_path(b.ai.chats[i].name.replace("/", " ").replace("…", "").replace(".", " "))
+            let dir = atrium.app.new_dir(b.app, "")
+            let p = atrium.index.free_path(b.app.ix, dir, if name.is_empty() { "Answer" } else { name }, ".md")
+            let l = linked(b, t)
+            atrium.app.write_new(mut b.app, p, "$l\n")
+            atrium.app.drip_act(mut b.app, atrium.app.say(b.app, "Made a cell of it."), false, "Open", .Open { path: p, how: atrium.app.TAB })
+        },
+        "edit" => if k < b.ai.chats[i].turns.len() && b.ai.chats[i].busy is .No {
+            let q = turn_text(b.ai.chats[i].turns[k])
+            // What was attached goes back beside the question.
+            b.ai.chats[i].pins = []
+            for z in b.ai.chats[i].turns[k].bits.clone() { if z is .Sheet { name, pieces } { b.ai.chats[i].pins.push(atrium.ai.Pin { name: name.clone(), path: "", pages: "", picture: false, pieces: pieces.clone(), ready: true, job: 0, bad: "" }) } }
+            b.ai.chats[i].changing = .Some(k)
+            b.ai.chats[i].error = ""
+            fill_pen(mut b, id, q)
+        },
+        "unchange" => { b.ai.chats[i].changing = .None; b.ai.chats[i].pins = []; fill_pen(mut b, id, "") },
+        "whole" => whole_note(mut b, i),
+        _ => (),
+    }
+}
+
+/// The words of a turn, without what tools said.
+priv fn turn_text(t: atrium.talk.Turn) -> str { let o: str = ""; for q in t.bits { if q is .Text(s) { if !o.is_empty() { o.push("\n\n") }; o.push(s.trim()) } }; o }
+
+/// Puts words on the page to write on.
+priv fn fill_pen(mut b: Body, id: str, t: str) { for e in 0..b.eds.len() { if b.eds[e].path == "chat:$id" { b.eds[e].load(t, b.app.now); let n = b.eds[e].text.len(); b.eds[e].go(n, false); b.eds[e].focused = true } } }
+
+/// Words that were spoken go where the caret is.
+pub fn dictated(mut b: Body, id: str, t: str) {
+    for e in 0..b.eds.len() { if b.eds[e].path == "chat:$id" {
+        let old = b.eds[e].text.clone()
+        let at = std.num.min(b.eds[e].b, old.len())
+        let gap = if at > 0 && !old[0..at].ends_with(" ") && !old[0..at].ends_with("\n") { " " } else { "" }
+        let s = "$gap$t"
+        b.eds[e].load("${old[0..at]}$s${old[at..old.len()]}", b.app.now)
+        b.eds[e].go(at + s.len(), false)
+        b.eds[e].focused = true
+    } }
+    b.dirty = true
+}
+
+/// Sends what stands on the page.
+priv fn talk_send(mut b: Body, id: str) needs { std.sys.Fs } {
+    let .Some(i) = atrium.ai.index(b, id) else { return }
+    let .Some(e) = b.eds.find_index({ q => q.path == "chat:$id" }) else { return }
+    let t = b.eds[e].text.clone()
+    if atrium.ai.say(mut b, i, t) {
+        let tab = b.eds[e].id
+        let n = atrium.ed.Ed.new(tab, "chat:$id", "")
+        n.source = true
+        n.focused = true
+        b.eds[e] = n
+    } else if b.ai.chats[i].pins.find_index({ p => !p.ready }) is .Some(_) { atrium.app.drip(mut b.app, "The attached pages are still being read.", false) }
+}
+
+/// Keys that mean something else while one writes to a cyborg. True when used.
+priv fn chat_key(mut b: Body, k: str, mods: u8) -> bool needs { std.sys.Fs } {
+    let .Some(c) = chat_here(b) else { return false }
+    if b.app.modal is .Some(_) { return false }
+    if k == "Escape" && (!b.ai.panel.is_empty() || b.ai.drawer) { ai_do(mut b, "shut", c.1, ""); return true }
+    if b.u.input is .Some(_) { return false }
+    match k {
+        "Enter" => {
+            let send = if atrium.app.pref(b.app, "ai_enter") == "on" { mods & SHIFT == 0 } else { mods & CTRL != 0 }
+            if !send { return false }
+            if b.ai.mic.on { atrium.ai.hush(mut b, true); return true }
+            ai_do(mut b, "send", c.1, "")
+            true
+        },
+        "Escape" => if b.ai.mic.on { atrium.ai.hush(mut b, false); true } else if atrium.ai.index(b, c.1) is .Some(i) {
+            if !(b.ai.chats[i].busy is .No) { atrium.ai.stop(mut b, i); true } else if b.ai.chats[i].changing is .Some(_) { ai_do(mut b, "unchange", c.1, ""); true } else { false }
+        } else { false },
+        "PageUp" | "PageDown" => {
+            if b.u.scrolls.find_index({ s => s.key == "chat:${c.0}" }) is .Some(s) { let h = b.u.scrolls[s].h - 60.0; b.u.wheel(s, if k == "PageUp" { -h } else { h }); if k == "PageUp" { if atrium.ai.index(b, c.1) is .Some(i) { b.ai.chats[i].follow = false } } }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Whether a file can go along with a question by itself: a picture or a text.
+pub fn chat_likes(name: str) -> bool {
+    let e = atrium.txt.ext(name)
+    atrium.md.media_of(e) is .Image || ["txt", "md", "csv", "tsv", "json", "xml", "html", "htm", "py", "js", "ts", "c", "h", "cpp", "rs", "go", "java", "sh", "yaml", "yml", "toml", "ini", "log", "tex", "css", "sql", "srt", "blood"].find_index({ q => q == e }) is .Some(_)
+}
+
+pub fn chat_open(b: Body) -> bool { chat_here(b) is .Some(_) && b.u.input is .None && b.app.modal is .None }
+
+/// Text longer than this is attached when it is pasted, as on the page of llama.cpp.
+const PASTED: u64 = 3000
+
+/// Whether something pasted or dropped belongs to the talk that is open: a long text or a picture is
+/// attached to the question. The bytes are those of a file, `name` is what it is called.
+pub fn chat_takes(mut b: Body, name: str, data: Vec<u8>) -> bool {
+    let .Some(c) = chat_here(b) else { return false }
+    if b.u.input is .Some(_) || b.app.modal is .Some(_) { return false }
+    let .Some(i) = atrium.ai.index(b, c.1) else { return false }
+    let e = atrium.txt.ext(name)
+    if atrium.md.media_of(e) is .Image { if atrium.tools.picture(data, atrium.tools.side(b.app)) is .Some(q) { atrium.ai.pin_piece(mut b, i, name, [.Picture { mime: q.0, data: q.1 }]); return true }; return false }
+    if chat_likes(name) && data.len() < 2_000_000 { atrium.ai.pin_piece(mut b, i, name, [.Text(std.text.from_utf8_lossy(data))]); return true }
+    false
+}
+
+pub fn chat_long(mut b: Body, t: str) -> bool { if t.len() < PASTED { return false }; let n = "Pasted text.txt"; chat_takes(mut b, n, std.slice.to_vec(std.bytes.of_str(t))) }
+
+/// Attaches a file of the corpus to the talk that is open. False when none is.
+pub fn chat_pins(mut b: Body, path: str) -> bool { let .Some(c) = chat_here(b) else { return false }; pin_file(mut b, c.1, path); true }
+
+priv fn hang(mut b: Body, at: str, title: str, items: Vec<atrium.app.Item>) {
+    let v = [std.num.parse_f64(q) ?? 0.0 for q in at.split(",")]
+    b.app.menu = .Some(atrium.app.Menu { x: if v.len() > 0 { v[0] } else { 0.0 }, y: if v.len() > 1 { v[1] } else { 0.0 }, title: title.clone(), items: items.clone() })
+}
+
+/// What can be done with a talk in the list.
+priv fn talk_menu(mut b: Body, id: str, at: str) {
+    let held = b.ai.list.find_index({ l => l.id == id && l.pin }) is .Some(_)
+    let v: Vec<atrium.app.Item> = [
+        atrium.app.Item { label: "Rename", icon: "rename", msg: ai_msg("rename-talk", id) },
+        atrium.app.Item { label: if held { "Don't keep at the top" } else { "Keep at the top" }, icon: "pin", msg: ai_msg("hold", id) },
+    ]
+    if atrium.ai.index(b, id) is .Some(_) { v.push(atrium.app.Item { label: "Make a cell of the whole talk", icon: "cell-plus", msg: ai_msg("whole", id) }) }
+    v.push(atrium.app.Item { label: "Forget this talk", icon: "trash", msg: ai_msg("forget", id), danger: true, line: true })
+    hang(mut b, at, "", v)
+}
+
+/// The whole talk as a cell.
+priv fn whole_note(mut b: Body, i: u64) {
+    b.app.menu = .None
+    let o: str = ""
+    for t in b.ai.chats[i].turns {
+        if atrium.talk.is_fold(t) { continue }
+        let s = turn_text(t)
+        for q in t.bits { if t.mine && q is .Sheet { name, .. } { s = "[$name]\n\n$s" } }
+        if s.trim().is_empty() { continue }
+        if t.mine { for l in s.split("\n") { o.push("> $l\n") }; o.push("\n") } else { o.push("${linked(b, s)}\n\n") }
+    }
+    let name = atrium.app.clean_path(b.ai.chats[i].name.replace("/", " ").replace("…", "").replace(".", " "))
+    let p = atrium.index.free_path(b.app.ix, atrium.app.new_dir(b.app, ""), if name.is_empty() { "Talk" } else { name }, ".md")
+    atrium.app.write_new(mut b.app, p, o)
+    atrium.app.drip_act(mut b.app, atrium.app.say(b.app, "Made a cell of it."), false, "Open", .Open { path: p, how: atrium.app.TAB })
+}
+
+/// What lies open beside the talk comes first, then everything else.
+priv fn add_menu(mut b: Body, id: str, at: str) {
+    let v: Vec<atrium.app.Item> = []
+    let _ = id
+    for g in b.app.groups { for i in 0..g.tabs.len() {
+        let .File(p) = g.tabs[i].at else { continue }
+        if v.len() > 8 { break }
+        let id2 = g.tabs[i].id
+        if has_pages(p) && i == g.at { if b.films.find_index({ f => f.id == id2 }) is .Some(f) { let n = b.films[f].page + 1; v.push(atrium.app.Item { label: "Page $n of ${atrium.txt.base(p)}", icon: "film", msg: ai_msg("pin-file", "$p#$n") }) } }
+        let has = v.find_index({ q => q.msg is .Ai { arg, .. } && arg == p }) is .Some(_)
+        if !has && !(atrium.md.media_of(atrium.app.ext_of(p)) is .Video | .Audio) { v.push(atrium.app.Item { label: if has_pages(p) { "Pages of ${atrium.txt.base(p)}…" } else { atrium.txt.base(p) }, icon: atrium.app.icon_of(p), msg: ai_msg("pin-file", p) }) }
+    } }
+    v.push(atrium.app.Item { label: "A file of this corpus…", icon: "search", msg: ai_msg("add-from", ""), line: v.len() > 0 })
+    v.push(atrium.app.Item { label: "A file from this computer…", icon: "folder", msg: ai_msg("add-out", "") })
+    hang(mut b, at, "", v)
+}
+
+/// `path#52` is one page; a document without pages named asks which.
+priv fn pin_file(mut b: Body, id: str, arg: str) {
+    let .Some(i) = atrium.ai.index(b, id) else { return }
+    let c = atrium.http.last(arg, "#") ?? arg.len()
+    let p = arg[0..c].clone()
+    let picture = atrium.app.pref(b.app, "ai_pages") == "image"
+    if c < arg.len() { atrium.ai.pin(mut b, i, p, arg[c + 1..arg.len()].clone(), picture); return }
+    if has_pages(p) { ask_pages(mut b, p, "", "$id|") } else { atrium.ai.pin(mut b, i, p, "", false) }
+}
+
+priv fn ask_pages(mut b: Body, p: str, now: str, to: str) {
+    let n: u64 = 0
+    for f in b.films { if f.path == p { n = f.count() } }
+    b.app.modal = .Some(.Pages { path: p.clone(), pages: now.clone(), of: n, to: to.clone() })
+    b.u.input = .None
+    b.u.want = "pages"
+}
+
+/// The pages were chosen.
+fn pages_chosen(mut b: Body, text: str) {
+    let .Some(m) = b.app.modal else { return }
+    let .Pages { path, to, .. } = m else { return }
+    let (p, t) = (path.clone(), to.clone())
+    b.app.modal = .None
+    b.dirty = true
+    let bar = atrium.http.spot(t, "|") ?? t.len()
+    let .Some(i) = atrium.ai.index(b, t[0..bar].clone()) else { return }
+    let k = t[std.num.min(bar + 1, t.len())..t.len()].clone()
+    let pages = text.trim().replace(" ", "")
+    if k.is_empty() { let picture = atrium.app.pref(b.app, "ai_pages") == "image"; atrium.ai.pin(mut b, i, p, pages, picture); return }
+    let n = std.num.parse_u64(k) ?? 0
+    if n >= b.ai.chats[i].pins.len() { return }
+    let old = b.ai.chats[i].pins[n].picture
+    let _ = b.ai.chats[i].pins.remove(n) catch { _ => return }
+    atrium.ai.pin(mut b, i, p, pages, old)
+}
+
+priv fn forget_talk(mut b: Body, id: str) needs { std.sys.Fs } {
+    if atrium.ai.index(b, id) is .Some(i) { atrium.ai.stop(mut b, i) }
+    let open = b.app.groups.find_index({ g => g.tabs.find_index({ t => t.at is .Chat(c) && c == id }) is .Some(_) }) is .Some(_)
+    b.ai.chats.retain { c => c.id != id }
+    atrium.ai.forget(mut b, id)
+    if open { let n = atrium.app.chat_id(mut b.app); atrium.app.swap_chat(mut b.app, id, n) }
+}
+
+/// A person's own instructions are a cell like any other, so they can be long and well kept.
+priv fn own_note(mut b: Body) needs { std.sys.Fs } {
+    let p = atrium.app.conf(b.app, "ai_note")
+    if p.is_empty() || atrium.index.find(b.app.ix, p) is .None {
+        if p.is_empty() { p = atrium.index.free_path(b.app.ix, "", if atrium.app.is_plain(b.app) { "AI instructions" } else { "Cyborg instructions" }, ".md"); atrium.app.set_conf(mut b.app, "ai_note", p) }
+        atrium.app.write_new(mut b.app, p, "")
+    }
+    b.app.modal = .None
+    atrium.app.open(mut b.app, p, atrium.app.TAB)
+}

@@ -1,0 +1,72 @@
+/// The network of the driver: plain sockets that are asked in turn, for trying the talks and the
+/// server against real programs. The app for Windows has its own.
+namespace atrium.drive
+
+pub struct Wired { ears: Vec<std.os.Fd>, lines: Vec<Line>, next: u64 }
+struct Line { id: u64, fd: std.os.Fd }
+
+pub fn Wired.new() -> Wired { Wired { ears: [], lines: [], next: 0 } }
+
+fn Wired.over(move w: Wired) needs { std.sys.Net } {
+    let Wired { ears, lines, next: _ } = move w
+    std.Vec.drain_with(move ears, { move e => std.sys.Net.close_quiet(move e) })
+    std.Vec.drain_with(move lines, { move l => { let Line { id: _, fd } = move l; std.sys.Net.close_quiet(move fd) } })
+}
+
+fn Wired.shut(mut w: Wired, id: u64) needs { std.sys.Net } {
+    let i: u64 = 0
+    while i < w.lines.len() {
+        if w.lines[i].id == id { let l = w.lines.swap_remove(i) catch { _ => return }; let Line { id: _, fd } = move l; std.sys.Net.close_quiet(move fd); return }
+        i += 1
+    }
+}
+
+/// Does what the app wants of the network and tells it what came.
+fn Wired.turn(mut w: Wired, mut b: atrium.body.Body) needs { std.sys.Net, std.sys.Fs } {
+    for x in std.mem.replace(mut b.wire.wants, Vec.new<atrium.wire.Want>()) {
+        match x {
+            .Listen { port, .. } => {
+                let why = ""
+                try { let e = std.sys.Net.listen(std.sys.SocketAddr.unspecified(port.to_u16()), std.sys.ListenOptions {})?; std.sys.Net.set_nonblocking(e, true) catch { std.sys.IoError { .. } => () }; w.ears.push(move e) } catch { std.sys.IoError { .. } => why = "The port is taken." }
+                atrium.ai.heard(mut b, if why.is_empty() { .Listening { port, homes: ["127.0.0.1"] } } else { .Unheard(why) })
+            },
+            .Deaf => while w.ears.len() > 0 { let e = w.ears.swap_remove(0) catch { _ => break }; std.sys.Net.close_quiet(move e) },
+            .Dial { id, host, port, tls } => {
+                let h = if host == "localhost" { "127.0.0.1" } else { host.clone() }
+                let ok = !tls
+                try {
+                    if ok {
+                        let f = std.sys.Net.connect(std.sys.SocketAddr.parse_ip(h, port.to_u16())?, .Some(std.os.Timespec { sec: 3, nsec: 0 }))?
+                        std.sys.Net.set_nonblocking(f, true) catch { std.sys.IoError { .. } => () }
+                        w.lines.push(Line { id, fd: move f })
+                    }
+                } catch { _ => ok = false }
+                atrium.ai.heard(mut b, if ok { .Up(id) } else { .Gone { id, why: "" } })
+            },
+            .Send { id, bytes } => {
+                let ok = true
+                for l in w.lines { if l.id == id { try { std.sys.Net.set_nonblocking(l.fd, false)?; std.sys.Net.send(l.fd, bytes)?; std.sys.Net.set_nonblocking(l.fd, true)? } catch { std.sys.IoError { .. } => ok = false } } }
+                if !ok { w.shut(id); atrium.ai.heard(mut b, .Gone { id, why: "" }) }
+            },
+            .Pour { id, path, size } => {
+                let d = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => Vec.new<u8>() }
+                d.resize_u8(size, 0u8)
+                let ok = true
+                let t: Vec<u8> = std.slice.to_vec(std.bytes.of_str(atrium.mcp.b64(d)))
+                for l in w.lines { if l.id == id { try { std.sys.Net.set_nonblocking(l.fd, false)?; std.sys.Net.send(l.fd, t)?; std.sys.Net.set_nonblocking(l.fd, true)? } catch { std.sys.IoError { .. } => ok = false } } }
+                if !ok { w.shut(id); atrium.ai.heard(mut b, .Gone { id, why: "" }) }
+            },
+            .Shut(id) => { w.shut(id); if id >= atrium.wire.CALLED { atrium.ai.heard(mut b, .Gone { id, why: "" }) } },
+        }
+    }
+    for i in 0..w.ears.len() { try { let f = std.sys.Net.accept_nonblocking(w.ears[i])?; w.next += 1; let id = atrium.wire.CALLED + w.next; atrium.ai.heard(mut b, .Came { id, peer: "127.0.0.1" }); w.lines.push(Line { id, fd: move f }) } catch { std.sys.IoError { .. } => () } }
+    let gone: Vec<u64> = []
+    for l in w.lines {
+        let o = std.bytes.Bytes.new()
+        let end = false
+        try { end = std.sys.Net.recv_upto(l.fd, mut o, 60000)? == 0 } catch { std.sys.IoError { kind, .. } => end = !(kind is .WouldBlock) }
+        if o.len() > 0 { atrium.ai.heard(mut b, .Bytes { id: l.id, data: std.slice.to_vec(o) }) }
+        if end { gone.push(l.id) }
+    }
+    for id in gone { w.shut(id); atrium.ai.heard(mut b, .Gone { id, why: "" }) }
+}

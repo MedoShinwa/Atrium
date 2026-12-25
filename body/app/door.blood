@@ -1,0 +1,389 @@
+/// What the world tells the app: files read, files changed outside, fingers on the map and the
+/// dish. Each event is a name and some words.
+namespace atrium.app
+
+/// Typing quickens the heart; rest brings it back.
+pub fn heart_rate(mut a: App) {
+    let rest = std.num.parse_f64(pref(a, "bpm")) ?? 64.0
+    let now = a.now
+    a.typed.retain { t => now - t < 8000.0 }
+    let want = if pref(a, "effort") == "on" { rest + std.f64.min(a.typed.len().to_f64() * 1.6, 58.0) } else { rest }
+    a.bpm += (want - a.bpm) * 0.35
+    if std.f64.abs(want - a.bpm) < 0.6 { a.bpm = want }
+    if a.bpm != rest && a.stage is .Ready { fx(mut a, "timer", ["900", "heart"]) }
+}
+
+pub fn num(s: str) -> f64 { std.num.parse_f64(s) ?? 0.0 }
+pub fn nat(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+pub fn arg(v: Vec<str>, i: u64) -> str { v.get_cloned(i) ?? "" }
+
+pub fn host(mut a: App, name: str, v: Vec<str>) {
+    match name {
+        "boot" => boot(mut a, v),
+        "recents" => a.recents = recents(arg(v, 0)),
+        "vault" => vault(mut a, v),
+        "dirs" => for d in v { atrium.index.add_dir(mut a.ix, d) },
+        "files" => {
+            let i: u64 = 0
+            while i + 4 < v.len() {
+                let _ = atrium.index.put(mut a.ix, v[i], v[i + 4].clone(), num(v[i + 1]), num(v[i + 2]), nat(v[i + 3]))
+                i += 5
+            }
+        },
+        "loaded" => {
+            atrium.index.relink_all(mut a.ix)
+            a.stage = .Ready
+            a.rows_rev = 0
+            load_workspace(mut a, arg(v, 0))
+            push_keys(mut a)
+            arrived(mut a)
+        },
+        "left" => { let f = blank(a); a = f },
+        "failed" => { if !(a.stage is .Ready) { a.stage = .Welcome }; drip(mut a, arg(v, 0), true) },
+        "say" => drip(mut a, arg(v, 0), arg(v, 1) == "bad"),
+        "edit" => {
+            let p = arg(v, 0)
+            if atrium.index.find(a.ix, p) is .Some(i) {
+                if a.ix.files[i].text != arg(v, 1) {
+                    put_text(mut a, p, arg(v, 1))
+                    fx(mut a, "timer", ["700", "save:$p"])
+                }
+            }
+        },
+        "typed" => for _ in 0..std.num.min(nat(arg(v, 0)), 20) { a.typed.push(a.now) },
+        "wrote" => {
+            a.saving = if a.saving > 0 { a.saving - 1 } else { 0 }
+            if atrium.index.find(a.ix, arg(v, 0)) is .Some(i) { a.ix.files[i].mtime = num(arg(v, 1)) }
+            if pref(a, "sort") == "new" { a.rows_rev = 0 }
+            if a.saving == 0 { fx(mut a, "sound", ["beat"]) }
+        },
+        "unwrote" => {
+            a.saving = if a.saving > 0 { a.saving - 1 } else { 0 }
+            a.dirty.insert(arg(v, 0), true)
+            drip(mut a, "Couldn't save ${atrium.txt.base(arg(v, 0))}: ${arg(v, 1)} Your text is still here; Atrium will try again.", true)
+            fx(mut a, "timer", ["5000", "save:${arg(v, 0)}"])
+        },
+        "disk" => disk(mut a, v),
+        "key" => key(mut a, arg(v, 0)),
+        "bound" => bound(mut a, arg(v, 0), arg(v, 1)),
+        "palkey" => pal_key(mut a, arg(v, 0)),
+        "escape" => dismiss(mut a),
+        "timer" => timer(mut a, arg(v, 0)),
+        "follow" => follow(mut a, arg(v, 0), arg(v, 1), nat(arg(v, 2)).to_u8()),
+        "linkmenu" => link_menu(mut a, arg(v, 0), arg(v, 1), arg(v, 2)),
+        "tag" => on(mut a, .AssayFor("tag:#${arg(v, 0)}"), ""),
+        "tick" => tick(mut a, arg(v, 0), nat(arg(v, 1))),
+        "size" => {
+            let narrow = num(arg(v, 0)) < 900.0
+            if narrow && !a.narrow { a.left = false; a.right = false }
+            if !narrow && a.narrow { a.left = true }
+            a.narrow = narrow
+        },
+        "touch" => { let t = arg(v, 0) == "1"; if a.touch != t { a.touch = t } },
+        "scroll" => { a.tree_top = num(arg(v, 1)); a.tree_h = std.f64.max(num(arg(v, 2)), 100.0) },
+        "group" => { let g = nat(arg(v, 0)); if g < a.groups.len() { a.active = g } },
+        "graph" => graph(mut a, v),
+        "board" => board(mut a, v),
+        "pdfat" => {
+            let p = arg(v, 0)
+            let was = pdf_of(a, p)
+            a.pdfs.retain { x => x.path != p }
+            a.pdfs.push(Pdf { path: p, page: std.num.max(nat(arg(v, 1)), 1), pages: nat(arg(v, 2)), scale: num(arg(v, 3)), thumbs: was.thumbs })
+        },
+        "papers" => { a.papers = []; let i: u64 = 0; while i + 1 < v.len() { a.papers.push(Paper { name: v[i].clone(), path: v[i + 1].clone() }); i += 2 } },
+        "handmade" => hand_made(mut a, arg(v, 0), arg(v, 1)),
+        "stain" => add_stain(mut a, arg(v, 0), arg(v, 1), arg(v, 2), arg(v, 3), arg(v, 4)),
+        "unstain" => drop_stain(mut a, arg(v, 0), nat(arg(v, 1))),
+        "stainopen" => { let p = arg(v, 0); open(mut a, p, SIDE); go_line(mut a, p, nat(arg(v, 1))) },
+        "trash" => a.trash = v.clone(),
+        "bank" => if a.modal is .Some(.Bank { path, .. }) {
+            if path == arg(v, 0) {
+                let s: Vec<(str, str)> = []
+                let i: u64 = 1
+                while i + 1 < v.len() { s.push((v[i].clone(), atrium.txt.bytes(nat(v[i + 1])))); i += 2 }
+                a.modal = .Some(.Bank { path: path.clone(), stamps: s, at: "", text: "" })
+            }
+        },
+        "bankread" => if a.modal is .Some(.Bank { path, stamps, .. }) { a.modal = .Some(.Bank { path: path.clone(), stamps: stamps.clone(), at: arg(v, 0), text: arg(v, 1) }) },
+        "flush" => {
+            save_all(mut a)
+            // While a corpus is still being read its tabs aren't known yet, and the saved ones must stay.
+            if a.stage is .Ready { fx(mut a, "config", ["workspace", workspace_json(a)]) }
+            fx(mut a, "flushed", [])
+        },
+        "unfull" => a.focus = false,
+        "daily" => daily(mut a, clock(a)),
+        "opened" => { let p = arg(v, 0); if atrium.index.find(a.ix, p) is .Some(_) { open(mut a, p, HERE) } },
+        _ => (),
+    }
+}
+
+priv fn recents(s: str) -> Vec<Recent> {
+    let v = parse_json(s)
+    let out: Vec<Recent> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(Recent { path: js(x, "path"), name: js(x, "name") }) } }
+    out
+}
+
+priv fn boot(mut a: App, v: Vec<str>) {
+    a.prefs = Map.new()
+    load_map(mut a.prefs, arg(v, 0))
+    a.keys = Map.new()
+    load_map(mut a.keys, arg(v, 1))
+    a.recents = recents(arg(v, 2))
+    a.zone = num(arg(v, 3)).to_i64()
+    a.narrow = num(arg(v, 4)) < 900.0
+    a.touch = arg(v, 5) == "1"
+    a.bpm = std.num.parse_f64(pref(a, "bpm")) ?? 64.0
+    if a.narrow { a.left = false; a.right = false }
+}
+
+/// The app with no corpus open. Everything about the last one goes; the person's own preferences stay.
+priv fn blank(a: App) -> App {
+    let fresh = App.new()
+    fresh.prefs = a.prefs.clone()
+    fresh.keys = a.keys.clone()
+    fresh.recents = a.recents.clone()
+    fresh.zone = a.zone
+    fresh.now = a.now
+    fresh.narrow = a.narrow
+    fresh.max = a.max
+    fresh.touch = a.touch
+    fresh.bpm = a.bpm
+    fresh.next = a.next
+    fresh.drips = a.drips.clone()
+    fresh.left = !a.narrow
+    fresh.right = !a.narrow
+    fresh
+}
+
+priv fn vault(mut a: App, v: Vec<str>) {
+    let fresh = blank(a)
+    fresh.stage = .Loading
+    fresh.root = arg(v, 0)
+    fresh.name = arg(v, 1)
+    fresh.total = nat(arg(v, 2))
+    // Obsidian's own settings are the starting point, never the place this app writes.
+    let app = parse_json(arg(v, 5))
+    let daily = parse_json(arg(v, 6))
+    let stems = parse_json(arg(v, 7))
+    let take = js(app, "attachmentFolderPath")
+    if !take.is_empty() && take != "/" && !take.starts_with("./") { fresh.conf.insert("attach_dir", take) }
+    if js(app, "newFileLocation") == "current" { fresh.conf.insert("new_dir", ".") }
+    if js(app, "newFileLocation") == "folder" { fresh.conf.insert("new_dir", js(app, "newFileFolderPath")) }
+    if !js(daily, "folder").is_empty() { fresh.conf.insert("daily_dir", js(daily, "folder")) }
+    if !js(daily, "format").is_empty() { fresh.conf.insert("daily_format", js(daily, "format")) }
+    if !js(daily, "template").is_empty() { fresh.conf.insert("daily_stem", js(daily, "template")) }
+    if !js(stems, "folder").is_empty() { fresh.conf.insert("stem_dir", js(stems, "folder")) }
+    if !js(stems, "dateFormat").is_empty() { fresh.conf.insert("date", js(stems, "dateFormat")) }
+    if !js(stems, "timeFormat").is_empty() { fresh.conf.insert("time", js(stems, "timeFormat")) }
+    hand_import(mut fresh.conf, arg(v, 9))
+    load_map(mut fresh.conf, arg(v, 3))
+    let own = parse_json(arg(v, 4))
+    if own.is_array() {
+        for i in 0..own.len() { if own.at_view(i) is .Some(x) { if x.as_str() is .Some(p) { fresh.pulses.push(p) } } }
+    } else if parse_json(arg(v, 8)).get_view("items") is .Some(items) {
+        obsidian_marks(items, mut fresh.pulses, 0)
+    }
+    a = fresh
+}
+
+priv fn obsidian_marks(items: std.json.Value, mut out: Vec<str>, depth: u64) {
+    if depth > 8 { return }
+    for i in 0..items.len() {
+        let .Some(x) = items.at_view(i) else { continue }
+        if js(x, "type") == "file" { out.push(js(x, "path")) }
+        if x.get_view("items") is .Some(sub) { obsidian_marks(sub, mut out, depth + 1) }
+    }
+}
+
+/// Something changed in the folder outside this app.
+priv fn disk(mut a: App, v: Vec<str>) {
+    let kind = arg(v, 0)
+    let p = arg(v, 1)
+    match kind {
+        "dir" => { atrium.index.add_dir(mut a.ix, p); a.rows_rev = 0 },
+        // Many files at once are linked together at the end.
+        "relink" => { atrium.index.relink_all(mut a.ix); close_lost(mut a); a.rows_rev = 0 },
+        "undir" => { atrium.index.drop_dir(mut a.ix, p); a.rows_rev = 0 },
+        "gone" => {
+            if atrium.index.find(a.ix, p) is .Some(i) {
+                if a.dirty.contains(p) { save(mut a, p); return }
+                atrium.index.drop(mut a.ix, i)
+                if arg(v, 2) != "more" { atrium.index.relink_all(mut a.ix); close_lost(mut a) }
+                a.rows_rev = 0
+            }
+        },
+        _ => {
+            let text = arg(v, 5)
+            let have = atrium.index.find(a.ix, p)
+            if have is .Some(i) {
+                if a.ix.files[i].text == text { a.ix.files[i].mtime = num(arg(v, 2)); return }
+                if a.dirty.contains(p) {
+                    // Both sides changed. What is on screen wins; the other copy is kept as a cell.
+                    let e = ext_of(p)
+                    let q = atrium.index.free_path(a.ix, atrium.txt.dir(p), "${atrium.txt.stem(p)} (other copy)", ".$e")
+                    write_new(mut a, q, move text)
+                    save(mut a, p)
+                    drip(mut a, "${atrium.txt.base(p)} also changed outside Atrium. The other text is in \"${atrium.txt.stem(q)}\".", true)
+                    return
+                }
+                fx(mut a, "doc", [p.clone(), text.clone()])
+            }
+            let i = atrium.index.put(mut a.ix, p, move text, num(arg(v, 2)), num(arg(v, 3)), nat(arg(v, 4)))
+            if have is .None { if arg(v, 6) != "more" { atrium.index.relink_all(mut a.ix) }; a.rows_rev = 0 } else { atrium.index.relink(mut a.ix, i) }
+            if ext_of(p) == "canvas" { a.boards.retain { b => b.path != p }; let _ = dish_of(mut a, p) }
+        },
+    }
+}
+
+priv fn key(mut a: App, k: str) {
+    let hit: str = ""
+    for x in commands() { if key_for(a, x) == k { hit = x.id.clone(); break } }
+    if hit.is_empty() { return }
+    if a.modal is .Some(_) && hit != "vitals" { return }
+    a.menu = .None
+    if a.pal is .Some(_) { a.pal = .None }
+    run(mut a, hit)
+}
+
+priv fn bound(mut a: App, id: str, k: str) {
+    a.binding = ""
+    if k.is_empty() { return }
+    // One key does one thing: whoever had it loses it.
+    for x in commands() { if x.id != id && key_for(a, x) == k { a.keys.insert(x.id.clone(), ""); drip(mut a, "\"${say(a, x.name)}\" no longer has those keys.", false) } }
+    a.keys.insert(id.clone(), k.clone())
+    keys_saved(mut a)
+}
+
+priv fn timer(mut a: App, t: str) {
+    if t.starts_with("save:") { save(mut a, t[5..t.len()].clone()); return }
+    if t.starts_with("drip:") { let id = nat(t[5..t.len()].clone()); a.drips.retain { d => d.id != id }; return }
+    match t {
+        "workspace" => if a.stage is .Ready { fx(mut a, "config", ["workspace", workspace_json(a)]) },
+        "assay" => assay(mut a),
+        "circ" => { a.circ.rev = 0; a.circ.fitted = false },
+        _ => (),
+    }
+}
+
+priv fn tick(mut a: App, p: str, line: u64) {
+    let .Some(i) = atrium.index.find(a.ix, p) else { return }
+    if atrium.edit.run("tick", "$line", a.ix.files[i].text, 0, 0) is .Some(x) {
+        let t = atrium.edit.apply(a.ix.files[i].text, x)
+        rewrite(mut a, p, move t)
+    }
+}
+
+priv fn graph(mut a: App, v: Vec<str>) {
+    let small = arg(v, 0) == "1"
+    let g = if small { std.mem.replace(mut a.caps, atrium.graph.Graph.new()) } else { std.mem.replace(mut a.circ, atrium.graph.Graph.new()) }
+    let x = num(arg(v, 2))
+    let y = num(arg(v, 3))
+    let slop = num(arg(v, 4))
+    let go: i64 = -1
+    if arg(v, 1) != "hover" || g.held >= 0 || g.pan { g.stir = a.now }
+    if g.held >= g.nodes.len().to_i64() { g.held = -1 }
+    match arg(v, 1) {
+        "size" => { g.w = std.f64.max(x, 10.0); g.h = std.f64.max(y, 10.0) },
+        "hover" => atrium.graph.light(mut g, atrium.graph.hit(g, x, y, slop)),
+        "leave" => if g.held < 0 { atrium.graph.light(mut g, -1) },
+        "down" => {
+            g.held = atrium.graph.hit(g, x, y, slop)
+            g.pan = g.held < 0
+            g.moved = false
+            g.px = x
+            g.py = y
+            atrium.graph.light(mut g, g.held)
+        },
+        "move" => {
+            if !g.moved && std.f64.abs(x - g.px) + std.f64.abs(y - g.py) < slop * 0.6 { () } else {
+                g.moved = true
+                g.fitted = true
+                if g.pan {
+                    g.cx -= (x - g.px) / g.k
+                    g.cy -= (y - g.py) / g.k
+                    g.px = x
+                    g.py = y
+                } else if g.held >= 0 {
+                    let i = g.held.to_u64()
+                    g.nodes[i].x = (x - g.w / 2.0) / g.k + g.cx
+                    g.nodes[i].y = (y - g.h / 2.0) / g.k + g.cy
+                    g.alpha = std.f64.max(g.alpha, 0.2)
+                }
+            }
+        },
+        "up" => { if !g.moved && g.held >= 0 { go = g.held }; g.held = -1; g.pan = false; g.moved = false },
+        "cancel" => { g.held = -1; g.pan = false; g.moved = false },
+        "zoom" => atrium.graph.zoom(mut g, x, y, slop),
+        "pan" => { g.cx += x / g.k; g.cy += y / g.k; g.fitted = true },
+        _ => (),
+    }
+    let target: Option<atrium.graph.Node> = if go >= 0 { .Some(g.nodes[go.to_u64()].clone()) } else { .None }
+    if go >= 0 { atrium.graph.light(mut g, -1) }
+    if small { a.caps = g } else { a.circ = g }
+    if target is .Some(n) {
+        let how = nat(arg(v, 5)).to_u8()
+        match n.kind {
+            .Lost => { let h = here(a); follow(mut a, n.label, h, how) },
+            .Marker => on(mut a, .AssayFor("tag:${n.label}"), ""),
+            _ => { let p = a.ix.files[n.file.to_u64()].path.clone(); open(mut a, p, how) },
+        }
+    }
+}
+
+priv fn board(mut a: App, v: Vec<str>) {
+    let .Some(k) = dish_here(a) else { return }
+    let x = num(arg(v, 1))
+    let y = num(arg(v, 2))
+    match arg(v, 0) {
+        "size" => {
+            a.boards[k].w = std.f64.max(x, 10.0)
+            a.boards[k].h = std.f64.max(y, 10.0)
+            if !a.boards[k].fitted { a.boards[k].fitted = true; atrium.board.fit(mut a.boards[k]) }
+        },
+        "down" => atrium.board.down(mut a.boards[k], x, y, num(arg(v, 3)), arg(v, 4) == "1", arg(v, 5) == "1"),
+        "move" => atrium.board.drag(mut a.boards[k], x, y),
+        "cancel" => a.boards[k].grab = .None,
+        "up" => {
+            let seed = a.now.to_u64()
+            match atrium.board.up(mut a.boards[k], seed) {
+                .Nothing => (),
+                .Changed => dish_changed(mut a, k),
+                .Loose { x: dx, y: dy } => {
+                    let from = a.boards[k].picked[0].clone()
+                    let side = atrium.board.opposite(a.boards[k].side)
+                    let (w, h): (f64, f64) = (260.0, 120.0)
+                    let (cx, cy) = match side { "left" => (dx + w / 2.0, dy), "right" => (dx - w / 2.0, dy), "top" => (dx, dy + h / 2.0), _ => (dx, dy - h / 2.0) }
+                    let id = atrium.board.add(mut a.boards[k], .Text, "", cx, cy, w, h, seed)
+                    atrium.board.wire(mut a.boards[k], from, id, side, seed)
+                    a.boards[k].editing = id
+                    dish_changed(mut a, k)
+                    fx(mut a, "focus", ["card"])
+                },
+            }
+        },
+        "zoom" => atrium.board.zoom(mut a.boards[k], x, y, num(arg(v, 3))),
+        "pan" => { a.boards[k].cx += x / a.boards[k].k; a.boards[k].cy += y / a.boards[k].k },
+        "double" => {
+            let (dx, dy) = atrium.board.to_dish(a.boards[k], x, y)
+            if atrium.board.card_at(a.boards[k], dx, dy) is .Some(i) {
+                let q = a.boards[k].cards[i].clone()
+                a.boards[k].picked = [q.id.clone()]
+                if q.kind is .File { on(mut a, .Dish("open"), "") } else { a.boards[k].editing = q.id; fx(mut a, "focus", ["card"]) }
+            } else {
+                let id = atrium.board.add(mut a.boards[k], .Text, "", dx, dy, 260.0, 120.0, a.now.to_u64())
+                a.boards[k].editing = id
+                dish_changed(mut a, k)
+                fx(mut a, "focus", ["card"])
+            }
+        },
+        "wire" => a.boards[k].picked = [arg(v, 3)],
+        "drop" => { let (dx, dy) = atrium.board.to_dish(a.boards[k], x, y); dish_drop(mut a, arg(v, 3), dx, dy) },
+        "do" => on(mut a, .Dish(arg(v, 3)), ""),
+        "all" => { let ids = [q.id.clone() for q in a.boards[k].cards]; a.boards[k].picked = ids },
+        _ => (),
+    }
+}
+

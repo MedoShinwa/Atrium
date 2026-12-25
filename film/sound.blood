@@ -1,0 +1,272 @@
+/// Everything that can be heard, made from nothing but numbers: a heart, air rushing past glass, a
+/// splash, low brass, keys being typed, and the one long note at the end. The horn, the big drum,
+/// the riser and the room come from Blood's own `audio` package.
+namespace film
+
+const RATE: f32 = 48000.0
+
+/// Four long rows of numbers: left and right as they are, and what of them goes to the room.
+struct Tape { l: Vec<f32>, r: Vec<f32>, room: Vec<f32> }
+
+@inline
+fn Tape.put(mut t: Tape, i: u64, v: f32, side: f32, room: f32) {
+    if i >= t.l.len() { return }
+    t.l[i] += v * (1.0 - side * 0.7)
+    t.r[i] += v * (1.0 + side * 0.7)
+    t.room[i] += v * room
+}
+
+fn spot(at: f32) -> u64 { (hi(at, 0.0) * RATE).to_u64() }
+
+/// Warm at the edges, as a loudspeaker is: gives low notes the overtones small speakers need.
+@inline(always)
+fn warm(v: f32) -> f32 { let x = lo(hi(v, -3.0), 3.0); x * (27.0 + x * x) / (27.0 + 9.0 * x * x) }
+
+@inline(always) @overflow(wrap)
+fn hiss(mut seed: u32) -> f32 { seed = seed * 1664525u32 + 1013904223u32; (seed >> 8).to_f32() / 8388608.0 - 1.0 }
+
+/// One beat: the heavy knock of the valves closing, and the lighter one after it.
+fn heart(mut t: Tape, at: f32, power: f32, quick: f32) {
+    let seed: u32 = 77
+    for knock in 0..2u8 {
+        let from = at + (if knock == 0 { 0.0 } else { 0.27 * quick })
+        let (low, bend, len, k): (f32, f32, f32, f32) = if knock == 0 { (43.0, 58.0, 0.125, 1.0) } else { (52.0, 66.0, 0.080, 0.66) }
+        let ph: f32 = 0.0
+        let n1: f32 = 0.0
+        let n2: f32 = 0.0
+        for i in 0..(0.62 * RATE).to_u64() {
+            let s = i.to_f32() / RATE
+            ph += (low + bend * std.f32.exp(-s / 0.020)) / RATE
+            let body = std.f32.sin(TAU * ph) * std.f32.exp(-s / len) * sat(s / 0.003)
+            let chest = std.f32.sin(TAU * ph * 2.0 + 0.6) * std.f32.exp(-s / (len * 0.55)) * 0.50 * sat(s / 0.003)
+            // Flesh between the ear and the heart: a knock with no brightness left in it.
+            n1 += (hiss(mut seed) - n1) * 0.030
+            n2 += (n1 - n2) * 0.030
+            let flap = n2 * 5.5 * std.f32.exp(-s / 0.030)
+            t.put(spot(from) + i, warm((body * 1.25 + chest + flap) * 1.9 * power) * 0.52 * k, 0.0, 0.16)
+        }
+    }
+}
+
+/// A small glassy note.
+fn bell_note(mut t: Tape, at: f32, hz: f32, power: f32, len: f32, side: f32, room: f32) {
+    for (ratio, amp, dies) in [(1.0f32, 1.0f32, 1.0f32), (2.756f32, 0.42f32, 0.45f32), (5.404f32, 0.20f32, 0.22f32), (8.93f32, 0.09f32, 0.12f32)] {
+        if hz * ratio > 15000.0 { continue }
+        let w = TAU * hz * ratio / RATE
+        for i in 0..(len * dies * 5.0 * RATE).to_u64() {
+            let s = i.to_f32() / RATE
+            t.put(spot(at) + i, std.f32.sin(w * i.to_f32()) * std.f32.exp(-s / (len * dies)) * sat(s / 0.0012) * amp * power, side, room)
+        }
+    }
+}
+
+/// A drop that lands: a bubble closing, its note bending upwards.
+fn plip(mut t: Tape, at: f32, hz: f32, power: f32, side: f32) {
+    let ph: f32 = 0.0
+    for i in 0..(0.075 * RATE).to_u64() {
+        let s = i.to_f32() / RATE
+        ph += hz * (1.0 + 11.0 * s) / RATE
+        t.put(spot(at) + i, std.f32.sin(TAU * ph) * std.f32.exp(-s / 0.016) * sat(s / 0.0015) * power, side, 0.42)
+    }
+}
+
+/// Air or water: noise through a window that moves from one pitch to another.
+fn rush(mut t: Tape, at: f32, len: f32, from: f32, to: f32, q: f32, power: f32, swell: f32, side0: f32, side1: f32, room: f32) {
+    let a = audio.CytomicSvf.new(from, q)
+    let b = audio.CytomicSvf.new(from, q)
+    let (s1, s2): (u32, u32) = (901, 40503)
+    let n = (len * RATE).to_u64()
+    for i in 0..n {
+        let u = i.to_f32() / n.to_f32()
+        if i % 32 == 0 { let hz = from * std.f32.pow(to / from, u); a.set_params(hz, q); b.set_params(hz * 1.05, q) }
+        // Slow or sudden to come, and always gone by the end.
+        let e = std.f32.pow(u, swell) * sat((1.0 - u) * 14.0) * sat(u * 60.0 + (if swell < 0.05 { 1.0 } else { 0.0 }))
+        let k = if swell < 0.05 { std.f32.exp(-u * 5.0) } else { e }
+        let side = mix(side0, side1, u)
+        let (x, y) = (a.step(audio.SvfMode.BandPass, hiss(mut s1)), b.step(audio.SvfMode.BandPass, hiss(mut s2)))
+        let j = spot(at) + i
+        if j >= t.l.len() { break }
+        t.l[j] += x * k * power * (1.0 - side * 0.7)
+        t.r[j] += y * k * power * (1.0 + side * 0.7)
+        t.room[j] += (x + y) * 0.5 * k * power * room
+    }
+}
+
+/// A chord that breathes: saws a little out of tune, behind a filter that opens and closes.
+fn chord(mut t: Tape, at: f32, len: f32, notes: Vec<f32>, power: f32, from: f32, to: f32, rise: f32, fall: f32, all: Vec<Beat>) {
+    let n = (len * RATE).to_u64()
+    let l = audio.LadderFilter.new(from, 0.25, 1.1)
+    let r = audio.LadderFilter.new(from, 0.25, 1.1)
+    let ph: Vec<f32> = [dice(i.to_u32() * 7 + 5) for i in 0..notes.len() * 4]
+    // The heart presses the chord down with every beat.
+    let press: Vec<f32> = [b.at for b in all]
+    for i in 0..n {
+        let s = i.to_f32() / RATE
+        let u = i.to_f32() / n.to_f32()
+        let (a, b): (f32, f32) = (0.0, 0.0)
+        for k in 0..notes.len() { for v in 0..4u64 {
+            let hz = notes[k] * [0.9968f32, 1.0021, 0.9987, 1.0038][v]
+            let p = ph[k * 4 + v] + hz / RATE
+            if p >= 1.0 { p -= 1.0 }
+            ph[k * 4 + v] = p
+            let d = hz / RATE
+            // A saw without its harsh corner.
+            let w = 2.0 * p - 1.0
+            if p < d { let q = p / d; w -= q + q - q * q - 1.0 } else if p > 1.0 - d { let q = (p - 1.0) / d; w -= q * q + q + q + 1.0 }
+            if v % 2 == 0 { a += w } else { b += w }
+        } }
+        if i % 64 == 0 {
+            let hz = from * std.f32.pow(to / from, u) * (1.0 + 0.10 * std.f32.sin(s * 1.7))
+            l.set_params(hz, 0.25, 1.1)
+            r.set_params(hz * 1.03, 0.25, 1.1)
+        }
+        let duck: f32 = 1.0
+        if i % 1 == 0 { for q in press { let d = at + s - q; if d > 0.0 && d < 0.6 { duck = lo(duck, 0.35 + 0.65 * sat(d / 0.45)) } } }
+        let e = soft(0.0, rise, s) * soft(len, len - fall, s) * power * duck / notes.len().to_f32()
+        let j = spot(at) + i
+        if j >= t.l.len() { break }
+        let (x, y) = (l.step(a) * e, r.step(b) * e)
+        t.l[j] += x
+        t.r[j] += y
+        t.room[j] += (x + y) * 0.30
+    }
+}
+
+/// A key going down and coming up again.
+fn key(mut t: Tape, at: f32, n: u32, power: f32) {
+    let seed = n * 7919 + 13
+    let f = 1900.0 + 1500.0 * dice(n)
+    let a = audio.CytomicSvf.new(f, 2.2)
+    let side = (dice(n + 900) - 0.5) * 0.5
+    for i in 0..(0.05 * RATE).to_u64() {
+        let s = i.to_f32() / RATE
+        let c = a.step(audio.SvfMode.BandPass, hiss(mut seed)) * (std.f32.exp(-s / 0.0028) + (if s > 0.030 { 0.35 * std.f32.exp(-(s - 0.030) / 0.0022) } else { 0.0 }))
+        let b = std.f32.sin(TAU * (170.0 + 40.0 * dice(n + 5)) * s) * std.f32.exp(-s / 0.009) * 0.5
+        t.put(spot(at) + i, (c * 1.7 + b) * power, side, 0.05)
+    }
+}
+
+pub fn sound(to: str) needs { std.sys.Fs } fails { std.sys.IoError, audio.Error } {
+    let n = spot(END)
+    let all = beats()
+    let t = Tape { l: Vec.filled(n, 0.0f32), r: Vec.filled(n, 0.0f32), room: Vec.filled(n, 0.0f32) }
+
+    // Far away, two beats nobody has noticed yet.
+    heart(mut t, 1.3, 0.34, 1.0)
+    heart(mut t, 3.5, 0.44, 1.0)
+    for b in all {
+        let k: f32 = match b.kind { FEATURE => 0.80, ROW => 0.86, RUN => 0.92, MADE => 1.10, _ => 1.10 }
+        let quick: f32 = if b.kind == RUN { 0.62 } else { 1.0 }
+        heart(mut t, b.at, k, quick)
+    }
+
+    // The fall: air that gets faster, and light touching glass.
+    rush(mut t, 0.5, HIT - 0.5, 210.0, 1500.0, 0.9, 0.62, 2.4, -0.5, 0.15, 0.25)
+    rush(mut t, 2.6, HIT - 2.6, 900.0, 5200.0, 1.6, 0.20, 3.2, 0.5, -0.1, 0.2)
+    for (at, hz, side) in [(0.95f32, 2093.0f32, -0.4f32), (2.15f32, 2793.8f32, 0.3f32), (3.25f32, 3135.9f32, -0.2f32), (4.25f32, 4186.0f32, 0.25f32)] { bell_note(mut t, at, hz, 0.040, 0.55, side, 0.9) }
+
+    // The splash, and the drops that come down after it.
+    rush(mut t, HIT, 1.5, 3600.0, 420.0, 0.5, 1.15, 0.0, 0.0, 0.0, 0.5)
+    rush(mut t, HIT + 0.02, 2.4, 900.0, 160.0, 0.7, 0.95, 0.0, 0.2, -0.2, 0.5)
+    for i in 0..120u32 { plip(mut t, HIT + 0.30 + 2.6 * dice(i * 4 + 1) * (0.4 + 0.6 * dice(i * 4 + 2)), 380.0 + 1500.0 * dice(i * 4 + 3), 0.020 + 0.045 * dice(i * 4 + 4), dice(i + 7000) * 1.4 - 0.7) }
+
+    // The ground everything stands on.
+    chord(mut t, 0.0, 5.6, [36.71, 73.42], 0.30, 90.0, 380.0, 3.0, 0.25, all)
+    chord(mut t, 6.4, 6.8, [36.71, 73.42, 110.0, 174.61], 0.30, 160.0, 420.0, 2.0, 1.0, all)
+    chord(mut t, 12.4, 6.9, [58.27, 116.54, 146.83, 174.61], 0.32, 260.0, 620.0, 1.0, 0.8, all)
+    chord(mut t, 18.6, 3.5, [49.0, 98.0, 146.83, 233.08], 0.36, 380.0, 820.0, 0.6, 0.5, all)
+    chord(mut t, 21.6, 4.6, [43.65, 87.31, 130.81, 220.0], 0.40, 520.0, 1200.0, 0.5, 0.4, all)
+    chord(mut t, 25.9, 4.85, [55.0, 110.0, 164.81, 277.18], 0.50, 620.0, 4200.0, 0.4, 0.05, all)
+    chord(mut t, 31.4, 3.5, [36.71, 73.42, 146.83, 220.0, 349.23], 0.46, 2600.0, 380.0, 0.02, 1.2, all)
+    chord(mut t, 34.6, 3.1, [58.27, 116.54, 174.61, 293.66, 349.23], 0.40, 500.0, 2600.0, 0.8, 1.0, all)
+
+    // Each row of the comparison rings a step higher; the monitor counts along.
+    let step: u64 = 0
+    let runs: u32 = 0
+    for b in all {
+        if b.kind == ROW { bell_note(mut t, b.at + 0.02, [587.33f32, 659.26, 698.46, 783.99, 880.0][step], 0.060, 0.50, 0.25, 0.7); step += 1 }
+        if b.kind == RUN { rush(mut t, b.at - 0.16, 0.34, 500.0, 3800.0, 1.1, 0.50, 1.4, if runs % 2 == 0 { -0.9 } else { 0.9 }, if runs % 2 == 0 { 0.9 } else { -0.9 }, 0.3); runs += 1 }
+        if b.kind != FEATURE { for i in 0..(0.09 * RATE).to_u64() { let s = i.to_f32() / RATE; t.put(spot(b.at) + i, std.f32.sin(TAU * 880.0 * s) * sat(s / 0.004) * sat((0.09 - s) / 0.012) * 0.050, 0.0, 0.25) } }
+    }
+
+    // The mark comes up, and the blood runs off it.
+    rush(mut t, 34.7, 2.6, 300.0, 1100.0, 0.6, 0.55, 0.0, -0.2, 0.2, 0.4)
+    for i in 0..110u32 { plip(mut t, 35.0 + 2.6 * dice(i * 5 + 501), 420.0 + 1200.0 * dice(i * 5 + 502), 0.014 + 0.034 * dice(i * 5 + 503), dice(i + 8000) * 1.4 - 0.7) }
+    let nth: u32 = 0
+    for hz in [587.33f32, 698.46, 880.0, 1174.66, 1396.91] { bell_note(mut t, 36.05 + 0.085 * nth.to_f32(), hz, 0.050, 0.9, -0.4 + 0.2 * nth.to_f32(), 0.9); nth += 1 }
+
+    // The horn, the drum and the riser, which play as they are stepped.
+    let horn = audio.BraamHorn.new()
+    let drum = audio.CinemaDrum.new()
+    let riser = audio.TensionRiser.new()
+    let hits: Vec<(f32, f32, f32, f32)> = [(HIT, 36.71, 1.0, 1500.0)]
+    for b in all { if b.kind == FEATURE { hits.push((b.at, 36.71, 0.50, 650.0)) } else if b.kind == ROW { hits.push((b.at, 43.65, 0.62, 520.0)) } else if b.kind == RUN { hits.push((b.at, 55.0, 0.66, 260.0)) } else { hits.push((b.at, 36.71, 1.0, 1500.0)) } }
+    let horns: Vec<(f32, f32, f32, f32, f32)> = [(HIT, 36.71, 0.46, 2.4, 0.0), (18.9, 49.0, 0.34, 1.2, 0.0), (21.6, 43.65, 0.40, 1.2, 0.0), (23.8, 55.0, 0.44, 1.4, 1.0), (31.4, 36.71, 0.95, 3.1, 0.0), (34.6, 58.27, 0.66, 2.9, 0.0)]
+    let rises: Vec<(f32, f32, f32)> = [(3.0, HIT - 3.0, 0.20), (26.0, 4.75, 0.50), (31.02, 0.38, 0.42)]
+    // The horn never stops short: each of its calls dies away before the next.
+    let (from, long): (u64, f32) = (0, 1.0)
+    for i in 0..n {
+        for h in hits { if spot(h.0) == i { drum.trigger(h.1, h.2, h.3, 0.75, 0.55, 0.40, i, audio.SubPhaseLock {}) } }
+        for h in horns { if spot(h.0) == i { horn.trigger(h.1, h.2, spot(h.3), 420.0, 0.65, h.4, 0.5); from = i; long = h.3 } }
+        for h in rises { if spot(h.0) == i { riser.trigger(spot(h.1), h.2, 0.6, 4711) } }
+        if i % 64 == 0 { horn.update_quantum(); riser.update_quantum() }
+        let a = drum.step(true)
+        let e = soft(1.0, 0.22, (i - from).to_f32() / RATE / long)
+        let g = horn.step()
+        let b = (g.0 * e, g.1 * e, g.2 * e, g.3 * e)
+        let c = riser.step()
+        t.l[i] += a.0 * 0.62 + b.0 * 0.62 + c.0
+        t.r[i] += a.1 * 0.62 + b.1 * 0.62 + c.1
+        t.room[i] += (a.2 + a.3) * 0.31 + (b.2 + b.3) * 0.31 + (c.0 + c.1) * 0.15
+    }
+
+    // Everything above happens in one large dark room.
+    let out = audio.Buffer.silent(48000, n)
+    let room = audio.HouseholderFdnReverb.new(4.2, 26.0, 0.62)
+    room.set_size(1.7)
+    room.set_input_hpf_hz(110.0)
+    room.set_early_level(0.25)
+    let breath = spot(30.78)
+    for i in 0..n {
+        let s = i.to_f32() / RATE
+        // One moment without a heartbeat: the room goes quiet too.
+        let hush = if i >= breath && s < 31.38 { hi(1.0 - (s - 30.78) / 0.10, 0.10) } else { 1.0 }
+        let (a, b) = room.step(t.room[i] * 0.9, t.room[i] * 0.86, true)
+        // The long note is alone in the end, and black is silent.
+        let left = if s > FLAT { 1.0 - 0.93 * soft(FLAT, FLAT + 1.4, s) } else { 1.0 }
+        let gate = sat((BLACK - s) / 0.004)
+        out.samples[i * 2] = (t.l[i] + a * 0.62) * hush * left * gate
+        out.samples[i * 2 + 1] = (t.r[i] + b * 0.62) * hush * left * gate
+        if s >= FLAT && s < BLACK {
+            let e = sat((s - FLAT) / 0.006) * gate
+            let v = (std.f32.sin(TAU * 880.0 * (s - FLAT)) + 0.10 * std.f32.sin(TAU * 1760.0 * (s - FLAT))) * 0.105 * e
+            out.samples[i * 2] += v
+            out.samples[i * 2 + 1] += v
+        }
+    }
+
+    // After the cut: a keyboard, a wheel of names, and where it stops.
+    let u = Tape { l: Vec.filled(n, 0.0f32), r: Vec.filled(n, 0.0f32), room: Vec.filled(n, 0.0f32) }
+    let k: u32 = 0
+    for at in strokes("Atrium is your new", TYPE) { key(mut u, at, k, 0.55); k += 1 }
+    for at in strokes("for Windows.", REST) { key(mut u, at, k, 0.55); k += 1 }
+    let was = std.f32.floor(rolled(ROLL) + 0.5)
+    for i in spot(ROLL)..spot(LAND) {
+        if i % 48 != 0 { continue }
+        let s = i.to_f32() / RATE
+        let now = std.f32.floor(rolled(s) + 0.5)
+        if now != was { was = now; key(mut u, s, 300 + now.to_u32(), 0.42); if now < 13.0 { bell_note(mut u, s, 440.0 * std.f32.pow(1.0595, now), 0.026, 0.09, 0.0, 0.3) } }
+    }
+    let last = audio.CinemaDrum.new()
+    for hz in [293.66f32, 440.0, 587.33, 739.99, 1174.66] { bell_note(mut u, LAND, hz, 0.055, 1.5, 0.0, 0.8) }
+    room.reset()
+    for i in spot(BLACK)..n {
+        if i == spot(LAND) { last.trigger(36.71, 0.95, 1600.0, 0.6, 0.4, 0.5, 9, audio.SubPhaseLock {}) }
+        let d = last.step(true)
+        let (a, b) = room.step(u.room[i] + d.2 * 0.6, u.room[i] + d.3 * 0.6, true)
+        let end = soft(END - 0.05, END - 1.6, i.to_f32() / RATE)
+        out.samples[i * 2] += (u.l[i] + d.0 * 0.55 + a * 0.5) * end
+        out.samples[i * 2 + 1] += (u.r[i] + d.1 * 0.55 + b * 0.5) * end
+    }
+    audio.write_wav(to, audio.master_buffer_lufs(out, -14.0, -1.0))?
+}

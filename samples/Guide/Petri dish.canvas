@@ -1,0 +1,14 @@
+{
+	"nodes":[
+		{"id":"g1","type":"group","x":-420,"y":-260,"width":860,"height":520,"label":"One round trip, about a minute","color":"1"},
+		{"id":"n1","type":"text","x":-380,"y":-60,"width":220,"height":110,"color":"5","text":"## Body\nGives its oxygen, takes carbon dioxide"},
+		{"id":"n2","type":"file","x":-100,"y":-200,"width":300,"height":230,"file":"Physiology/Heart.md"},
+		{"id":"n3","type":"text","x":240,"y":-60,"width":180,"height":110,"color":"1","text":"## Lungs\nThe other way round"},
+		{"id":"n4","type":"text","x":-420,"y":300,"width":860,"height":120,"color":"3","text":"**Double-click** an empty place for a new card.\nClick a card and pull a dot on its edge to connect it to another. Drag files in from the tree."}
+	],
+	"edges":[
+		{"id":"e1","fromNode":"n1","fromSide":"top","toNode":"n2","toSide":"left","label":"veins","color":"5"},
+		{"id":"e2","fromNode":"n2","fromSide":"right","toNode":"n3","toSide":"top"},
+		{"id":"e3","fromNode":"n3","fromSide":"bottom","toNode":"n1","toSide":"bottom","label":"arteries","color":"1"}
+	]
+}

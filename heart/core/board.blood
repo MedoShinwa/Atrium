@@ -1,0 +1,548 @@
+/// Petri dish: an endless canvas stored as JSON Canvas, the open format Obsidian writes. Fields
+/// this app does not know are kept and written back.
+namespace atrium.board
+
+@derive(Copy, Eq)
+pub enum Kind { Text, File, Link, Group }
+
+pub struct Extra { key: str, val: std.json.Value }
+
+pub struct Card { id: str, kind: Kind, x: f64, y: f64, w: f64, h: f64, text: str, sub: str, color: str, extra: Vec<Extra> }
+
+pub struct Vessel { id: str, from: str, from_side: str, to: str, to_side: str, label: str, color: str, extra: Vec<Extra> }
+
+@derive(Copy, Eq)
+pub enum Grab { None, Pan, Move, Size { sx: i64, sy: i64 }, Wire, Lasso }
+
+pub struct Board {
+    path: str
+    cards: Vec<Card>
+    wires: Vec<Vessel>
+    extra: Vec<Extra>
+    cx: f64
+    cy: f64
+    k: f64
+    w: f64
+    h: f64
+    picked: Vec<str>
+    grab: Grab
+    /// Last pointer place and where the drag began, both on the dish.
+    px: f64
+    py: f64
+    ox: f64
+    oy: f64
+    side: str
+    moved: bool
+    editing: str
+    past: Vec<str>
+    future: Vec<str>
+    fitted: bool
+    next: u64
+}
+
+pub fn Board.new(path: str) -> Board {
+    Board { path: path.clone(), cards: [], wires: [], extra: [], cx: 0.0, cy: 0.0, k: 1.0, w: 800.0, h: 600.0, picked: [], grab: .None, px: 0.0, py: 0.0, ox: 0.0, oy: 0.0, side: "", moved: false, editing: "", past: [], future: [], fitted: false, next: 1 }
+}
+
+priv fn text_of(v: std.json.Value, k: str) -> str {
+    let .Some(x) = v.get_view(k) else { return "" }
+    x.as_str() ?? ""
+}
+
+priv fn num_of(v: std.json.Value, k: str, d: f64) -> f64 {
+    let .Some(x) = v.get_view(k) else { return d }
+    x.as_f64() ?? d
+}
+
+priv fn extras(v: std.json.Value, known: [str]) -> Vec<Extra> {
+    let out: Vec<Extra> = []
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            let hit = false
+            for x in known { if x == k { hit = true } }
+            if !hit { out.push(Extra { key: k, val: values[i].clone() }) }
+        }
+    }
+    out
+}
+
+/// Reads a `.canvas` file; an empty one is an empty dish. `.None` means it is not JSON Canvas, and
+/// the caller must not write over it.
+pub fn load(path: str, text: str) -> Option<Board> {
+    let b = Board.new(path)
+    if text.trim().is_empty() { return .Some(b) }
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    if !v.is_object() { return .None }
+    b.extra = extras(v, ["nodes", "edges"])
+    if v.get_view("nodes") is .Some(ns) {
+        for i in 0..ns.len() {
+            let .Some(n) = ns.at_view(i) else { continue }
+            let t = text_of(n, "type")
+            let kind: Kind = match t { "file" => .File, "link" => .Link, "group" => .Group, _ => .Text }
+            let text = match kind { .File => text_of(n, "file"), .Link => text_of(n, "url"), .Group => text_of(n, "label"), .Text => text_of(n, "text") }
+            b.cards.push(Card {
+                id: text_of(n, "id"), kind, text, sub: text_of(n, "subpath"), color: text_of(n, "color"),
+                x: num_of(n, "x", 0.0), y: num_of(n, "y", 0.0), w: num_of(n, "width", 250.0), h: num_of(n, "height", 60.0),
+                extra: extras(n, ["id", "type", "x", "y", "width", "height", "color", "text", "file", "subpath", "url", "label"]),
+            })
+        }
+    }
+    if v.get_view("edges") is .Some(es) {
+        for i in 0..es.len() {
+            let .Some(e) = es.at_view(i) else { continue }
+            b.wires.push(Vessel {
+                id: text_of(e, "id"), from: text_of(e, "fromNode"), from_side: text_of(e, "fromSide"), to: text_of(e, "toNode"), to_side: text_of(e, "toSide"),
+                label: text_of(e, "label"), color: text_of(e, "color"),
+                extra: extras(e, ["id", "fromNode", "fromSide", "toNode", "toSide", "label", "color"]),
+            })
+        }
+    }
+    .Some(b)
+}
+
+priv fn put_str(mut o: std.bytes.Bytes, k: str, v: str, always: bool) {
+    if v.is_empty() && !always { return }
+    o.push_str(",")
+    o.push_str(std.json.encode(k))
+    o.push_str(":")
+    o.push_str(std.json.encode(v))
+}
+
+priv fn put_num(mut o: std.bytes.Bytes, k: str, v: f64) {
+    o.push_str(",\"$k\":")
+    o.push_i64(std.f64.floor(v + 0.5).to_i64())
+}
+
+priv fn put_extra(mut o: std.bytes.Bytes, xs: Vec<Extra>) {
+    for x in xs {
+        o.push_str(",")
+        o.push_str(std.json.encode(x.key))
+        o.push_str(":")
+        o.push_str(x.val.encode())
+    }
+}
+
+pub fn save(b: Board) -> str {
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\n\t\"nodes\":[")
+    for i in 0..b.cards.len() {
+        let c = b.cards[i]
+        o.push_str(if i > 0 { ",\n\t\t{" } else { "\n\t\t{" })
+        o.push_str("\"id\":")
+        o.push_str(std.json.encode(c.id))
+        let (t, k) = match c.kind { .Text => ("text", "text"), .File => ("file", "file"), .Link => ("link", "url"), .Group => ("group", "label") }
+        put_str(mut o, "type", t, true)
+        put_str(mut o, k, c.text, !(c.kind is .Group))
+        put_str(mut o, "subpath", c.sub, false)
+        put_num(mut o, "x", c.x)
+        put_num(mut o, "y", c.y)
+        put_num(mut o, "width", c.w)
+        put_num(mut o, "height", c.h)
+        put_str(mut o, "color", c.color, false)
+        put_extra(mut o, c.extra)
+        o.push_str("}")
+    }
+    o.push_str(if b.cards.len() > 0 { "\n\t],\n\t\"edges\":[" } else { "],\n\t\"edges\":[" })
+    for i in 0..b.wires.len() {
+        let e = b.wires[i]
+        o.push_str(if i > 0 { ",\n\t\t{" } else { "\n\t\t{" })
+        o.push_str("\"id\":")
+        o.push_str(std.json.encode(e.id))
+        put_str(mut o, "fromNode", e.from, true)
+        put_str(mut o, "fromSide", e.from_side, false)
+        put_str(mut o, "toNode", e.to, true)
+        put_str(mut o, "toSide", e.to_side, false)
+        put_str(mut o, "color", e.color, false)
+        put_str(mut o, "label", e.label, false)
+        put_extra(mut o, e.extra)
+        o.push_str("}")
+    }
+    o.push_str(if b.wires.len() > 0 { "\n\t]" } else { "]" })
+    for x in b.extra {
+        o.push_str(",\n\t")
+        o.push_str(std.json.encode(x.key))
+        o.push_str(":")
+        o.push_str(x.val.encode())
+    }
+    o.push_str("\n}")
+    atrium.txt.lossy(o)
+}
+
+pub fn index_of(b: Board, id: str) -> Option<u64> { b.cards.find_index { c => c.id == id } }
+
+pub fn is_picked(b: Board, id: str) -> bool { b.picked.contains(id) }
+
+/// Remembers the dish as it is, for undo.
+pub fn mark(mut b: Board) {
+    b.past.push(save(b))
+    if b.past.len() > 100 { let _ = b.past.remove(0) ?? "" }
+    b.future.clear()
+}
+
+priv fn restore(mut b: Board, text: str) {
+    if load(b.path, text) is .Some(n) {
+        b.cards = n.cards.clone()
+        b.wires = n.wires.clone()
+        b.extra = n.extra.clone()
+        b.picked = []
+        b.editing = ""
+    }
+}
+
+pub fn undo(mut b: Board) -> bool {
+    let n = b.past.len()
+    if n == 0 { return false }
+    let t = b.past[n - 1].clone()
+    b.past.truncate(n - 1)
+    b.future.push(save(b))
+    restore(mut b, t)
+    true
+}
+
+pub fn redo(mut b: Board) -> bool {
+    let n = b.future.len()
+    if n == 0 { return false }
+    let t = b.future[n - 1].clone()
+    b.future.truncate(n - 1)
+    b.past.push(save(b))
+    restore(mut b, t)
+    true
+}
+
+/// Sixteen hex digits, like the ids Obsidian makes.
+@overflow(wrap)
+pub fn fresh_id(mut b: Board, seed: u64) -> str {
+    let h = seed * 0x9E3779B97F4A7C15 + b.next * 0xD1B54A32D192ED03
+    h = (h ^ (h >> 31)) * 0xBF58476D1CE4E5B9
+    b.next += 1
+    std.text.fmt_hex_u64(h ^ (h >> 29), 16)
+}
+
+pub fn add(mut b: Board, kind: Kind, text: str, x: f64, y: f64, w: f64, h: f64, seed: u64) -> str {
+    mark(mut b)
+    let id = fresh_id(mut b, seed)
+    let c = Card { id: id.clone(), kind, x: snap(x - w / 2.0), y: snap(y - h / 2.0), w, h, text: text.clone(), sub: "", color: "", extra: [] }
+    // A group lies under everything it holds.
+    if kind is .Group { b.cards.insert(0, move c) ?? () } else { b.cards.push(move c) }
+    b.picked = [id.clone()]
+    id
+}
+
+pub fn snap(v: f64) -> f64 { std.f64.floor(v / 10.0 + 0.5) * 10.0 }
+
+pub fn to_dish(b: Board, sx: f64, sy: f64) -> (f64, f64) { ((sx - b.w / 2.0) / b.k + b.cx, (sy - b.h / 2.0) / b.k + b.cy) }
+
+pub fn fit(mut b: Board) {
+    if b.cards.len() == 0 { b.k = 1.0; b.cx = 0.0; b.cy = 0.0; return }
+    let (x0, y0, x1, y1): (f64, f64, f64, f64) = (1.0e18, 1.0e18, -1.0e18, -1.0e18)
+    for c in b.cards {
+        x0 = std.f64.min(x0, c.x)
+        y0 = std.f64.min(y0, c.y)
+        x1 = std.f64.max(x1, c.x + c.w)
+        y1 = std.f64.max(y1, c.y + c.h)
+    }
+    b.cx = (x0 + x1) / 2.0
+    b.cy = (y0 + y1) / 2.0
+    b.k = atrium.txt.within64(std.f64.min(b.w / (x1 - x0 + 120.0), b.h / (y1 - y0 + 120.0)), 0.1, 1.0)
+}
+
+pub fn zoom(mut b: Board, sx: f64, sy: f64, by: f64) {
+    let (x, y) = to_dish(b, sx, sy)
+    b.k = atrium.txt.within64(b.k * by, 0.1, 4.0)
+    b.cx = x - (sx - b.w / 2.0) / b.k
+    b.cy = y - (sy - b.h / 2.0) / b.k
+}
+
+priv fn inside(c: Card, x: f64, y: f64, pad: f64) -> bool { x >= c.x - pad && x <= c.x + c.w + pad && y >= c.y - pad && y <= c.y + c.h + pad }
+
+/// The top card at a place. A group is only solid along its edge and title.
+pub fn card_at(b: Board, x: f64, y: f64) -> Option<u64> {
+    let i = b.cards.len()
+    while i > 0 {
+        i -= 1
+        let c = b.cards[i]
+        if !inside(c, x, y, 0.0) && !(c.kind is .Group && inside(Card { y: c.y - 30.0, h: 30.0, ..c.clone() }, x, y, 0.0)) { continue }
+        if c.kind is .Group && inside(Card { x: c.x + 14.0, y: c.y + 14.0, w: c.w - 28.0, h: c.h - 28.0, ..c.clone() }, x, y, 0.0) { continue }
+        return .Some(i)
+    }
+    .None
+}
+
+pub fn port(c: Card, side: str) -> (f64, f64) {
+    match side {
+        "top" => (c.x + c.w / 2.0, c.y),
+        "bottom" => (c.x + c.w / 2.0, c.y + c.h),
+        "left" => (c.x, c.y + c.h / 2.0),
+        _ => (c.x + c.w, c.y + c.h / 2.0),
+    }
+}
+
+pub const SIDES: [str; 4] = ["top", "right", "bottom", "left"]
+
+/// Presses on the dish. `slop` is how far from a handle still counts, larger for a finger.
+pub fn down(mut b: Board, sx: f64, sy: f64, slop: f64, more: bool, pan: bool) {
+    let (x, y) = to_dish(b, sx, sy)
+    b.px = x
+    b.py = y
+    b.ox = x
+    b.oy = y
+    b.moved = false
+    if pan { b.grab = .Pan; b.px = sx; b.py = sy; return }
+    let s = slop / b.k
+    if b.picked.len() == 1 {
+        if index_of(b, b.picked[0]) is .Some(i) {
+            let c = b.cards[i].clone()
+            for side in SIDES {
+                let (hx, hy) = knob(c, side, b.k)
+                if std.f64.abs(hx - x) < s && std.f64.abs(hy - y) < s { b.grab = .Wire; b.side = side.clone(); return }
+            }
+            let nx: i64 = if std.f64.abs(x - c.x) < s { -1 } else if std.f64.abs(x - c.x - c.w) < s { 1 } else { 0 }
+            let ny: i64 = if std.f64.abs(y - c.y) < s { -1 } else if std.f64.abs(y - c.y - c.h) < s { 1 } else { 0 }
+            if nx != 0 && ny != 0 && inside(c, x, y, s) { mark(mut b); b.grab = .Size { sx: nx, sy: ny }; return }
+        }
+    }
+    if card_at(b, x, y) is .Some(i) {
+        let id = b.cards[i].id.clone()
+        if more {
+            if is_picked(b, id) { b.picked.retain { p => p != id } } else { b.picked.push(id) }
+        } else if !is_picked(b, id) {
+            b.picked = [id]
+        }
+        b.grab = .Move
+        return
+    }
+    if !more { b.picked = [] }
+    b.grab = .Lasso
+}
+
+/// Where the round connector next to a side sits.
+pub fn knob(c: Card, side: str, k: f64) -> (f64, f64) {
+    let (x, y) = port(c, side)
+    let d = 18.0 / k
+    match side { "top" => (x, y - d), "bottom" => (x, y + d), "left" => (x - d, y), _ => (x + d, y) }
+}
+
+/// Everything a drag carries: the picked cards and whatever lies inside a picked group.
+priv fn carried(b: Board) -> Vec<bool> {
+    let go: Vec<bool> = [is_picked(b, c.id) for c in b.cards]
+    for g in 0..b.cards.len() {
+        if !go[g] || !(b.cards[g].kind is .Group) { continue }
+        let q = b.cards[g]
+        for i in 0..b.cards.len() {
+            let c = b.cards[i]
+            if c.x >= q.x && c.y >= q.y && c.x + c.w <= q.x + q.w && c.y + c.h <= q.y + q.h { go[i] = true }
+        }
+    }
+    go
+}
+
+pub fn drag(mut b: Board, sx: f64, sy: f64) {
+    let (x, y) = to_dish(b, sx, sy)
+    match b.grab {
+        .None => (),
+        .Pan => {
+            b.cx -= (sx - b.px) / b.k
+            b.cy -= (sy - b.py) / b.k
+            b.px = sx
+            b.py = sy
+            b.moved = true
+        },
+        .Move => {
+            if !b.moved {
+                if std.f64.abs(x - b.ox) + std.f64.abs(y - b.oy) < 5.0 / b.k { return }
+                mark(mut b)
+                b.moved = true
+            }
+            let dx = snap(x) - snap(b.px)
+            let dy = snap(y) - snap(b.py)
+            if dx != 0.0 || dy != 0.0 {
+                let go = carried(b)
+                for i in 0..b.cards.len() { if go[i] { b.cards[i].x += dx; b.cards[i].y += dy } }
+                b.px = x
+                b.py = y
+            }
+        },
+        .Size { sx: nx, sy: ny } => {
+            b.moved = true
+            if b.picked.len() == 0 { return }
+            let .Some(i) = index_of(b, b.picked[0]) else { return }
+            let c = b.cards[i].clone()
+            let gx = snap(x)
+            let gy = snap(y)
+            if nx > 0 { b.cards[i].w = std.f64.max(gx - c.x, 60.0) } else { let r = c.x + c.w; b.cards[i].x = std.f64.min(gx, r - 60.0); b.cards[i].w = r - b.cards[i].x }
+            if ny > 0 { b.cards[i].h = std.f64.max(gy - c.y, 40.0) } else { let r = c.y + c.h; b.cards[i].y = std.f64.min(gy, r - 40.0); b.cards[i].h = r - b.cards[i].y }
+        },
+        .Wire => { b.px = x; b.py = y; b.moved = true },
+        .Lasso => {
+            b.px = x
+            b.py = y
+            b.moved = true
+            let (x0, x1) = (std.f64.min(x, b.ox), std.f64.max(x, b.ox))
+            let (y0, y1) = (std.f64.min(y, b.oy), std.f64.max(y, b.oy))
+            let got: Vec<str> = []
+            for c in b.cards {
+                let whole = c.x >= x0 && c.y >= y0 && c.x + c.w <= x1 && c.y + c.h <= y1
+                let part = c.x <= x1 && c.y <= y1 && c.x + c.w >= x0 && c.y + c.h >= y0
+                if (if c.kind is .Group { whole } else { part }) { got.push(c.id.clone()) }
+            }
+            b.picked = got
+        },
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Up { Nothing, Changed, Loose { x: f64, y: f64 } }
+
+/// Lets go. `Loose` is a vessel dropped on empty dish: the caller grows a card there.
+pub fn up(mut b: Board, seed: u64) -> Up {
+    let was = b.grab
+    b.grab = .None
+    if !b.moved { return .Nothing }
+    match was {
+        .Move | .Size { .. } => .Changed,
+        .Wire => {
+            if b.picked.len() == 0 { return .Nothing }
+            let from = b.picked[0].clone()
+            if card_at(b, b.px, b.py) is .Some(i) {
+                let to = b.cards[i].id.clone()
+                if to == from { return .Nothing }
+                let side = facing(b.cards[i], b.px, b.py)
+                mark(mut b)
+                wire(mut b, from, to, side, seed)
+                return .Changed
+            }
+            .Loose { x: b.px, y: b.py }
+        },
+        _ => .Nothing,
+    }
+}
+
+pub fn wire(mut b: Board, from: str, to: str, to_side: str, seed: u64) {
+    let id = fresh_id(mut b, seed)
+    b.wires.push(Vessel { id, from: from.clone(), from_side: b.side.clone(), to: to.clone(), to_side: to_side.clone(), label: "", color: "", extra: [] })
+}
+
+/// The side of a card nearest a place.
+pub fn facing(c: Card, x: f64, y: f64) -> str {
+    let best: str = "left"
+    let near: f64 = 1.0e18
+    for s in SIDES {
+        let (px, py) = port(c, s)
+        let d = (px - x) * (px - x) + (py - y) * (py - y)
+        if d < near { near = d; best = s.clone() }
+    }
+    best
+}
+
+pub fn opposite(s: str) -> str { match s { "top" => "bottom", "bottom" => "top", "left" => "right", _ => "left" } }
+
+pub fn remove(mut b: Board) -> bool {
+    if b.picked.len() == 0 { return false }
+    mark(mut b)
+    let gone = std.mem.replace(mut b.picked, [])
+    b.cards.retain { c => !gone.contains(c.id) }
+    b.wires.retain { e => !gone.contains(e.from) && !gone.contains(e.to) && !gone.contains(e.id) }
+    true
+}
+
+pub fn paint(mut b: Board, color: str) {
+    mark(mut b)
+    for i in 0..b.cards.len() { if b.picked.contains(b.cards[i].id) { b.cards[i].color = color.clone() } }
+    for i in 0..b.wires.len() { if b.picked.contains(b.wires[i].id) { b.wires[i].color = color.clone() } }
+}
+
+/// SVG path of a vessel, bowing out of each card square to its side.
+pub fn curve(x0: f64, y0: f64, s0: str, x1: f64, y1: f64, s1: str) -> str {
+    let d = atrium.txt.within64(std.f64.hypot(x1 - x0, y1 - y0) * 0.45, 30.0, 220.0)
+    let (ax, ay) = push_out(x0, y0, s0, d)
+    let (bx, by) = push_out(x1, y1, s1, d)
+    "M${n(x0)} ${n(y0)}C${n(ax)} ${n(ay)} ${n(bx)} ${n(by)} ${n(x1)} ${n(y1)}"
+}
+
+/// Halfway along that curve, where its label sits.
+pub fn middle(x0: f64, y0: f64, s0: str, x1: f64, y1: f64, s1: str) -> (f64, f64) {
+    let d = atrium.txt.within64(std.f64.hypot(x1 - x0, y1 - y0) * 0.45, 30.0, 220.0)
+    let (ax, ay) = push_out(x0, y0, s0, d)
+    let (bx, by) = push_out(x1, y1, s1, d)
+    ((x0 + 3.0 * ax + 3.0 * bx + x1) / 8.0, (y0 + 3.0 * ay + 3.0 * by + y1) / 8.0)
+}
+
+priv fn push_out(x: f64, y: f64, s: str, d: f64) -> (f64, f64) {
+    match s { "top" => (x, y - d), "bottom" => (x, y + d), "left" => (x - d, y), _ => (x + d, y) }
+}
+
+pub fn n(v: f64) -> str {
+    let r = std.f64.floor(v * 10.0 + 0.5) / 10.0
+    let s: str = ""
+    std.text.push_f64_trimmed(mut s, r, 1)
+    s
+}
+
+/// The triangle at the receiving end.
+pub fn barb(x: f64, y: f64, s: str) -> str {
+    let (a, w): (f64, f64) = (12.0, 6.0)
+    match s {
+        "top" => "M${n(x)} ${n(y)}L${n(x - w)} ${n(y - a)}L${n(x + w)} ${n(y - a)}Z",
+        "bottom" => "M${n(x)} ${n(y)}L${n(x - w)} ${n(y + a)}L${n(x + w)} ${n(y + a)}Z",
+        "left" => "M${n(x)} ${n(y)}L${n(x - a)} ${n(y - w)}L${n(x - a)} ${n(y + w)}Z",
+        _ => "M${n(x)} ${n(y)}L${n(x + a)} ${n(y - w)}L${n(x + a)} ${n(y + w)}Z",
+    }
+}
+
+const SAMPLE: str = r##"{"nodes":[{"id":"g","type":"group","x":-50,"y":-50,"width":500,"height":300,"label":"Box"},{"id":"a","type":"text","text":"hi \"there\"","x":0,"y":0,"width":200,"height":60,"color":"1","custom":{"k":[1,2]}},{"id":"b","type":"file","file":"x/y.md","subpath":"#h","x":600,"y":0,"width":250,"height":120}],"edges":[{"id":"e","fromNode":"a","fromSide":"right","toNode":"b","toSide":"left","toEnd":"none"}],"metadata":{"v":1}}"##
+
+fn dish() -> Board {
+    let b = load("t.canvas", SAMPLE) ?? Board.new("t.canvas")
+    b
+}
+
+test "a dish survives reading and writing, unknown fields too" {
+    let b = dish()
+    assert b.cards.len() == 3 && b.wires.len() == 1 && b.cards[1].text == "hi \"there\"" && b.cards[2].sub == "#h"
+    let t = save(b)
+    assert t.contains("\"custom\":{\"k\":[1,2]}") && t.contains("\"toEnd\":\"none\"") && t.contains("\"metadata\":{\"v\":1}")
+    let c = load("t.canvas", t) ?? Board.new("")
+    assert save(c) == t && c.cards[2].x == 600.0
+    assert load("x", "not json") is .None && load("x", "[1]") is .None && load("x", " ") is .Some(_)
+    assert load("x", save(Board.new("x"))) is .Some(_)
+}
+
+test "dragging a group carries what is in it, and undo puts it back" {
+    let b = dish()
+    down(mut b, 400.0 - 45.0, 300.0 + 100.0, 6.0, false, false)
+    assert b.grab is .Move && b.picked[0] == "g"
+    drag(mut b, 400.0 - 45.0 + 100.0, 300.0 + 100.0 + 50.0)
+    assert up(mut b, 1) is .Changed
+    assert b.cards[0].x == 50.0 && b.cards[1].x == 100.0 && b.cards[1].y == 50.0 && b.cards[2].x == 600.0
+    assert undo(mut b) && b.cards[1].x == 0.0 && redo(mut b) && b.cards[1].x == 100.0 && !redo(mut b)
+}
+
+test "resize, wire and lasso" {
+    let b = dish()
+    b.picked = ["a"]
+    down(mut b, 600.0, 360.0, 8.0, false, false)
+    assert b.grab is .Size { .. }
+    drag(mut b, 650.0, 400.0)
+    let _ = up(mut b, 1)
+    assert b.cards[1].w == 250.0 && b.cards[1].h == 100.0
+    down(mut b, 400.0 + 250.0 + 18.0, 300.0 + 50.0, 8.0, false, false)
+    assert b.grab is .Wire && b.side == "right"
+    drag(mut b, 1200.0, 330.0)
+    assert up(mut b, 2) is .Changed && b.wires.len() == 2 && b.wires[1].to == "b" && b.wires[1].from == "a"
+    down(mut b, 400.0 + 480.0, 280.0, 8.0, false, false)
+    drag(mut b, 1300.0, 500.0)
+    let _ = up(mut b, 3)
+    assert b.picked.len() == 1 && b.picked[0] == "b"
+    assert remove(mut b) && b.cards.len() == 2 && b.wires.len() == 0
+}
+
+test "a loose vessel asks for a card" {
+    let b = dish()
+    b.picked = ["b"]
+    down(mut b, 400.0 + 725.0, 300.0 + 138.0, 8.0, false, false)
+    drag(mut b, 1125.0, 700.0)
+    assert up(mut b, 1) is .Loose { .. }
+    let id = add(mut b, .Text, "", 10.0, 10.0, 200.0, 60.0, 5)
+    assert id.len() == 16 && index_of(b, id) is .Some(3)
+}

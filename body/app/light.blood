@@ -1,0 +1,794 @@
+/// The Lightbox on screen: pages, thumbnails, picked words and stains, and the hands on them.
+namespace atrium.body
+
+const STAINS: [(str, u32, str); 5] = [("yellow", 0xFFFFD84D, "Plasma yellow"), ("red", 0xFFFF6B75, "Fresh red"), ("blue", 0xFF7FB0FF, "Venous blue"), ("green", 0xFF7FD69B, "Bile green"), ("violet", 0xFFC79BF2, "Stain violet")]
+
+pub fn ink_of(n: str) -> u32 { for q in STAINS { if q.0 == n { return q.1 } }; STAINS[0].1 }
+
+priv fn film_of(mut b: Body, id: u64, p: str) -> u64 {
+    if b.films.find_index({ f => f.id == id && f.path == p }) is .Some(i) { return i }
+    // Pages of the file that was in this tab before must not be taken for pages of this one.
+    if b.films.find_index({ f => f.id == id }) is .Some(i) { film_drop(mut b, i); b.films.retain { f => f.id != id } }
+    b.films.push(atrium.film.Film.new(id, p, atrium.app.pdf_of(b.app, p).page))
+    b.films.len() - 1
+}
+
+/// The film the open tab shows.
+priv fn film_here(b: Body) -> Option<u64> {
+    let .Some(t) = atrium.app.tab_of(b.app) else { return .None }
+    b.films.find_index { f => f.id == t.id && f.seen + 1 >= b.u.frame }
+}
+
+/// The film under a point.
+priv fn film_at(b: Body, x: f32, y: f32) -> Option<u64> { b.films.find_index { f => f.seen + 1 >= b.u.frame && x >= f.box.0 && y >= f.box.1 && x < f.box.0 + f.box.2 && y < f.box.1 + f.box.3 } }
+
+/// The bytes of a PDF have come, or why they have not.
+pub fn film_in(mut b: Body, id: u64, move data: Vec<u8>, path: str, size: u64, why: str) needs { std.sys.Fs } {
+    b.dirty = true
+    let .Some(i) = b.films.find_index({ f => f.id == id }) else { return }
+    if !why.is_empty() { b.films[i].why = why.clone(); return }
+    let k = if path.is_empty() { lens.Book.open(move data) } else { lens.Book.at(path, size) }
+    b.films[i].why = k.why()
+    if b.films[i].why.is_empty() && k.count() == 0 { b.films[i].why = if k.slides() { "There are no slides in it that Atrium can read." } else { "This PDF has no pages Atrium can read." } }
+    b.films[i].book = [move k]
+    b.films[i].words = Map.new()
+    b.films[i].links = Map.new()
+    b.films[i].spots = .None
+}
+
+/// A page was put at the end: go there once the file has been read again.
+pub fn film_end(mut b: Body, path: str) {
+    film_stale(mut b, path)
+    for i in 0..b.films.len() { if b.films[i].path == path { b.films[i].go = .Some((999999, 0.0)) } }
+}
+
+/// The file changed on disk: read it again, and stay on the page.
+pub fn film_stale(mut b: Body, path: str) {
+    for i in 0..b.films.len() { if b.films[i].path == path { b.films[i].asked = false; b.films[i].book = []; b.films[i].go = .Some(b.films[i].here); film_drop(mut b, i); b.dirty = true } }
+}
+
+/// A system font arrived: pages drawn without it are drawn again.
+pub fn film_refit(mut b: Body) {
+    show_refit(mut b)
+    for i in 0..b.films.len() { film_drop(mut b, i); if b.films[i].book.len() > 0 { b.films[i].book[0].refit() } } }
+
+priv fn film_drop(mut b: Body, i: u64) { for p in b.films[i].plates { b.g.drop(p.src) }; b.films[i].plates = []; b.films[i].want = [] }
+
+/// How long a PDF stays in memory when nothing of it is on screen.
+const LONG: f64 = 15000.0
+
+/// Lets go of films whose tab is gone, and of what hidden ones can make again.
+priv fn film_prune(mut b: Body) {
+    let i: u64 = 0
+    while i < b.films.len() {
+        let id = b.films[i].id
+        let open = false
+        for g in b.app.groups { for t in g.tabs { if t.id == id { if t.at is .File(p) { if p == b.films[i].path { open = true } } } } }
+        if !open { film_drop(mut b, i); let _ = b.films.remove(i) catch { _ => return }; continue }
+        if b.films[i].seen + 2 < b.u.frame && !b.films[i].resting {
+            film_drop(mut b, i)
+            b.films[i].resting = true
+            b.films[i].left = b.app.now
+            b.films[i].words = Map.new()
+            if b.films[i].book.len() > 0 { b.films[i].book[0].rest() }
+            after(mut b, LONG + 100.0, "films")
+        }
+        // Out of sight for a while, the file itself is let go too. It is read again when its tab is
+        // opened, and opens where it was left.
+        if b.films[i].resting && b.films[i].book.len() > 0 && b.app.now - b.films[i].left >= LONG {
+            b.films[i].book = []
+            b.films[i].asked = false
+            b.films[i].links = Map.new()
+            b.films[i].spots = .None
+            b.films[i].go = .Some(b.films[i].here)
+        }
+        i += 1
+    }
+    // Fonts that presentations asked for go with the last of them.
+    if b.u.f.called != b.guests_at.0 { b.guests_at = (b.u.f.called, b.app.now); after(mut b, 21000.0, "films") } else if b.u.f.guests.len() > 0 && b.app.now - b.guests_at.1 > 20000.0 {
+        let any = b.show is .Some(_)
+        for f in b.films { if f.book.len() > 0 { if f.book[0].slides() { any = true } } }
+        for s in b.shelf { if s.book.slides() { any = true } }
+        if !any { b.u.f.farewell() }
+    }
+}
+
+// ── Drawing ─────────────────────────────────────────────────────────────────────────────────
+
+priv fn film(mut b: Body, t: atrium.app.Tab, p: str, x0: f32, y0: f32, w0: f32, h0: f32) {
+    let i = film_of(mut b, t.id, p)
+    b.films[i].seen = b.u.frame
+    b.films[i].resting = false
+    b.films[i].want = []
+    let (x, y, w, h) = (x0, y0, w0, h0)
+    let sk = b.u.s
+    if !b.films[i].asked { b.films[i].asked = true; b.films[i].back = b.app.now; b.films[i].why = ""; b.fs.push(atrium.app.Fx { name: "film", args: ["${t.id}", p.clone()] }) }
+    if !b.films[i].why.is_empty() { let say = b.films[i].why.clone(); outside(mut b, p, x, y, w, h, say); return }
+    if b.films[i].book.len() == 0 { if b.films[i].left == 0.0 || b.app.now - b.films[i].back > 200.0 { b.u.word_mid(vein.SOFT, 14.0, b.u.say("Putting it on the lightbox…"), x + w / 2.0, y + h * 0.4, sk.soft) }; return }
+    if b.films[i].stains_of != b.app.ix.rev { b.films[i].stains = atrium.app.stains(b.app, p); b.films[i].stains_of = b.app.ix.rev }
+    // A change of theme develops the pages again.
+    // Slides keep their own colours.
+    let tone = if atrium.app.pref(b.app, "pdf") == "film" && !b.films[i].book[0].slides() { (sk.bg, sk.ink) } else { (0u32, 0u32) }
+    if tone.0 != b.films[i].tone.0 || tone.1 != b.films[i].tone.1 { film_drop(mut b, i); b.films[i].tone = tone }
+    if b.films[i].hunt is .Some(_) { let fh = film_find(mut b, i, x, y, w); y += fh; h -= fh }
+    if atrium.app.pdf_of(b.app, p).thumbs && w > 380.0 { let sw: f32 = if b.app.touch { 176.0 } else { 160.0 }; film_strip(mut b, i, x, y, sw, h); x += sw; w -= sw }
+    b.films[i].box = (x, y, w, h)
+    // How large the pages are.
+    let widest = b.films[i].widest()
+    let n = b.films[i].count()
+    let was = b.films[i].z
+    let to_width = vein.within32((w - 30.0) / widest, 0.1, 1.9)
+    let z = if b.films[i].fit == 1 { to_width } else if b.films[i].fit == 2 {
+        let (pw, ph) = b.films[i].book[0].size(std.num.min(b.films[i].page, n - 1))
+        vein.within32(std.f32.min((w - 30.0) / pw.to_f32(), (h - 28.0) / ph.to_f32()), 0.1, 4.0)
+    } else { was }
+    let key = "film:${t.id}"
+    if z != was {
+        b.films[i].z = z
+        if was > 0.0 && b.films[i].go is .None { b.films[i].go = .Some(b.films[i].here) }
+        if was > 0.0 { b.films[i].zoomed = b.app.now }
+    }
+    let all = b.films[i].top(n)
+    let si = b.u.scroll_of(key)
+    b.u.scrolls[si].all = all
+    if b.films[i].go is .Some(g) {
+        let q = std.num.min(g.0, n - 1)
+        let to = b.films[i].top(q) + g.1 * z
+        b.films[i].go = .None
+        b.u.scrolls[si].at = vein.within32(to, 0.0, std.f32.max(all - h, 0.0))
+        b.u.scrolls[si].goal = -1.0
+        b.u.scrolls[si].v = 0.0
+    }
+    let at = b.u.open(key, x, y, w, h)
+    let _ = b.u.zone(x, y, w - 12.0, h, .Film)
+    let long = widest * z + 28.0
+    b.films[i].sx = vein.within32(b.films[i].sx, 0.0, std.f32.max(long - w, 0.0))
+    // Which page this is, for the page field, the links and the next visit.
+    let first = b.films[i].page_at(at)
+    let main = b.films[i].page_at(at + h * 0.35)
+    b.films[i].here = (first, (at - b.films[i].top(first)) / z)
+    let told = atrium.app.pdf_of(b.app, p)
+    if b.films[i].page != main || told.pages != n || std.f64.abs(told.scale - z.to_f64()) > 0.001 { b.films[i].page = main; atrium.app.host(mut b.app, "pdfat", [p.clone(), "${main + 1}", "$n", "$z"]) }
+    let ty = b.films[i].top(first)
+    for q in first..n {
+        let (pw, ph) = b.films[i].size(q)
+        if ty - at > h { break }
+        let px = if long > w { x + 14.0 + (widest * z - pw) / 2.0 - b.films[i].sx } else { x + (w - pw) / 2.0 }
+        film_page(mut b, i, q, px, y - at + ty, pw, ph)
+        ty += ph + 14.0
+    }
+    // The next band is made ready while nobody waits for it.
+    if b.films[i].want.len() == 0 { film_ahead(mut b, i, at + h) }
+    b.u.close(key, all)
+    film_bar(mut b, i, x, y, w, h)
+}
+
+priv fn band_src(f: atrium.film.Film, page: u64, band: u64, k: f32) -> str { "film:${f.id}/$page/$band@${(k * 4096.0).to_u64()}" }
+
+priv fn film_page(mut b: Body, i: u64, q: u64, px: f32, py: f32, pw: f32, ph: f32) {
+    let k = b.u.k
+    let kd = b.films[i].z * k
+    let tone = b.films[i].tone
+    let paper: u32 = if tone.1 != 0 { tone.0 } else { 0xFFFFFFFF }
+    let sk = b.u.s
+    let (dx, dy) = (std.f32.floor(px * k + 0.5).to_i64(), std.f32.floor(py * k + 0.5).to_i64())
+    let (dw, dh) = (std.f32.ceil(pw * k - 0.01).to_i64(), std.f32.ceil(ph * k - 0.01).to_i64())
+    b.u.l.ring(px - 1.0, py - 1.0, pw + 2.0, ph + 2.0, 2.0, 1.0, sk.line)
+    b.u.l.rect(px, py, pw, ph, paper)
+    let c = b.u.l.clip
+    let b0 = std.num.max(c.y - dy, 0) / atrium.film.BAND
+    let b1 = std.num.min(c.bottom() - dy, dh)
+    // Plates of another size stand in, stretched, until the right ones are ready.
+    let ready = true
+    let g = b0
+    while g * atrium.film.BAND < b1 { let s = band_src(b.films[i], q, g.to_u64(), kd); if !b.g.has(s) { ready = false }; g += 1 }
+    if !ready {
+        for v in b.films[i].plates.clone() {
+            if v.page != q || v.k == kd || v.band >= 1_000_000 { continue }
+            let r = b.films[i].z / (v.k / k)
+            let yy = py + v.band.to_f32() * atrium.film.BAND.to_f32() / k * r
+            b.g.stretch(mut b.u, v.src, px, yy, r)
+        }
+    }
+    g = b0
+    while g * atrium.film.BAND < b1 {
+        let s = band_src(b.films[i], q, g.to_u64(), kd)
+        if !b.g.show(mut b.u, s, dx, dy + g * atrium.film.BAND) {
+            let stale = b.films[i].plates.find_index({ v => v.page == q && v.band < 1_000_000 }) is .Some(_)
+            b.films[i].want.push(atrium.film.Ask { page: q, band: g.to_u64(), k: kd, at: if stale { b.films[i].zoomed + 140.0 } else { 0.0 }, src: s })
+        }
+        g += 1
+    }
+    let _ = dw
+    let z = b.films[i].z
+    // Stains, then hits, then what is picked.
+    for s in b.films[i].stains.clone() {
+        if s.page != "${q + 1}" { continue }
+        let ink = (ink_of(s.ink) & 0xFFFFFF) | (if tone.1 != 0 && sk.dark { 0x55000000 } else { 0x70000000 })
+        for r in atrium.film.boxes_from(s.rects) { b.u.l.round(px + r[0] * z - 1.0, py + r[1] * z, (r[2] - r[0]) * z + 2.0, (r[3] - r[1]) * z, 2.0, ink) }
+    }
+    if b.films[i].hunt is .Some(h0) {
+        let any: Vec<(u64, u64, bool)> = []
+        for j in 0..h0.hits.len() { if h0.hits[j].0 == q { any.push((h0.hits[j].1, h0.hits[j].2, j == h0.at)) } }
+        if any.len() > 0 {
+            if !b.films[i].words.contains(q) { b.films[i].ask(1, q) }
+            for v in any { let bs = if b.films[i].words.get_view(q) is .Some(w) { w.boxes(v.0, v.1) } else { [] }; for r in bs { b.u.l.round(px + r[0] * z - 1.0, py + r[1] * z, (r[2] - r[0]) * z + 2.0, (r[3] - r[1]) * z, 2.0, if v.2 { 0x90FF8A1F } else { 0x60FFD84D }) } }
+        }
+    }
+    if b.films[i].part(q) is .Some(v) {
+        let bs = if b.films[i].words.get_view(q) is .Some(w) { w.boxes(v.0, v.1) } else { [] }
+        for r in bs { b.u.l.rect(px + r[0] * z, py + r[1] * z, (r[2] - r[0]) * z, (r[3] - r[1]) * z, 0x5A2F6BFF) }
+        if b.app.touch && b.films[i].span() is .Some(s) && bs.len() > 0 {
+            // Handles for fingers, at both ends.
+            let (lo, hi) = (bs[0], bs[bs.len() - 1])
+            if s.0.0 == q { let (hx, hy) = (px + lo[0] * z, py + lo[3] * z); b.u.l.cell(hx, hy + 8.0, 9.0, 0.0, sk.art); let _ = b.u.zone(hx - 24.0, hy - 6.0, 34.0, 36.0, .Handle(2)) }
+            if s.1.0 == q { let (hx, hy) = (px + hi[2] * z, py + hi[3] * z); b.u.l.cell(hx, hy + 8.0, 9.0, 0.0, sk.art); let _ = b.u.zone(hx - 10.0, hy - 6.0, 34.0, 36.0, .Handle(3)) }
+        }
+    }
+    // Links in the document.
+    if !b.films[i].links.contains(q) { b.films[i].ask(0, q) }
+    let ls: Vec<lens.Link> = []
+    if b.films[i].links.get_view(q) is .Some(v) { for l in 0..v.len() { ls.push(lens.Link { box: v[l].box, page: v[l].page, y: v[l].y, url: v[l].url.clone() }) } }
+    for l in ls {
+        let m = b.u.acts.len()
+        let path = b.films[i].path.clone()
+        let act: atrium.doc.Act = if l.page < 0 { .Ext(l.url.clone()) } else { .Link("/$path#page=${l.page + 1}@${l.y.to_i64()}") }
+        b.u.acts.push(atrium.ui.Live { act, path, tab: b.films[i].id })
+        let hot = b.u.zone(px + l.box[0] * z, py + l.box[1] * z, (l.box[2] - l.box[0]) * z, (l.box[3] - l.box[1]) * z, .Act(m))
+        b.u.tip_as(if l.page < 0 { l.url.clone() } else { "Page ${l.page + 1}" })
+        if hot { b.u.l.round(px + l.box[0] * z, py + l.box[1] * z, (l.box[2] - l.box[0]) * z, (l.box[3] - l.box[1]) * z, 2.0, 0x282F6BFF) }
+    }
+}
+
+/// Asks for the band just below the view.
+priv fn film_ahead(mut b: Body, i: u64, low: f32) {
+    let kd = b.films[i].z * b.u.k
+    let q = b.films[i].page_at(low)
+    if q >= b.films[i].count() { return }
+    let off = std.f32.max((low - b.films[i].top(q)) * b.u.k, 0.0).to_i64() / atrium.film.BAND
+    let (_, ph) = b.films[i].size(q)
+    if off * atrium.film.BAND >= (ph * b.u.k).to_i64() { return }
+    let s = band_src(b.films[i], q, off.to_u64(), kd)
+    if !b.g.has(s) { b.films[i].want.push(atrium.film.Ask { page: q, band: off.to_u64(), k: kd, at: b.films[i].zoomed + 200.0, src: s }) }
+}
+
+/// Makes one missing plate, or searches a little further. True when there was something to do.
+pub fn develop(mut b: Body) -> bool needs { std.sys.Fs } {
+    if b.show is .Some(_) { return show_develop(mut b) }
+    for i in 0..b.films.len() {
+        if b.films[i].seen + 1 < b.u.frame || b.films[i].book.len() == 0 { continue }
+        let j = b.films[i].want.find_index { q => q.at <= b.app.now }
+        if j is .Some(x) {
+            let a = b.films[i].want[x]
+            let (page, band, k, src) = (a.page, a.band, a.k, a.src.clone())
+            b.films[i].want.swap(x, b.films[i].want.len() - 1)
+            b.films[i].want.truncate(b.films[i].want.len() - 1)
+            let kd = k.to_f64()
+            let tone = b.films[i].tone
+            let frame = b.u.frame
+            {
+                let (w, h) = b.films[i].book[0].size(page)
+                let (dw, dh) = (std.f64.ceil(w * kd - 0.01).to_i64(), std.f64.ceil(h * kd - 0.01).to_i64())
+                let top = if band >= 1_000_000 { 0 } else { band.to_i64() * atrium.film.BAND }
+                let tall = if band >= 1_000_000 { dh } else { std.num.min(dh - top, atrium.film.BAND) }
+                let s = b.films[i].book[0].render(mut b.u.f, page, kd, vein.Box.new(0, top, std.num.max(dw, 1), std.num.max(tall, 1)))
+                if tone.1 != 0 { tinted(mut s.px, tone.0, tone.1) }
+                if b.films[i].want.len() == 0 { b.films[i].book[0].ease() }
+                b.g.hang(src, src, s.w, s.h, s.px, frame)
+                b.films[i].plates.push(atrium.film.Plate { page, band, k, src })
+            }
+            // Old sizes go once everything in sight has its right one.
+            if band < 1_000_000 && b.films[i].want.find_index({ q => q.band < 1_000_000 && q.at <= b.app.now }) is .None {
+                for v in b.films[i].plates { if v.band < 1_000_000 && v.k != k { b.g.drop(v.src) } }
+            }
+            let j2 = b.films[i].plates.len()
+            while j2 > 0 { j2 -= 1; if !b.g.has(b.films[i].plates[j2].src) { let n = b.films[i].plates.len(); b.films[i].plates.swap(j2, n - 1); b.films[i].plates.truncate(n - 1) } }
+            b.dirty = true
+            return true
+        }
+        // Another program saved the file: what is on show stays until the new one is read.
+        if b.films[i].book[0].moved() { let p = b.films[i].path.clone(); film_stale(mut b, p); return true }
+        if b.films[i].fetch(mut b.u.f) { b.dirty = true; return true }
+        let had = if b.films[i].hunt is .Some(h) { h.hits.len() } else { 0 }
+        if b.films[i].hunt_on(mut b.u.f) {
+            if b.films[i].hunt is .Some(h) { if had == 0 && h.hits.len() > 0 { film_show_hit(mut b, i) } }
+            b.dirty = true
+            return true
+        }
+    }
+    false
+}
+
+/// When the next plate falls due, for whoever keeps the time.
+priv fn film_due(b: Body) -> f64 { let t: f64 = 1.0e300; for f in b.films { if f.seen + 1 >= b.u.frame && f.book.len() > 0 { for q in f.want { t = std.f64.min(t, q.at) } } }; t }
+
+/// Paper takes the page colour and ink the text colour; other colours keep their hue.
+@overflow(wrap)
+priv fn tinted(mut px: Vec<u32>, bg: u32, ink: u32) {
+    let (br, bgn, bb) = (((bg >> 16) & 255).to_i32(), ((bg >> 8) & 255).to_i32(), (bg & 255).to_i32())
+    let (ir, ig, ib) = (((ink >> 16) & 255).to_i32(), ((ink >> 8) & 255).to_i32(), (ink & 255).to_i32())
+    let last: u32 = 0
+    let to: u32 = 0
+    for i in 0..px.len() {
+        let c = px[i]
+        if c != last || i == 0 {
+            last = c
+            let (r, g, b) = (((c >> 16) & 255).to_i32(), ((c >> 8) & 255).to_i32(), (c & 255).to_i32())
+            let l = (r * 77 + g * 151 + b * 28) >> 8
+            let q = 255 - l
+            let nr = std.num.clamp(br + (ir - br) * q / 255 + (r - l), 0, 255)
+            let ng = std.num.clamp(bgn + (ig - bgn) * q / 255 + (g - l), 0, 255)
+            let nb = std.num.clamp(bb + (ib - bb) * q / 255 + (b - l), 0, 255)
+            to = 0xFF000000 | (nr.to_u32() << 16) | (ng.to_u32() << 8) | nb.to_u32()
+        }
+        px[i] = to
+    }
+}
+
+/// Buttons in the line above the pages. Answers the width it used.
+priv fn film_tools(mut b: Body, p: str, right: f32, y: f32, s: f32, room: f32) -> f32 {
+    let x = right
+    let a = atrium.app.pdf_of(b.app, p)
+    let deck = atrium.md.media_of(atrium.app.ext_of(p)) is .Slides
+    b.u.button("find", if deck { "Find in these slides" } else { "Find in this PDF" }, x - s, y, s, false, .Pdf("find"))
+    x -= s
+    if room > 330.0 { b.u.button("width", "Fit to the width", x - s, y, s, false, .Pdf("fit")); b.u.button("whole", if deck { "Show the whole slide" } else { "Show the whole page" }, x - 2.0 * s, y, s, false, .Pdf("whole")); x -= 2.0 * s }
+    b.u.button("plus", "Larger", x - s, y, s, false, .Pdf("in"))
+    x -= s
+    if room > 420.0 { let c = b.u.s.soft; b.u.word_mid(vein.SOFT, 12.0, "${(a.scale * 100.0 / 1.3333 + 0.5).to_i64()} %", x - 21.0, y + s / 2.0, c); x -= 42.0 }
+    b.u.button("minus", "Smaller", x - s, y, s, false, .Pdf("out"))
+    x -= s + 6.0
+    if room > 250.0 {
+        let of = " of ${a.pages}"
+        let ow = b.u.measure(vein.SOFT, 12.5, of) + 6.0
+        let soft = b.u.s.soft
+        if a.pages > 0 { let _ = b.u.word(vein.SOFT, 12.5, of, x - ow, y + s / 2.0, ow, soft) }
+        x -= ow
+        let fw: f32 = 38.0
+        let q = atrium.ui.slot("filmpage", "${a.page}", "")
+        q.enter = .Pdf("page")
+        q.size = 12.5
+        b.u.l.round(x - fw, y + 2.0, fw, s - 4.0, 5.0, b.u.s.lift)
+        b.u.field(move q, x - fw + 8.0, y + 2.0, fw - 12.0, s - 4.0)
+        b.u.tip("Go to a page")
+        x -= fw + 6.0
+    }
+    b.u.button("thumbs", "Pages, contents and stains", x - s, y, s, a.thumbs, .Pdf("thumbs"))
+    right - x + s + 8.0
+}
+
+priv fn film_strip(mut b: Body, i: u64, x: f32, y: f32, w: f32, h: f32) {
+    let sk = b.u.s
+    b.u.l.rect(x, y, w, h, sk.side)
+    b.u.l.rect(x + w - 1.0, y, 1.0, h, sk.line)
+    let s = b.u.unit()
+    let on = b.films[i].strip
+    let each = (w - 12.0) / 3.0
+    let k: u8 = 0
+    for q in [("film", "Pages"), ("spine", "Contents"), ("mark", "Stains")] { b.u.button(q.0, q.1, x + 6.0 + k.to_f32() * each + (each - s) / 2.0, y + 4.0, s, on == k, .Pdf("strip:$k")); k += 1 }
+    let top = y + s + 8.0
+    let key = "filmstrip:${b.films[i].id}:$on"
+    let at = b.u.open(key, x, top, w - 1.0, h - (top - y))
+    let cy = top - at
+    let n = b.films[i].count()
+    if on == 0 {
+        let tw = w - 50.0
+        for q in 0..n {
+            let (pw, ph) = b.films[i].book[0].size(q)
+            let kt = std.f32.min(tw / pw.to_f32(), 200.0 / ph.to_f32())
+            let (iw, ih) = (pw.to_f32() * kt, ph.to_f32() * kt)
+            let row = ih + 26.0
+            if cy + row > y && cy < y + h {
+                let hot = b.u.tap(x + 6.0, cy, w - 14.0, row, .Pdf("page:${q + 1}"))
+                b.u.tip_as("Page ${q + 1}")
+                let lx = x + (w - 2.0 - iw) / 2.0
+                let cur = q == b.films[i].page
+                if cur || hot { b.u.l.round(x + 6.0, cy, w - 14.0, row, 7.0, b.u.lit(cur, hot)) }
+                b.u.l.rect(lx, cy + 5.0, iw, ih, if b.films[i].tone.1 != 0 { b.films[i].tone.0 } else { 0xFFFFFFFF })
+                let kd = kt * b.u.k
+                let src = band_src(b.films[i], q, 1_000_000, kd)
+                if !b.g.show(mut b.u, src, std.f32.floor(lx * b.u.k + 0.5).to_i64(), std.f32.floor((cy + 5.0) * b.u.k + 0.5).to_i64()) { b.films[i].want.push(atrium.film.Ask { page: q, band: 1_000_000, k: kd, at: b.app.now + 1.0, src }) }
+                b.u.l.ring(lx - 1.0, cy + 4.0, iw + 2.0, ih + 2.0, 1.0, if cur { 2.0 } else { 1.0 }, if cur { sk.art } else { sk.line })
+                b.u.word_mid(if cur { vein.SOFT_BOLD } else { vein.SOFT }, 11.5, "${q + 1}", x + w / 2.0, cy + ih + 15.0, if cur { sk.ink } else { sk.soft })
+            }
+            cy += row
+        }
+    } else if on == 1 {
+        if b.films[i].spots is .None { b.films[i].ask(2, 0) }
+        let v: Vec<(str, u64, u64)> = []
+        if b.films[i].spots is .Some(o) { for j in 0..o.len() { v.push((o[j].title.clone(), o[j].depth, o[j].page)) } }
+        if v.len() == 0 && b.films[i].spots is .Some(_) { cy += b.u.para(vein.SOFT, 12.5, if b.films[i].book.len() > 0 && b.films[i].book[0].slides() { "These slides have no titles." } else { "This PDF has no table of contents." }, x + 12.0, cy + 6.0, w - 24.0, sk.soft) + 12.0 }
+        let rh: f32 = if b.app.touch { 42.0 } else { 26.0 }
+        for j in 0..v.len() {
+            if cy + rh > y && cy < y + h {
+                let hot = b.u.tap(x + 4.0, cy, w - 10.0, rh, .Pdf("spot:$j"))
+                b.u.tip_as("${v[j].0}, page ${v[j].2 + 1}")
+                b.u.l.round(x + 4.0, cy, w - 10.0, rh, 5.0, b.u.lit(false, hot))
+                let ind = 10.0 + std.num.min(v[j].1, 5).to_f32() * 10.0
+                let _ = b.u.word(if v[j].1 == 0 { vein.SOFT_BOLD } else { vein.SOFT }, 12.5, v[j].0, x + ind, cy + rh / 2.0, w - ind - 12.0, if hot { sk.ink } else { sk.soft })
+            }
+            cy += rh
+        }
+    } else {
+        let v = b.films[i].stains.clone()
+        if v.len() == 0 { cy += b.u.para(vein.SOFT, 12.5, b.u.say("Pick some words on a page and choose a colour. Stains are kept as Markdown beside the PDF."), x + 12.0, cy + 6.0, w - 24.0, sk.soft) + 12.0 }
+        for j in 0..v.len() {
+            let say = stain_text(b, v[j])
+            let t = if say.len() > 90 { "${say[0..std.text.floor_char_boundary(say, 90)]}…" } else { say }
+            let hot = b.u.tap(x + 4.0, cy, w - 10.0, 62.0, .Pdf("stain:$j"))
+            b.u.tip_as("Page ${v[j].page}")
+            b.u.l.round(x + 4.0, cy, w - 10.0, 60.0, 6.0, b.u.lit(false, hot))
+            b.u.l.round(x + 8.0, cy + 6.0, 4.0, 48.0, 2.0, ink_of(v[j].ink))
+            b.u.l.clip_to(x + 4.0, cy, w - 10.0, 60.0)
+            let _ = b.u.para(vein.SOFT, 12.0, if t.is_empty() { "Page ${v[j].page}" } else { t }, x + 18.0, cy + 4.0, w - 34.0, sk.ink)
+            b.u.l.pop_clip()
+            cy += 64.0
+        }
+    }
+    b.u.close(key, cy + at - top + 10.0)
+}
+
+/// The words a stain was made from: the quote that follows its link.
+priv fn stain_text(b: Body, s: atrium.app.Stain) -> str {
+    if s.file >= b.app.ix.files.len() { return "" }
+    let t: [u8] = b.app.ix.files[s.file].text
+    let ls = atrium.txt.lines(t)
+    let o: str = ""
+    for i in s.line + 1..std.num.min(s.line + 30, ls.len()) {
+        let l = atrium.txt.lossy(t[ls[i].a..ls[i].b])
+        if !l.starts_with(">") { break }
+        if !o.is_empty() { o.push(" ") }
+        o.push(l[1..l.len()].clone().trim())
+    }
+    o
+}
+
+priv fn film_find(mut b: Body, i: u64, x: f32, y: f32, w: f32) -> f32 {
+    let .Some(h0) = b.films[i].hunt else { return 0.0 }
+    let (hq, n, at, more) = (h0.q.clone(), h0.hits.len(), h0.at, h0.next < b.films[i].count())
+    let s = b.u.unit()
+    let h = s + 10.0
+    let sk = b.u.s
+    b.u.l.rect(x, y, w, h, sk.side)
+    b.u.l.rect(x, y + h - 1.0, w, 1.0, sk.line)
+    let fw = std.f32.min(w - 3.0 * s - 100.0, 340.0)
+    let q = atrium.ui.slot("filmfind", hq, if b.films[i].book.len() > 0 && b.films[i].book[0].slides() { "Find in these slides" } else { "Find in this PDF" })
+    q.input = .Pdf("find-type")
+    q.enter = .Pdf("find-next")
+    q.escape = .Pdf("find-close")
+    b.u.l.round(x + 8.0, y + 4.0, fw, s, 6.0, sk.bg)
+    b.u.field(move q, x + 18.0, y + 4.0, fw - 20.0, s)
+    let say = if hq.is_empty() { "" } else if n == 0 { if more { "Looking…" } else { "None" } } else { "${at + 1} of $n${if more { "+" } else { "" }}" }
+    let _ = b.u.word(vein.SOFT, 12.0, say, x + fw + 16.0, y + 4.0 + s / 2.0, 78.0, sk.soft)
+    let cx = x + fw + 96.0
+    b.u.button("up", "Previous match", cx, y + 4.0, s, false, .Pdf("find-prev"))
+    b.u.button("down", "Next match", cx + s, y + 4.0, s, false, .Pdf("find-next"))
+    b.u.button("x", "Close", cx + 2.0 * s, y + 4.0, s, false, .Pdf("find-close"))
+    h
+}
+
+/// The little bar over picked words: five inks and a copy button.
+priv fn film_bar(mut b: Body, i: u64, x: f32, y: f32, w: f32, h: f32) {
+    if b.press is .Some(_) { return }
+    let .Some((lo, _)) = b.films[i].span() else { return }
+    let .Some(v) = b.films[i].part(lo.0) else { return }
+    let bs = if b.films[i].words.get_view(lo.0) is .Some(q) { q.boxes(v.0, v.1) } else { [] }
+    if bs.len() == 0 { return }
+    let at = b.u.scrolls[b.u.scroll_of("film:${b.films[i].id}")].at
+    let (px, py) = film_origin(b, i, lo.0, at)
+    let z = b.films[i].z
+    let s: f32 = if b.app.touch { 40.0 } else { 28.0 }
+    let bw = s * 7.0 + 14.0
+    let bx = vein.within32(px + (bs[0][0] + bs[0][2]) / 2.0 * z - bw / 2.0, x + 6.0, std.f32.max(x + w - bw - 18.0, x + 6.0))
+    let by = py + bs[0][1] * z - s - 18.0
+    if by < y + 4.0 { by = std.f32.min(py + bs[bs.len() - 1][3] * z + (if b.app.touch { 34.0 } else { 10.0 }), y + h - s - 14.0) }
+    if by < y || by > y + h - s { return }
+    let sk = b.u.s
+    let _ = b.u.zone(bx, by, bw, s + 8.0, .Block)
+    b.u.l.round(bx, by + 2.0, bw, s + 8.0, (s + 8.0) / 2.0, 0x50000000)
+    b.u.l.round(bx, by, bw, s + 8.0, (s + 8.0) / 2.0, sk.lift)
+    b.u.l.ring(bx, by, bw, s + 8.0, (s + 8.0) / 2.0, 1.0, sk.line)
+    let cx = bx + 7.0
+    for q in STAINS {
+        let hot = b.u.tap(cx, by + 4.0, s, s, .Pdf("ink:${q.0}"))
+        b.u.tip("Stain: ${q.2}")
+        b.u.l.cell(cx + s / 2.0, by + 4.0 + s / 2.0, if hot { s * 0.36 } else { s * 0.3 }, 0.0, q.1)
+        cx += s
+    }
+    b.u.button("copy", "Copy the words", cx, by + 4.0, s, false, .Do("copy"))
+    b.u.button("wiki", "Copy as a quote with its link", cx + s, by + 4.0, s, false, .Pdf("quote"))
+}
+
+// ── Hands ───────────────────────────────────────────────────────────────────────────────────
+
+/// Top left of a page on screen, when its film is scrolled to `at`.
+priv fn film_origin(b: Body, i: u64, q: u64, at: f32) -> (f32, f32) {
+    let f = b.films[i]
+    let (x, y, w, _) = f.box
+    let (pw, _) = f.size(q)
+    let widest = f.widest()
+    let px = if widest * f.z + 28.0 > w { x + 14.0 + (widest * f.z - pw) / 2.0 - f.sx } else { x + (w - pw) / 2.0 }
+    (px, y - at + f.top(q))
+}
+
+/// Page and point under the pointer.
+priv fn film_point(mut b: Body, i: u64, x: f32, y: f32) -> (u64, f32, f32) {
+    let k = b.u.scroll_of("film:${b.films[i].id}")
+    let at = b.u.scrolls[k].at
+    let q = b.films[i].page_at(y - b.films[i].box.1 + at)
+    let (px, py) = film_origin(b, i, q, at)
+    let z = std.f32.max(b.films[i].z, 0.01)
+    (q, (x - px) / z, (y - py) / z)
+}
+
+priv fn film_down(mut b: Body, p: Press) needs { std.sys.Fs } {
+    let .Some(i) = film_at(b, p.x0, p.y0) else { return }
+    // A finger scrolls; a tap or a long press is told apart later.
+    if p.touch { return }
+    let (q, x, y) = film_point(mut b, i, p.x0, p.y0)
+    b.films[i].learn(mut b.u.f, q)
+    let (at, far, one, row): (u64, f32, (u64, u64), (u64, u64)) = if b.films[i].words.get_view(q) is .Some(w) { let n = w.near(x, y); (n.0, n.1, w.word(n.0), w.row(n.0)) } else { (0, 1.0e9, (0, 0), (0, 0)) }
+    b.films[i].whole = false
+    if p.mods & SHIFT != 0 && b.films[i].a is .Some(_) { b.films[i].b = .Some((q, at)); return }
+    if p.clicks >= 3 && far < 12.0 { b.films[i].a = .Some((q, row.0)); b.films[i].b = .Some((q, row.1)) } else if p.clicks == 2 && far < 12.0 { b.films[i].a = .Some((q, one.0)); b.films[i].b = .Some((q, one.1)); b.films[i].whole = true } else { b.films[i].a = .Some((q, at)); b.films[i].b = .None }
+}
+
+priv fn film_move(mut b: Body, p: Press, x: f32, y: f32) needs { std.sys.Fs } {
+    if p.touch || !p.moved { return }
+    let .Some(i) = film_at(b, p.x0, p.y0) else { return }
+    film_reach(mut b, i, x, y, 1)
+    edge_scroll(mut b, y)
+}
+
+/// Moves one end of what is picked to a point: end 0 or end 1.
+priv fn film_reach(mut b: Body, i: u64, x: f32, y: f32, end: u8) needs { std.sys.Fs } {
+    let (q, px, py) = film_point(mut b, i, x, y)
+    b.films[i].learn(mut b.u.f, q)
+    let (at, far): (u64, f32) = if b.films[i].words.get_view(q) is .Some(w) { w.near(px, py) } else { (0, 1.0e9) }
+    if far > 1.0e8 { return }
+    if end == 1 {
+        b.films[i].b = .Some((q, at))
+        // Pages in between are needed for their boxes.
+        if b.films[i].span() is .Some(s) { for k in s.0.0..std.num.min(s.1.0 + 1, s.0.0 + 40) { b.films[i].learn(mut b.u.f, k) } }
+    } else { b.films[i].a = .Some((q, at)) }
+}
+
+/// Handles pulled by a finger.
+priv fn film_pull(mut b: Body, which: u8, x: f32, y: f32) needs { std.sys.Fs } {
+    let .Some(i) = film_here(b) else { return }
+    let .Some((lo, hi)) = b.films[i].span() else { return }
+    b.films[i].a = .Some(lo)
+    b.films[i].b = .Some(hi)
+    film_reach(mut b, i, x, y - 6.0, which - 2)
+    if b.films[i].span() is .None { b.films[i].a = .Some(lo); b.films[i].b = .Some(hi) }
+    b.dirty = true
+}
+
+priv fn film_up(mut b: Body, p: Press, x: f32, y: f32, mods: u8) needs { std.sys.Fs } {
+    let .Some(i) = film_at(b, p.x0, p.y0) else { return }
+    if p.moved || p.clicks > 1 || mods & SHIFT != 0 { return }
+    // A plain click: on a stain it opens its menu, elsewhere it lets go.
+    b.films[i].a = .None
+    b.films[i].b = .None
+    if film_stain_at(mut b, i, x, y) is .Some(_) { film_menu(mut b, x, y) }
+}
+
+/// A tap with a finger.
+priv fn film_tap(mut b: Body, x: f32, y: f32) needs { std.sys.Fs } {
+    let .Some(i) = film_at(b, x, y) else { return }
+    b.films[i].a = .None
+    b.films[i].b = .None
+    if film_stain_at(mut b, i, x, y) is .Some(_) { film_menu(mut b, x, y) }
+}
+
+priv fn film_stain_at(mut b: Body, i: u64, x: f32, y: f32) -> Option<u64> {
+    let (q, px, py) = film_point(mut b, i, x, y)
+    for j in 0..b.films[i].stains.len() {
+        if b.films[i].stains[j].page != "${q + 1}" { continue }
+        for r in atrium.film.boxes_from(b.films[i].stains[j].rects) { if px >= r[0] - 1.0 && px <= r[2] + 1.0 && py >= r[1] && py <= r[3] { return .Some(j) } }
+    }
+    .None
+}
+
+priv fn film_wheel(mut b: Body, x: f32, y: f32, dx: f32, dy: f32, mods: u8) -> bool {
+    let .Some(i) = film_at(b, x, y) else { return false }
+    if mods & CTRL != 0 { film_zoom(mut b, std.f32.exp(-dy * 0.0016), x, y); return true }
+    let side = if mods & SHIFT != 0 { dy } else { dx }
+    if side != 0.0 && b.films[i].widest() * b.films[i].z + 28.0 > b.films[i].box.2 { b.films[i].sx += side; return mods & SHIFT != 0 || dy == 0.0 }
+    false
+}
+
+/// Zooms so that the point under the pointer stays where it is.
+priv fn film_zoom(mut b: Body, by: f32, x: f32, y: f32) {
+    let .Some(i) = film_at(b, x, y) else { return }
+    let z = b.films[i].z
+    if z <= 0.0 { return }
+    let to = vein.within32(z * by, 0.15, 8.0)
+    if to == z { return }
+    let (q, px, py) = film_point(mut b, i, x, y)
+    b.films[i].fit = 0
+    b.films[i].z = to
+    b.films[i].zoomed = b.app.now
+    // Put the same point of the same page back under the pointer.
+    let (bx, bt, bw, _) = b.films[i].box
+    b.films[i].go = .Some((q, py - (y - bt) / to))
+    let widest = b.films[i].widest()
+    let (pw, _) = b.films[i].size(q)
+    if widest * to + 28.0 > bw { b.films[i].sx = std.f32.max(14.0 + (widest * to - pw) / 2.0 + px * to - (x - bx), 0.0) } else { b.films[i].sx = 0.0 }
+    b.dirty = true
+}
+
+priv fn pm(label: str, icon: str, cmd: str, line: bool) -> atrium.app.Item { atrium.app.Item { label: label.clone(), icon: icon.clone(), msg: .Pdf(cmd.clone()), line } }
+
+priv fn film_menu(mut b: Body, x: f32, y: f32) needs { std.sys.Fs } {
+    let .Some(i) = film_at(b, x, y) else { return }
+    let v: Vec<atrium.app.Item> = []
+    if film_stain_at(mut b, i, x, y) is .Some(j) {
+        v.push(pm("Open the note behind this stain", "cell", "openstain:$j", false))
+        v.push(pm("Copy its words", "copy", "copystain:$j", false))
+        v.push(pm("Remove the stain", "trash", "dropstain:$j", false))
+    } else {
+        if b.films[i].span() is .None {
+            // Nothing picked yet: take the word under the pointer.
+            let (q, px, py) = film_point(mut b, i, x, y)
+            b.films[i].learn(mut b.u.f, q)
+            if b.films[i].words.get_view(q) is .Some(w) { let (at, far) = w.near(px, py); if far < 14.0 { let (s, e) = w.word(at); if e > s { b.films[i].a = .Some((q, s)); b.films[i].b = .Some((q, e)); b.films[i].whole = true } } }
+            if b.app.touch && b.films[i].span() is .Some(_) { return }
+        }
+        if b.films[i].span() is .Some(_) {
+            v.push(mi("Copy", "copy", "copy", false))
+            v.push(pm("Copy as a quote with its link", "wiki", "quote", false))
+            v.push(pm("Stain it", "mark", "ink:yellow", false))
+        }
+    }
+    v.push(pm("Copy a link to this page", "link", "link", v.len() > 0))
+    v.push(pm("Add or remove a pulse point here", "pulse", "mark", false))
+    v.push(pm("Save this page as a picture", "image", "save", false))
+    let p = b.films[i].path.clone()
+    v.push(atrium.app.Item { label: "Present from here", icon: "present", msg: .Present(p.clone()) })
+    if atrium.app.hand_on(b.app) && atrium.app.ext_of(p) == "pdf" { v.push(atrium.app.Item { label: "Add a page", icon: "leaf-plus", msg: .HandPage(p.clone()) }) }
+    v.push(atrium.app.Item { label: "Open in default app", icon: "out", msg: .OpenOut(p.clone()), line: true })
+    v.push(atrium.app.Item { label: "Show in Explorer", icon: "reveal", msg: .Reveal(p) })
+    b.app.menu = .Some(atrium.app.Menu { x: x.to_f64(), y: y.to_f64(), title: "", items: v })
+}
+
+priv fn film_text(mut b: Body) -> Option<str> needs { std.sys.Fs } {
+    let .Some(i) = film_here(b) else { return .None }
+    if b.films[i].span() is .None { return .None }
+    .Some(film_words(mut b, i, false))
+}
+
+priv fn film_words(mut b: Body, i: u64, flow: bool) -> str needs { std.sys.Fs } { b.films[i].text(mut b.u.f, flow) }
+
+priv fn film_all(mut b: Body) -> bool needs { std.sys.Fs } {
+    let .Some(i) = film_here(b) else { return false }
+    let q = b.films[i].page
+    b.films[i].learn(mut b.u.f, q)
+    let n = if b.films[i].words.get_view(q) is .Some(w) { w.chars.len() } else { 0 }
+    b.films[i].a = .Some((q, 0))
+    b.films[i].b = .Some((q, n))
+    true
+}
+
+/// Escape lets go of picked words, then closes the search.
+priv fn film_escape(mut b: Body) -> bool {
+    let .Some(i) = film_here(b) else { return false }
+    if b.films[i].span() is .Some(_) { b.films[i].a = .None; b.films[i].b = .None; return true }
+    if b.films[i].hunt is .Some(_) { b.films[i].hunt = .None; b.u.input = .None; return true }
+    false
+}
+
+priv fn film_show_hit(mut b: Body, i: u64) needs { std.sys.Fs } {
+    let .Some(h) = b.films[i].hunt else { return }
+    if h.at >= h.hits.len() { return }
+    let (q, a, e) = h.hits[h.at]
+    b.films[i].learn(mut b.u.f, q)
+    let y: f32 = if b.films[i].words.get_view(q) is .Some(w) { let v = w.boxes(a, e); if v.len() > 0 { v[0][1] } else { 0.0 } } else { 0.0 }
+    let up = b.films[i].box.3 * 0.35 / std.f32.max(b.films[i].z, 0.1)
+    b.films[i].go = .Some((q, y - up))
+}
+
+priv fn film_note_link(b: Body, i: u64, page: u64) -> str {
+    let p = b.films[i].path
+    let name = if atrium.index.find(b.app.ix, p) is .Some(f) { atrium.index.link_text(b.app.ix, f, "") } else { p.clone() }
+    "[[$name#page=$page|${atrium.txt.base(p)}, page $page]]"
+}
+
+priv fn film_do(mut b: Body, p: str, c: str, v: str) needs { std.sys.Fs } {
+    b.dirty = true
+    b.app.menu = .None
+    let i: u64 = 0
+    if b.films.find_index({ f => f.path == p && is_here(b, f.id) }) is .Some(k) { i = k } else {
+        // Its tab is about to be drawn for the first time.
+        let .Some(t) = atrium.app.tab_of(b.app) else { return }
+        i = film_of(mut b, t.id, p)
+    }
+    let n = b.films[i].count()
+    let cut = std.text.find(c, ":") ?? c.len()
+    let cmd = c[0..cut].clone()
+    let arg = if cut < c.len() { c[cut + 1..c.len()].clone() } else { v.clone() }
+    let num = std.num.parse_u64(arg) ?? 0
+    let (bx, by, bw, bh) = b.films[i].box
+    match cmd {
+        "page" => {
+            let at = std.text.find(arg, "@") ?? arg.len()
+            let q = std.num.parse_u64(arg[0..at].clone().trim()) ?? 0
+            let y = if at < arg.len() { std.num.parse_f64(arg[at + 1..arg.len()].clone()) ?? 0.0 } else { 0.0 }
+            if q > 0 { b.films[i].go = .Some((if n > 0 { std.num.min(q, n) - 1 } else { q - 1 }, if at < arg.len() { std.f32.max(y.to_f32() - 30.0, 0.0) } else { 0.0 })) }
+            b.u.input = .None
+        },
+        "in" => film_zoom(mut b, 1.2, bx + bw / 2.0, by + bh / 3.0),
+        "out" => film_zoom(mut b, 1.0 / 1.2, bx + bw / 2.0, by + bh / 3.0),
+        "fit" => { b.films[i].fit = 1; b.films[i].sx = 0.0 },
+        "whole" => { let q = b.films[i].page; b.films[i].fit = 2; b.films[i].sx = 0.0; b.films[i].go = .Some((q, -8.0)) },
+        "next" | "prev" => { let q = b.films[i].page; let to = if cmd == "next" { std.num.min(q + 1, if n > 0 { n - 1 } else { 0 }) } else if q > 0 { q - 1 } else { 0 }; b.films[i].go = .Some((to, 0.0)) },
+        "strip" => b.films[i].strip = num.to_u8(),
+        "spot" => if b.films[i].spots is .Some(o) { if num < o.len() { let (q, y) = (o[num].page, o[num].y); b.films[i].go = .Some((q, std.f32.max(y - 20.0, 0.0))) } },
+        "stain" => if num < b.films[i].stains.len() { let s = b.films[i].stains[num].clone(); let r = atrium.film.boxes_from(s.rects); let q = std.num.parse_u64(s.page) ?? 1; b.films[i].go = .Some((std.num.max(q, 1) - 1, if r.len() > 0 { std.f32.max(r[0][1] - 90.0, 0.0) } else { 0.0 })) },
+        "ink" => {
+            if b.films[i].span() is .Some(s) {
+                for q in s.0.0..s.1.0 + 1 {
+                    b.films[i].learn(mut b.u.f, q)
+                    let .Some(r) = b.films[i].part(q) else { continue }
+                    let (rects, say) = if b.films[i].words.get_view(q) is .Some(w) { (atrium.film.boxes_text(w.boxes(r.0, r.1)), w.said(r.0, r.1, true)) } else { ("", "") }
+                    if !rects.is_empty() { atrium.app.host(mut b.app, "stain", [p.clone(), "${q + 1}", rects, say, arg.clone()]) }
+                }
+                b.films[i].a = .None
+                b.films[i].b = .None
+            }
+        },
+        "quote" => {
+            let say = film_words(mut b, i, true)
+            if !say.is_empty() { let q = if b.films[i].span() is .Some(s) { s.0.0 + 1 } else { 1 }; let l = film_note_link(b, i, q); b.asks.push(atrium.app.Fx { name: "copy", args: ["> $say\n> $l"] }); atrium.app.drip(mut b.app, "Copied as a quote with its link.", false) }
+        },
+        "link" => { let l = film_note_link(b, i, b.films[i].page + 1); b.asks.push(atrium.app.Fx { name: "copy", args: [l] }); atrium.app.drip(mut b.app, "Link to page ${b.films[i].page + 1} copied.", false) },
+        "openstain" => if num < b.films[i].stains.len() { let s = b.films[i].stains[num].clone(); if s.file < b.app.ix.files.len() { let f = b.app.ix.files[s.file].path.clone(); atrium.app.host(mut b.app, "stainopen", [f, "${s.line}"]) } },
+        "dropstain" => if num < b.films[i].stains.len() { let s = b.films[i].stains[num].clone(); if s.file < b.app.ix.files.len() { let f = b.app.ix.files[s.file].path.clone(); atrium.app.host(mut b.app, "unstain", [f, "${s.line}"]) } },
+        "copystain" => if num < b.films[i].stains.len() { let s = b.films[i].stains[num].clone(); let t = stain_text(b, s); b.asks.push(atrium.app.Fx { name: "copy", args: [t] }); atrium.app.drip(mut b.app, "Copied.", false) },
+        "find" => { if b.films[i].hunt is .None { b.films[i].hunt = .Some(atrium.film.Hunt { q: "", hits: [], at: 0, next: 0 }) }; b.u.input = .None; b.u.want = "filmfind" },
+        "find-type" => b.films[i].hunt = .Some(atrium.film.Hunt { q: v.clone(), hits: [], at: 0, next: 0 }),
+        "find-next" | "find-prev" => { if b.films[i].hunt is .Some(h) { let m = h.hits.len(); if m > 0 { let at = if cmd == "find-next" { (h.at + 1) % m } else { (h.at + m - 1) % m }; b.films[i].hunt = .Some(atrium.film.Hunt { q: h.q.clone(), hits: h.hits.clone(), at, next: h.next }); film_show_hit(mut b, i) } } },
+        "find-close" => { b.films[i].hunt = .None; b.u.input = .None },
+        "save" => film_save(mut b, i),
+        _ => (),
+    }
+}
+
+/// The page as a picture, twice as sharp as on paper at reading size.
+priv fn film_save(mut b: Body, i: u64) needs { std.sys.Fs } {
+    let q = b.films[i].page
+    let name = "${atrium.txt.stem(b.films[i].path)} page ${q + 1}.png"
+    if b.films[i].book.len() == 0 { return }
+    let (w, h) = b.films[i].book[0].size(q)
+    let k = std.f64.min(2.0 * 1.3333, 5000.0 / std.f64.max(w, h))
+    let s = b.films[i].book[0].render(mut b.u.f, q, k, vein.Box.new(0, 0, std.f64.ceil(w * k).to_i64(), std.f64.ceil(h * k).to_i64()))
+    b.films[i].book[0].ease()
+    let v: Vec<u8> = Vec.with_capacity(s.w * s.h * 4)
+    for c in s.px { v.push((c >> 16 & 255).to_u8()); v.push((c >> 8 & 255).to_u8()); v.push((c & 255).to_u8()); v.push(255u8) }
+    let png: Vec<u8> = image.png_encode(image.Image { w: s.w.to_u32(), h: s.h.to_u32(), pixels: v }) ?? []
+    if png.len() > 0 { b.kept.push((name, png)); atrium.app.drip(mut b.app, "Page ${q + 1} saved as a picture among the attachments.", false) }
+}
+
+/// One sheet for the printer, as large as the paper allows; `at` counts the pages. Slides go two to
+/// a sheet when the paper stands upright, which leaves them the same size and saves half the paper.
+priv fn film_sheet(mut b: Body, path: str, w: u64, h: u64, at: f32) -> (Vec<u32>, f32) needs { std.sys.Fs } {
+    let .Some(i) = b.films.find_index({ f => f.path == path && f.book.len() > 0 }) else { return ([], -1.0) }
+    let q = std.f32.max(at, 0.0).to_u64()
+    let n = b.films[i].count()
+    if q >= n { return ([], -1.0) }
+    let o = vein.Surface { w, h, px: Vec.filled(w * h, 0xFFFFFFFFu32) }
+    let all = o.bounds()
+    let two = h > w && b.films[i].book[0].slides()
+    let room = if two { (h.to_f64() - h.to_f64() * 0.03) / 2.0 } else { h.to_f64() }
+    let last = if two { std.num.min(q + 2, n) } else { q + 1 }
+    for c in q..last {
+        let (pw, ph) = b.films[i].book[0].size(c)
+        let k = std.f64.min(w.to_f64() / pw, room / ph)
+        let (iw, ih) = (std.f64.floor(pw * k).to_u64(), std.f64.floor(ph * k).to_u64())
+        let s = b.films[i].book[0].render(mut b.u.f, c, k, vein.Box.new(0, 0, iw.to_i64(), ih.to_i64()))
+        b.films[i].book[0].ease()
+        let y = if two { (h.to_f64() - room) * (c - q).to_f64() + (room - ih.to_f64()) / 2.0 } else { (h.to_f64() - ih.to_f64()) / 2.0 }
+        o.image(all, ((w - std.num.min(iw, w)) / 2).to_i64(), y.to_i64(), s.w, s.h, s.px)
+    }
+    (o.px, if last < n { last.to_f32() } else { -1.0 })
+}

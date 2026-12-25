@@ -1,0 +1,130 @@
+/// Notes as pages: which links are lost, what an embed shows, and the lists the panels need.
+namespace atrium.app
+
+priv const EMBED_DEPTH: u64 = 4
+
+pub fn opts_for(a: App, i: u64, depth: u64) -> atrium.md.Opts {
+    let o = atrium.md.Opts.new()
+    o.dark = is_dark(a)
+    o.soft_breaks = pref(a, "breaks") == "on"
+    for l in a.ix.files[i].meta.links {
+        let k = if l.sub.is_empty() { l.target.clone() } else { "${l.target}#${l.sub}" }
+        if l.to < 0 { o.targets.insert(k, ""); continue }
+        let j = l.to.to_u64()
+        o.targets.insert(k.clone(), a.ix.files[j].path.clone())
+        if l.embed && a.ix.files[j].media is .Note && depth < EMBED_DEPTH && j != i { o.embeds.insert(k, embed_html(a, j, l.sub, depth + 1)) }
+    }
+    o
+}
+
+priv fn embed_html(a: App, i: u64, sub: str, depth: u64) -> str {
+    let text = section(a, i, sub)
+    let o = opts_for(a, i, depth)
+    o.tasks = false
+    "<div class=\"eb\" data-path=\"${atrium.txt.esc_str(a.ix.files[i].path)}\">${atrium.md.render(text, move o)}</div>"
+}
+
+/// The part of a note under a heading, or the block an id names; the whole note otherwise.
+pub fn section(a: App, i: u64, sub: str) -> str {
+    let s: [u8] = a.ix.files[i].text
+    let .Some(line) = part_line(a, i, sub) else { return atrium.txt.lossy(s[a.ix.files[i].meta.body..s.len()]) }
+    let ls = atrium.txt.lines(s)
+    if line >= ls.len() { return "" }
+    if sub.starts_with("^") {
+        let from = line
+        while from > 0 && ls[from - 1].b > ls[from - 1].a && !(atrium.md.marker_at(s[ls[from].a..ls[from].b], atrium.scan.strip(s[ls[from].a..ls[from].b])) is .Some(_)) { from -= 1 }
+        return atrium.txt.lossy(s[ls[from].a..ls[line].b])
+    }
+    let level: u64 = 1
+    for h in a.ix.files[i].meta.heads { if h.line == line { level = h.level } }
+    let end = s.len()
+    for h in a.ix.files[i].meta.heads { if h.line > line && h.level <= level { end = ls[h.line].a; break } }
+    atrium.txt.lossy(s[ls[line].a..end])
+}
+
+pub fn page_html(a: App, i: u64) -> str { atrium.md.render(a.ix.files[i].text, opts_for(a, i, 0)) }
+
+/// Markdown on a dish card. Its links are looked up from the dish's own folder.
+pub fn card_html(a: App, text: str, from: str) -> str {
+    let o = atrium.md.Opts.new()
+    o.dark = is_dark(a)
+    o.tasks = false
+    for l in atrium.scan.scan(text).links {
+        let k = if l.sub.is_empty() { l.target.clone() } else { "${l.target}#${l.sub}" }
+        o.targets.insert(k, if atrium.index.resolve(a.ix, l.target, from) is .Some(j) { a.ix.files[j].path.clone() } else { "" })
+    }
+    atrium.md.render(text, move o)
+}
+
+/// Fills the caches the view reads, so drawing stays a pure read.
+pub fn prepare(mut a: App) {
+    if !(a.stage is .Ready) { return }
+    if a.rows_rev == 0 { a.rows = rows(a); a.rows_rev = 1 }
+    // The small map follows the open note.
+    if a.right && a.right_tab == "caps" && a.stage is .Ready {
+        let p = here(a)
+        let want = "$p/${a.caps_depth}"
+        if (a.caps_of != want || a.caps.rev != a.ix.rev) && ext_of(p) == "md" {
+            if here_note(a) is .Some(i) {
+                let far = !a.caps_of.starts_with("$p/")
+                let o = atrium.graph.Opts { depth: a.caps_depth, markers: false, files: false, lost: true, lone: true, flow: true }
+                if far { a.caps = atrium.graph.Graph { w: a.caps.w, h: a.caps.h, ..atrium.graph.Graph.new() } }
+                let ix = std.mem.replace(mut a.ix, atrium.index.Index.new())
+                atrium.graph.build(mut a.caps, ix, o, .Some(i), "")
+                a.ix = ix
+                a.caps_of = want
+            }
+        }
+    }
+    if tab_of(a) is .Some(_) {
+        let open_map = false
+        for g in a.groups { if g.at < g.tabs.len() { if g.tabs[g.at].at is .Map { open_map = true } } }
+        if open_map && a.circ.rev != a.ix.rev {
+            let ix = std.mem.replace(mut a.ix, atrium.index.Index.new())
+            let q = a.circ_q.clone()
+            let o = a.circ_opts
+            atrium.graph.build(mut a.circ, ix, o, .None, q)
+            a.ix = ix
+        }
+    }
+}
+
+// ── The vascular tree ───────────────────────────────────────────────────────────────────────
+
+/// Open vessels and their cells as a flat list, folders first, in the chosen order.
+pub fn rows(a: App) -> Vec<Row> {
+    let subs: Map<str, Vec<str>> = Map.new()
+    let kids: Map<str, Vec<u64>> = Map.new()
+    for d in a.ix.dirs.keys_view() { subs.push_entry(atrium.txt.dir(d), d.clone()) }
+    for i in 0..a.ix.files.len() { if a.ix.files[i].alive { kids.push_entry(atrium.txt.dir(a.ix.files[i].path), i) } }
+    let out: Vec<Row> = []
+    branch(a, "", 0, subs, kids, pref(a, "sort"), mut out)
+    out
+}
+
+priv fn branch(a: App, dir: str, depth: u64, subs: Map<str, Vec<str>>, kids: Map<str, Vec<u64>>, sort: str, mut out: Vec<Row>) {
+    if depth > 40 { return }
+    let ds: Vec<str> = subs.get_cloned(dir) ?? []
+    ds.sort_by { x, y => atrium.txt.natural(x, y) }
+    if sort == "name-" { ds.reverse() }
+    for d in ds {
+        let open = a.open_dirs.contains(d)
+        let n = (if kids.get_view(d) is .Some(k) { k.len() } else { 0 }) + (if subs.get_view(d) is .Some(k) { k.len() } else { 0 })
+        out.push(Row { dir: true, path: d.clone(), name: atrium.txt.base(d), depth, open, kids: n, ext: "" })
+        if open { branch(a, d, depth + 1, subs, kids, sort, mut out) }
+    }
+    let fs: Vec<u64> = kids.get_cloned(dir) ?? []
+    match sort {
+        "name-" => fs.sort_by { x, y => atrium.txt.natural(atrium.txt.base(a.ix.files[y].path), atrium.txt.base(a.ix.files[x].path)) },
+        "new" => fs.sort_by { x, y => cmp_f(a.ix.files[y].mtime, a.ix.files[x].mtime) },
+        "old" => fs.sort_by { x, y => cmp_f(a.ix.files[x].mtime, a.ix.files[y].mtime) },
+        "made" => fs.sort_by { x, y => cmp_f(a.ix.files[y].ctime, a.ix.files[x].ctime) },
+        "made-" => fs.sort_by { x, y => cmp_f(a.ix.files[x].ctime, a.ix.files[y].ctime) },
+        _ => fs.sort_by { x, y => atrium.txt.natural(atrium.txt.base(a.ix.files[x].path), atrium.txt.base(a.ix.files[y].path)) },
+    }
+    for i in fs {
+        let p = a.ix.files[i].path.clone()
+        let e = atrium.txt.ext(p)
+        out.push(Row { dir: false, path: p.clone(), name: atrium.index.title(a.ix, i), depth, open: false, kids: 0, ext: if e == "md" || e == "canvas" { "" } else { e } })
+    }
+}

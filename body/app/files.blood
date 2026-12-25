@@ -1,0 +1,719 @@
+/// Opening, naming, moving and saving. Memory changes first and the host is told what to do on
+/// disk; the page never waits for it.
+namespace atrium.app
+
+/// What Windows will not accept as a file name, said plainly; `""` when the name is fine.
+pub fn bad_name(n: str) -> str {
+    let t = n.trim()
+    if t.is_empty() { return "A name can't be empty." }
+    let b: [u8] = t
+    for i in 0..b.len() {
+        for c in FORBIDDEN { if b[i] == c { return "A name can't contain  \\ / : * ? \" < > |  or a line break." } }
+        if b[i] < 32 { return "A name can't contain  \\ / : * ? \" < > |  or a line break." }
+        for c in LINKING { if b[i] == c { return "Links can't reach a name with  [ ] # ^  in it. Leave those out." } }
+    }
+    if t.ends_with(".") { return "Windows drops a full stop at the end of a name. Leave it off." }
+    if t.starts_with(".") { return "Names that start with a full stop are hidden here." }
+    let low = std.text.ascii_lower_str(atrium.txt.stem(t))
+    for r in RESERVED { if low == r { return "Windows keeps the name \"$t\" for itself. Pick another." } }
+    if t.len() > 200 { return "That name is too long for Windows. Keep it under 200 characters." }
+    ""
+}
+
+priv const FORBIDDEN: [u8; 9] = b"\\/:*?\"<>|"
+/// Signs with a meaning inside `[[…]]`; a file named with them could never be linked.
+priv const LINKING: [u8; 4] = b"[]#^"
+priv const RESERVED: [str; 22] = ["con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"]
+
+/// A link target made safe to be a path: each folder part cleaned on its own.
+pub fn clean_path(t: str) -> str {
+    let parts: Vec<str> = []
+    for part in t.split("/") {
+        let o = std.bytes.Bytes.new()
+        let b: [u8] = part
+        for i in 0..b.len() {
+            let bad = b[i] < 32
+            for c in FORBIDDEN { if b[i] == c { bad = true } }
+            for c in LINKING { if b[i] == c { bad = true } }
+            if !bad { o.push_byte(b[i]) }
+        }
+        let s = atrium.txt.trimmed(o)
+        while s.ends_with(".") { s = s[0..s.len() - 1].clone() }
+        if !s.is_empty() && !s.starts_with(".") { parts.push(s) }
+    }
+    std.text.join(parts, "/")
+}
+
+pub fn put_text(mut a: App, path: str, move text: str) {
+    let i = atrium.index.find(a.ix, path)
+    let was = if i is .Some(k) { a.ix.files[k].ctime } else { a.now }
+    let size = text.len()
+    let k = atrium.index.put(mut a.ix, path, move text, a.now, was, size)
+    if i is .None {
+        atrium.index.relink_all(mut a.ix)
+        a.rows_rev = 0
+    } else {
+        atrium.index.relink(mut a.ix, k)
+    }
+    a.dirty.insert(path.clone(), true)
+}
+
+/// Writes now rather than after a pause.
+pub fn save(mut a: App, path: str) {
+    if a.dirty.remove(path) is .None { return }
+    let .Some(i) = atrium.index.find(a.ix, path) else { return }
+    a.saving += 1
+    fx(mut a, "write", [path.clone(), a.ix.files[i].text.clone()])
+}
+
+pub fn save_all(mut a: App) {
+    for p in a.dirty.keys() { save(mut a, p) }
+}
+
+pub fn write_new(mut a: App, path: str, move text: str) {
+    put_text(mut a, path, move text)
+    save(mut a, path)
+}
+
+/// Text changed by the app and not by typing: open editors are told.
+pub fn rewrite(mut a: App, path: str, move text: str) {
+    fx(mut a, "doc", [path.clone(), text.clone()])
+    put_text(mut a, path, move text)
+    save(mut a, path)
+}
+
+// ── Opening ─────────────────────────────────────────────────────────────────────────────────
+
+pub const HERE: u8 = 0
+pub const TAB: u8 = 1
+pub const SIDE: u8 = 2
+
+pub fn blank_tab(mut a: App) -> Tab {
+    let id = a.next
+    a.next += 1
+    let m = pref(a, "mode")
+    Tab { id, at: .Blank, mode: if m == "read" { .Read } else if m == "source" { .Source } else { .Live }, pinned: false, back: [], fore: [] }
+}
+
+pub fn show(mut a: App, at: Place, how: u8) {
+    if how == SIDE { let id = a.groups[a.active].id; if a.groups.len() >= 4 || !beside(mut a, id, RIGHT) { next_pane(mut a) } }
+    let g = a.active
+    // Already open here: go to it instead of opening it twice.
+    if how == HERE {
+        for i in 0..a.groups[g].tabs.len() {
+            if a.groups[g].tabs[i].at == at { a.groups[g].at = i; arrived(mut a); return }
+        }
+    }
+    let n = a.groups[g].tabs.len()
+    let cur = a.groups[g].at
+    let fresh = n == 0 || how == TAB || (how != SIDE && a.groups[g].tabs[cur].pinned)
+    if fresh {
+        let t = blank_tab(mut a)
+        t.at = at.clone()
+        let to = if n == 0 { 0 } else { cur + 1 }
+        a.groups[g].tabs.insert(to, move t) ?? ()
+        a.groups[g].at = to
+    } else {
+        let old = std.mem.replace(mut a.groups[g].tabs[cur].at, at.clone())
+        if !(old is .Blank) { push_place(mut a.groups[g].tabs[cur].back, move old) }
+        a.groups[g].tabs[cur].fore = []
+    }
+    arrived(mut a)
+}
+
+priv fn push_place(mut v: Vec<Place>, move p: Place) {
+    v.push(move p)
+    if v.len() > 60 { let _ = v.remove(0) catch { NotFound { .. } => return } }
+}
+
+/// A name for a new talk: the moment it began.
+pub fn chat_id(mut a: App) -> str { a.next += 1; "${atrium.clock.format(clock(a), "YYYYMMDD-HHmmss")}-${a.next}" }
+
+/// Goes to a talk, wherever it is open, or opens it in a tab of its own.
+pub fn show_chat(mut a: App, id: str) {
+    for g in 0..a.groups.len() { for i in 0..a.groups[g].tabs.len() { if a.groups[g].tabs[i].at == Place.Chat(id.clone()) { a.active = g; a.groups[g].at = i; arrived(mut a); return } } }
+    let full = tab_of(a) is .Some(t) && !(t.at is .Blank | .Chat(_))
+    show(mut a, .Chat(id.clone()), if full { TAB } else { HERE })
+}
+
+/// Goes to the talk that is open, or begins one.
+pub fn chat(mut a: App) {
+    if pref(a, "ai") != "on" { drip(mut a, say(a, "Cyborgs are switched off in Vitals."), false); return }
+    let have = ""
+    for g in a.groups { for t in g.tabs { if t.at is .Chat(c) { have = c.clone() } } }
+    let id = if have.is_empty() { chat_id(mut a) } else { have }
+    show_chat(mut a, id)
+}
+
+/// The tab of one talk goes on with another.
+pub fn swap_chat(mut a: App, from: str, to: str) {
+    for g in 0..a.groups.len() { for i in 0..a.groups[g].tabs.len() { if a.groups[g].tabs[i].at == Place.Chat(from.clone()) { a.groups[g].tabs[i].at = .Chat(to.clone()); a.active = g; a.groups[g].at = i; arrived(mut a); return } } }
+    show_chat(mut a, to)
+}
+
+/// Whatever just came to the front: remember it, load its dish, show it in the tree.
+pub fn arrived(mut a: App) {
+    a.menu = .None
+    a.page_top = ""
+    if a.narrow { a.left = false; a.right = false }
+    let p = here(a)
+    if p.is_empty() { remember(mut a); return }
+    let same = p
+    a.recent_open.retain { x => x != same }
+    a.recent_open.insert(0, p.clone()) ?? ()
+    a.recent_open.truncate(30)
+    if ext_of(p) == "canvas" { let _ = dish_of(mut a, p) }
+    if pref(a, "follow") == "on" { unfold(mut a, p) }
+    remember(mut a)
+}
+
+/// Opens the vessels above a file, so that it can be seen in the tree.
+pub fn unfold(mut a: App, p: str) {
+    let d = atrium.txt.dir(p)
+    while !d.is_empty() {
+        if !a.open_dirs.contains(d) { a.open_dirs.insert(d.clone(), true); a.rows_rev = 0 }
+        d = atrium.txt.dir(d)
+    }
+    fx(mut a, "reveal", [p.clone()])
+}
+
+// ── Panes ───────────────────────────────────────────────────────────────────────────────────
+
+/// More would only be slivers.
+const PANES: u64 = 12
+
+/// A new pane with an empty tab at one side of pane `to`; it takes the attention.
+pub fn beside(mut a: App, to: u64, side: u8) -> bool {
+    if a.groups.len() >= PANES || a.groups.find_index({ g => g.id == to }) is .None { return false }
+    let t = blank_tab(mut a)
+    let id = a.next
+    a.next += 1
+    a.groups.push(Group { tabs: [t], at: 0, id })
+    a.plan = a.plan.split(to, id, side)
+    a.active = a.groups.len() - 1
+    true
+}
+
+/// The next pane in the order they stand in.
+pub fn next_pane(mut a: App) {
+    let v: Vec<u64> = []
+    a.plan.ids(mut v)
+    let now = a.groups[a.active].id
+    let i = v.find_index({ x => x == now }) ?? 0
+    let to = v[(i + 1) % v.len()]
+    a.active = a.groups.find_index({ g => g.id == to }) ?? 0
+}
+
+/// Pane and place of a tab.
+pub fn where_tab(a: App, id: u64) -> Option<(u64, u64)> {
+    for g in 0..a.groups.len() { for i in 0..a.groups[g].tabs.len() { if a.groups[g].tabs[i].id == id { return .Some((g, i)) } } }
+    .None
+}
+
+/// Puts a tab at place `at` among the tabs of pane `to`, which may be its own.
+pub fn move_tab(mut a: App, id: u64, to: u64, at: u64) {
+    let .Some((g, i)) = where_tab(a, id) else { return }
+    let .Some(h) = a.groups.find_index({ q => q.id == to }) else { return }
+    let t = a.groups[g].tabs[i].clone()
+    let shown = a.groups[g].tabs[a.groups[g].at].id
+    drop_tab(mut a, g, i)
+    // The place was counted with the tab still in it.
+    let k = std.num.min(if g == h && at > i { at - 1 } else { at }, a.groups[h].tabs.len())
+    a.groups[h].tabs.insert(k, move t) ?? ()
+    a.groups[h].at = k
+    if g == h && shown != id { a.groups[g].at = a.groups[g].tabs.find_index({ q => q.id == id }) ?? k }
+    a.active = h
+    tidy(mut a)
+}
+
+/// Takes a tab out of its pane and gives it one of its own at one side of pane `to`.
+pub fn split_tab(mut a: App, id: u64, to: u64, side: u8) {
+    let .Some((g, i)) = where_tab(a, id) else { return }
+    // Alone in its pane, it already has what it asks for.
+    if a.groups[g].id == to && a.groups[g].tabs.len() == 1 { a.active = g; return }
+    let t = a.groups[g].tabs[i].clone()
+    if !beside(mut a, to, side) { return }
+    let k = a.active
+    a.groups[k].tabs = [t]
+    drop_tab(mut a, g, i)
+    tidy(mut a)
+}
+
+/// Plan and panes always name the same groups.
+pub fn mend(mut a: App) {
+    let v: Vec<u64> = []
+    a.plan.ids(mut v)
+    for id in v { if a.groups.find_index({ g => g.id == id }) is .None { if a.plan.without(id) is .Some(p) { a.plan = p } } }
+    v.clear()
+    a.plan.ids(mut v)
+    let lone = v.len() == 1 && a.groups.find_index({ g => g.id == v[0] }) is .None
+    if lone { a.plan = columns([g.id for g in a.groups]); return }
+    for i in 0..a.groups.len() { let id = a.groups[i].id; if !v.contains(id) { a.plan = a.plan.split(v[v.len() - 1], id, RIGHT); v.push(id) } }
+}
+
+pub fn open(mut a: App, path: str, how: u8) {
+    if atrium.index.find(a.ix, path) is .None { drip(mut a, "${atrium.txt.base(path)} isn't here any more.", true); return }
+    show(mut a, .File(path.clone()), how)
+}
+
+pub fn go_line(mut a: App, path: str, line: u64) { fx(mut a, "goto", [path.clone(), "$line"]) }
+
+/// The line a `#heading` or `#^block` names.
+pub fn part_line(a: App, i: u64, sub: str) -> Option<u64> {
+    if sub.is_empty() { return .None }
+    if sub.starts_with("^") {
+        let id = sub[1..sub.len()].clone()
+        for b in a.ix.files[i].meta.blocks { if b.id == id { return .Some(b.line) } }
+        return .None
+    }
+    // `Note#Top#Inner`: the last part decides.
+    let k = std.text.rfind(sub, "#") ?? 0
+    let last = if k > 0 { sub[k + 1..sub.len()].clone() } else { sub.clone() }
+    let want = atrium.md.slug(last)
+    for h in a.ix.files[i].meta.heads { if atrium.md.slug(h.text) == want { return .Some(h.line) } }
+    .None
+}
+
+/// A link was followed from `from`.
+pub fn follow(mut a: App, to: str, from: str, how: u8) {
+    let h = std.text.find(to, "#") ?? to.len()
+    let target = to[0..h].clone()
+    let sub = if h < to.len() { to[h + 1..to.len()].clone() } else { "" }
+    if target.is_empty() && sub.is_empty() { return }
+    if atrium.index.resolve(a.ix, target, from) is .Some(i) {
+        let p = a.ix.files[i].path.clone()
+        let line = part_line(a, i, sub)
+        open(mut a, p, how)
+        if atrium.md.paged(ext_of(p)) {
+            let n = param(sub, "page")
+            if !n.is_empty() { fx(mut a, "pdf", [p, "page", n]) }
+            return
+        }
+        if line is .Some(l) { go_line(mut a, p, l) }
+        return
+    }
+    // A link to nothing makes the note, as it does in Obsidian.
+    let clean = clean_path(target)
+    if clean.is_empty() { drip(mut a, "\"$target\" can't be ${if is_plain(a) { "the name of a note" } else { "the name of a cell" }}.", true); return }
+    let dir = if clean.contains("/") { "" } else { new_dir(a, from) }
+    let name = if ext_of(clean) == "md" { clean } else { "$clean.md" }
+    let path = atrium.txt.join(dir, name)
+    write_new(mut a, path, "")
+    open(mut a, path, how)
+    fx(mut a, "focus", ["editor"])
+}
+
+/// `a=1&b=2` lookups inside a PDF link.
+pub fn param(sub: str, k: str) -> str {
+    let want = "$k="
+    for part in sub.split("&") { if part.starts_with(want) { return part[want.len()..part.len()].clone() } }
+    ""
+}
+
+pub fn new_dir(a: App, from: str) -> str {
+    let d = conf(a, "new_dir")
+    if d == "." { atrium.txt.dir(from) } else { d }
+}
+
+pub fn new_cell(mut a: App, dir: str, how: u8) {
+    let path = atrium.index.free_path(a.ix, dir, "Untitled", ".md")
+    write_new(mut a, path, "")
+    open(mut a, path, how)
+    a.renaming = path
+    fx(mut a, "focus", ["title"])
+}
+
+pub fn new_vessel(mut a: App, dir: str) {
+    let d = atrium.index.free_path(a.ix, dir, if is_plain(a) { "New folder" } else { "New vessel" }, "")
+    atrium.index.add_dir(mut a.ix, d)
+    a.rows_rev = 0
+    if !dir.is_empty() { a.open_dirs.insert(dir.clone(), true) }
+    fx(mut a, "mkdir", [d.clone()])
+    a.left = true
+    a.left_tab = "tree"
+    a.renaming = d
+    fx(mut a, "focus", ["rename"])
+}
+
+pub fn new_dish(mut a: App, dir: str, how: u8) {
+    let path = atrium.index.free_path(a.ix, dir, if is_plain(a) { "Untitled canvas" } else { "Untitled dish" }, ".canvas")
+    write_new(mut a, path, atrium.board.save(atrium.board.Board.new(path)))
+    open(mut a, path, how)
+}
+
+pub fn is_dir(a: App, p: str) -> bool { a.ix.dirs.contains(p) }
+
+/// Renames or moves a file or a vessel, and repairs every link to it.
+pub fn move_path(mut a: App, from: str, to: str) {
+    if from == to { return }
+    let dir = is_dir(a, from)
+    let clash = atrium.index.find(a.ix, to)
+    let mine = atrium.index.find(a.ix, from)
+    if (clash is .Some(_) && clash != mine) || (is_dir(a, to) && std.text.lower(to) != std.text.lower(from)) {
+        drip(mut a, "\"${atrium.txt.base(to)}\" already exists there. Pick another name.", true)
+        return
+    }
+    save_all(mut a)
+    let moves: Vec<(u64, str)> = []
+    let under = "$from/"
+    if dir {
+        if to.starts_with(under) { drip(mut a, say(a, "A vessel can't be moved inside itself."), true); return }
+        for i in 0..a.ix.files.len() {
+            let p = a.ix.files[i].path
+            if a.ix.files[i].alive && p.starts_with(under) { moves.push((i, "$to/${p[under.len()..p.len()]}")) }
+        }
+        let dirs: Vec<str> = []
+        for d in a.ix.dirs.keys_view() { if d.starts_with(under) { dirs.push("$to/${d[under.len()..d.len()]}") } }
+        atrium.index.drop_dir(mut a.ix, from)
+        atrium.index.add_dir(mut a.ix, to)
+        for d in dirs { atrium.index.add_dir(mut a.ix, d) }
+        if a.open_dirs.remove(from) is .Some(_) { a.open_dirs.insert(to.clone(), true) }
+    } else if mine is .Some(i) {
+        moves.push((i, to.clone()))
+    } else {
+        return
+    }
+    fx(mut a, "move", [from.clone(), to.clone()])
+    let edits = atrium.index.rename(mut a.ix, moves)
+    // Dishes name their files by path.
+    let swaps: Vec<(str, str)> = []
+    if dir { swaps.push((under, "$to/")) } else { swaps.push((from.clone(), to.clone())) }
+    repath(mut a, from, to, dir)
+    for e in edits {
+        let p = a.ix.files[e.file].path.clone()
+        rewrite(mut a, p, e.text.clone())
+    }
+    fix_dishes(mut a, from, to, dir)
+    a.rows_rev = 0
+    if edits.len() > 0 { drip(mut a, "Updated links in ${cells(a, edits.len())}.", false) }
+    remember(mut a)
+}
+
+priv fn moved(p: str, from: str, to: str, dir: bool) -> str {
+    if p == from { return to.clone() }
+    if dir && p.starts_with("$from/") { return "$to/${p[from.len() + 1..p.len()]}" }
+    p.clone()
+}
+
+priv fn repath(mut a: App, from: str, to: str, dir: bool) {
+    for g in 0..a.groups.len() {
+        for i in 0..a.groups[g].tabs.len() {
+            if a.groups[g].tabs[i].at is .File(p) { let q = moved(p, from, to, dir); a.groups[g].tabs[i].at = .File(q) }
+            for k in 0..a.groups[g].tabs[i].back.len() { if a.groups[g].tabs[i].back[k] is .File(p) { let q = moved(p, from, to, dir); a.groups[g].tabs[i].back[k] = .File(q) } }
+            for k in 0..a.groups[g].tabs[i].fore.len() { if a.groups[g].tabs[i].fore[k] is .File(p) { let q = moved(p, from, to, dir); a.groups[g].tabs[i].fore[k] = .File(q) } }
+        }
+    }
+    for i in 0..a.pulses.len() { let q = moved(a.pulses[i], from, to, dir); a.pulses[i] = q }
+    for i in 0..a.recent_open.len() { let q = moved(a.recent_open[i], from, to, dir); a.recent_open[i] = q }
+    for i in 0..a.boards.len() { let q = moved(a.boards[i].path, from, to, dir); a.boards[i].path = q }
+    for i in 0..a.pdfs.len() { let q = moved(a.pdfs[i].path, from, to, dir); a.pdfs[i].path = q }
+    fx(mut a, "moved", [from.clone(), to.clone(), if dir { "1" } else { "" }])
+}
+
+priv fn fix_dishes(mut a: App, from: str, to: str, dir: bool) {
+    for i in 0..a.ix.files.len() {
+        if !a.ix.files[i].alive || !(a.ix.files[i].media is .Canvas) { continue }
+        let p = a.ix.files[i].path.clone()
+        let open_at = a.boards.find_index { b => b.path == p }
+        let b = if open_at is .Some(k) { a.boards[k].clone() } else {
+            let .Some(x) = atrium.board.load(p, a.ix.files[i].text) else { continue }
+            x
+        }
+        let hit = false
+        for k in 0..b.cards.len() {
+            if !(b.cards[k].kind is .File) { continue }
+            let q = moved(b.cards[k].text, from, to, dir)
+            if q != b.cards[k].text { b.cards[k].text = q; hit = true }
+        }
+        if !hit { continue }
+        let t = atrium.board.save(b)
+        if open_at is .Some(k) { a.boards[k] = b }
+        put_text(mut a, p, move t)
+        save(mut a, p)
+    }
+}
+
+/// Puts a path in the Spleen (or the system's bin) and closes it.
+pub fn discard(mut a: App, path: str) {
+    save_all(mut a)
+    let dir = is_dir(a, path)
+    let under = "$path/"
+    for i in 0..a.ix.files.len() {
+        let p = a.ix.files[i].path.clone()
+        if a.ix.files[i].alive && (p == path || (dir && p.starts_with(under))) {
+            atrium.index.drop(mut a.ix, i)
+            let _ = a.dirty.remove(p)
+        }
+    }
+    if dir { atrium.index.drop_dir(mut a.ix, path) }
+    atrium.index.relink_all(mut a.ix)
+    a.pulses.retain { p => p != path }
+    a.recent_open.retain { p => p != path }
+    close_lost(mut a)
+    fx(mut a, "trash", [path.clone(), pref(a, "trash")])
+    a.rows_rev = 0
+    if pref(a, "trash") == "spleen" {
+        drip_act(mut a, "${atrium.txt.base(path)} went to the ${if is_plain(a) { "trash" } else { "Spleen" }}.", false, "Bring it back", .Revive(path.clone()))
+    } else {
+        drip(mut a, "${atrium.txt.base(path)} went to the Recycle Bin.", false)
+    }
+}
+
+/// Drops tabs whose file is gone.
+pub fn close_lost(mut a: App) {
+    for g in 0..a.groups.len() {
+        let i: u64 = 0
+        while i < a.groups[g].tabs.len() {
+            let gone = false
+            if a.groups[g].tabs[i].at is .File(p) { gone = atrium.index.find(a.ix, p) is .None }
+            if gone { drop_tab(mut a, g, i) } else { i += 1 }
+        }
+    }
+    tidy(mut a)
+}
+
+pub fn drop_tab(mut a: App, g: u64, i: u64) {
+    if g >= a.groups.len() || i >= a.groups[g].tabs.len() { return }
+    let _ = a.groups[g].tabs.remove(i) catch { NotFound { .. } => return }
+    let n = a.groups[g].tabs.len()
+    if a.groups[g].at > i || a.groups[g].at >= n { a.groups[g].at = if a.groups[g].at > 0 { a.groups[g].at - 1 } else { 0 } }
+}
+
+/// Empty panes close, except the last.
+pub fn tidy(mut a: App) {
+    let g = a.groups.len()
+    while g > 0 {
+        g -= 1
+        if a.groups[g].tabs.len() == 0 && a.groups.len() > 1 {
+            let _ = a.groups.remove(g) catch { NotFound { .. } => return }
+            if a.active > g || a.active >= a.groups.len() { a.active = if a.active > 0 { a.active - 1 } else { 0 } }
+        }
+    }
+    mend(mut a)
+    remember(mut a)
+}
+
+pub fn duplicate(mut a: App, path: str) {
+    let .Some(i) = atrium.index.find(a.ix, path) else { return }
+    let e = ext_of(path)
+    let to = atrium.index.free_path(a.ix, atrium.txt.dir(path), atrium.txt.stem(path), if e.is_empty() { "" } else { ".$e" })
+    if e == "md" || e == "canvas" {
+        let t = a.ix.files[i].text.clone()
+        write_new(mut a, to, move t)
+        open(mut a, to, HERE)
+    } else {
+        fx(mut a, "copyfile", [path.clone(), to])
+    }
+}
+
+// ── Workspace memory ────────────────────────────────────────────────────────────────────────
+
+/// Saves which tabs are open, a moment after things settle.
+pub fn remember(mut a: App) { if a.stage is .Ready { fx(mut a, "timer", ["700", "workspace"]) } }
+
+pub fn workspace_json(a: App) -> str {
+    let o: str = "{\n  \"left\": \"${if a.left { a.left_tab.clone() } else { "" }}\",\n  \"right\": \"${if a.right { a.right_tab.clone() } else { "" }}\",\n  \"active\": \"${a.active}\",\n  \"open\": "
+    o.push(list_json(a.open_dirs.keys()))
+    o.push(",\n  \"recent\": ${list_json(a.recent_open)},\n  \"plan\": \"${a.plan.text([g.id for g in a.groups])}\",\n  \"groups\": [")
+    for g in 0..a.groups.len() {
+        o.push(if g > 0 { ",\n    {" } else { "\n    {" })
+        o.push("\"at\": \"${a.groups[g].at}\", \"tabs\": [")
+        for i in 0..a.groups[g].tabs.len() {
+            let t = a.groups[g].tabs[i]
+            let p = match t.at { .File(f) => f.clone(), .Map => "\u{0}map", .Chat(c) => "\u{0}chat:$c", .Blank => "" }
+            o.push(if i > 0 { ", {" } else { "{" })
+            o.push("\"path\": ${std.json.encode(p)}, \"mode\": \"${mode_name(t.mode)}\", \"pinned\": \"${if t.pinned { "1" } else { "" }}\"}")
+        }
+        o.push("]}")
+    }
+    o.push("\n  ]\n}\n")
+    o
+}
+
+pub fn mode_name(m: Mode) -> str { match m { .Live => "live", .Source => "source", .Read => "read" } }
+pub fn mode_from(s: str) -> Mode { if s == "read" { .Read } else if s == "source" { .Source } else { .Live } }
+
+pub fn load_workspace(mut a: App, s: str) {
+    let v = parse_json(s)
+    if !v.is_object() { return }
+    let l = js(v, "left")
+    let r = js(v, "right")
+    a.left = !l.is_empty() && !a.narrow
+    a.right = !r.is_empty() && !a.narrow
+    if !l.is_empty() { a.left_tab = l }
+    if !r.is_empty() { a.right_tab = r }
+    if v.get_view("open") is .Some(d) {
+        for i in 0..d.len() { if d.at_view(i) is .Some(x) { if x.as_str() is .Some(p) { if is_dir(a, p) { a.open_dirs.insert(p, true) } } } }
+    }
+    if v.get_view("recent") is .Some(d) {
+        for i in 0..d.len() { if d.at_view(i) is .Some(x) { if x.as_str() is .Some(p) { if atrium.index.find(a.ix, p) is .Some(_) { a.recent_open.push(p) } } } }
+    }
+    let groups: Vec<Group> = []
+    // Every pane that was written down gets a name, also those that turn out to be empty now: the
+    // plan counts them all, and is mended afterwards.
+    let all: Vec<u64> = []
+    if v.get_view("groups") is .Some(gs) {
+        for g in 0..std.num.min(gs.len(), PANES) {
+            let id = a.next
+            a.next += 1
+            all.push(id)
+            let .Some(q) = gs.at_view(g) else { continue }
+            let tabs: Vec<Tab> = []
+            if q.get_view("tabs") is .Some(ts) {
+                for i in 0..ts.len() {
+                    let .Some(x) = ts.at_view(i) else { continue }
+                    let p = js(x, "path")
+                    let t = blank_tab(mut a)
+                    t.mode = mode_from(js(x, "mode"))
+                    t.pinned = js(x, "pinned") == "1"
+                    if p == "\u{0}map" { t.at = .Map } else if p.starts_with("\u{0}chat:") { if pref(a, "ai") != "on" { continue }; t.at = .Chat(p[6..p.len()].clone()) } else if atrium.index.find(a.ix, p) is .Some(_) { t.at = .File(p) } else { continue }
+                    tabs.push(move t)
+                }
+            }
+            if tabs.len() == 0 { continue }
+            let at = std.num.min(std.num.parse_u64(js(q, "at")) ?? 0, tabs.len() - 1)
+            groups.push(Group { tabs, at, id })
+        }
+    }
+    if groups.len() > 0 {
+        a.active = std.num.min(std.num.parse_u64(js(v, "active")) ?? 0, groups.len() - 1)
+        a.groups = groups
+        a.plan = plan_from(js(v, "plan"), all) ?? columns([g.id for g in a.groups])
+        mend(mut a)
+    }
+    // Open dishes need their boards.
+    for g in 0..a.groups.len() { for i in 0..a.groups[g].tabs.len() { if a.groups[g].tabs[i].at is .File(p) { let q = p.clone(); if ext_of(q) == "canvas" { let _ = dish_of(mut a, q) } } } }
+}
+
+// ── Dishes ──────────────────────────────────────────────────────────────────────────────────
+
+/// The board for a canvas path, loaded on first use. `.None` when the file is not JSON Canvas.
+pub fn dish_of(mut a: App, path: str) -> Option<u64> {
+    let have = a.boards.find_index { b => b.path == path }
+    if have is .Some(_) { return have }
+    let .Some(i) = atrium.index.find(a.ix, path) else { return .None }
+    let .Some(b) = atrium.board.load(path, a.ix.files[i].text) else { return .None }
+    a.boards.push(b)
+    .Some(a.boards.len() - 1)
+}
+
+pub fn dish_changed(mut a: App, k: u64) {
+    let p = a.boards[k].path.clone()
+    let t = atrium.board.save(a.boards[k])
+    put_text(mut a, p, move t)
+    fx(mut a, "timer", ["700", "save:$p"])
+}
+
+// ── Stains: highlights on a PDF, kept as Markdown ───────────────────────────────────────────
+
+pub struct Stain { page: str, rects: str, ink: str, file: u64, line: u64 }
+
+/// Any link to the PDF that carries `stain=` is a highlight, whichever note it lives in.
+pub fn stains(a: App, pdf: str) -> Vec<Stain> {
+    let out: Vec<Stain> = []
+    let .Some(i) = atrium.index.find(a.ix, pdf) else { return out }
+    for f in 0..a.ix.files.len() {
+        for l in a.ix.files[f].meta.links {
+            if l.to != i.to_i64() || !l.sub.contains("stain=") { continue }
+            out.push(Stain { page: param(l.sub, "page"), rects: param(l.sub, "stain"), ink: param(l.sub, "ink"), file: f, line: l.line })
+        }
+    }
+    out
+}
+
+pub fn stains_json(a: App, pdf: str) -> str {
+    let o: str = "["
+    let v = stains(a, pdf)
+    for i in 0..v.len() {
+        let s = v[i]
+        if i > 0 { o.push(",") }
+        o.push("{\"page\":${std.json.encode(s.page)},\"rects\":${std.json.encode(s.rects)},\"ink\":${std.json.encode(s.ink)},\"file\":${std.json.encode(a.ix.files[s.file].path)},\"line\":${s.line}}")
+    }
+    o.push("]")
+    o
+}
+
+pub fn add_stain(mut a: App, pdf: str, page: str, rects: str, text: str, ink: str) {
+    // Whichever name was used before goes on being used.
+    let stem = atrium.txt.join(atrium.txt.dir(pdf), atrium.txt.stem(pdf))
+    let (one, two) = if is_plain(a) { ("highlights", "stains") } else { ("stains", "highlights") }
+    let kind = if atrium.index.find(a.ix, "$stem $one.md") is .None && atrium.index.find(a.ix, "$stem $two.md") is .Some(_) { two } else { one }
+    let note = "$stem $kind.md"
+    let name = atrium.txt.base(pdf)
+    let link = if atrium.index.find(a.ix, pdf) is .Some(i) { atrium.index.link_text(a.ix, i, note) } else { name.clone() }
+    let quote: str = ""
+    for l in text.split("\n") { let t = l.trim(); if !t.is_empty() { quote.push("> $t\n") } }
+    let entry = "> [!quote] [[$link#page=$page&stain=$rects&ink=$ink|$name, page $page]]\n$quote"
+    if atrium.index.find(a.ix, note) is .Some(i) {
+        let t = a.ix.files[i].text.clone()
+        let gap = if t.ends_with("\n\n") || t.is_empty() { "" } else if t.ends_with("\n") { "\n" } else { "\n\n" }
+        rewrite(mut a, note, "$t$gap$entry")
+    } else {
+        write_new(mut a, note, "# ${atrium.txt.stem(pdf)} $kind\n\nHighlights from [[$link|$name]].\n\n$entry")
+    }
+}
+
+/// Takes one highlight out of its note: the callout it sits in, or just the link.
+pub fn drop_stain(mut a: App, file: str, line: u64) {
+    let .Some(i) = atrium.index.find(a.ix, file) else { return }
+    let s: [u8] = a.ix.files[i].text
+    let ls = atrium.txt.lines(s)
+    if line >= ls.len() { return }
+    let z = line + 1
+    if s.len() > ls[line].a && s[ls[line].a] == '>' {
+        while z < ls.len() && ls[z].b > ls[z].a && s[ls[z].a] == '>' { z += 1 }
+        while z < ls.len() && ls[z].b == ls[z].a { z += 1 }
+    }
+    let end = if z < ls.len() { ls[z].a } else { s.len() }
+    let t = "${atrium.txt.lossy(s[0..ls[line].a])}${atrium.txt.lossy(s[end..s.len()])}"
+    rewrite(mut a, file, move t)
+}
+
+test "tabs change places, leave for a pane of their own, and come back" {
+    let a = App.new()
+    a.stage = .Ready
+    for i in 0..4u64 { let _ = atrium.index.put(mut a.ix, "$i.md", "", 1.0, 1.0, 0) }
+    for i in 0..4u64 { open(mut a, "$i.md", TAB) }
+    let id: Vec<u64> = [t.id for t in a.groups[0].tabs]
+    let g0 = a.groups[0].id
+    // To the front, to the end, and to where it already is.
+    move_tab(mut a, id[1], g0, 0)
+    assert [t.id for t in a.groups[0].tabs] == [id[1], id[0], id[2], id[3]] && a.groups[0].at == 0
+    move_tab(mut a, id[1], g0, 4)
+    assert [t.id for t in a.groups[0].tabs] == [id[0], id[2], id[3], id[1]] && a.groups[0].at == 3
+    move_tab(mut a, id[2], g0, 1)
+    move_tab(mut a, id[2], g0, 2)
+    assert [t.id for t in a.groups[0].tabs] == [id[0], id[2], id[3], id[1]] && a.groups[0].at == 1
+    // One goes to the right, one below that, one back between the others.
+    split_tab(mut a, id[3], g0, RIGHT)
+    let g1 = a.groups[1].id
+    split_tab(mut a, id[1], g1, DOWN)
+    let o: Vec<u64> = [g.id for g in a.groups]
+    assert a.groups.len() == 3 && a.active == 2 && a.plan.text(o) == "r(0:0.5000 d(1:0.5000 2:0.5000):0.5000)"
+    move_tab(mut a, id[3], g0, 1)
+    assert a.groups.len() == 2 && a.active == 0 && [t.id for t in a.groups[0].tabs] == [id[0], id[3], id[2]] && a.plan.text([g.id for g in a.groups]) == "r(0:0.5000 1:0.5000)"
+    // What was written down comes back the same.
+    let s = workspace_json(a)
+    let b = App.new()
+    b.stage = .Ready
+    b.ix = a.ix.clone()
+    load_workspace(mut b, s)
+    assert workspace_json(b) == s && b.groups.len() == 2 && b.groups[1].tabs.len() == 1
+    // A pane whose files are all gone leaves no hole.
+    if atrium.index.find(b.ix, "1.md") is .Some(k) { atrium.index.drop(mut b.ix, k) }
+    let c = App.new()
+    c.stage = .Ready
+    c.ix = b.ix.clone()
+    load_workspace(mut c, s)
+    assert c.groups.len() == 1 && c.plan.text([c.groups[0].id]) == "0"
+    // The last tab of the last pane stays in a pane.
+    move_tab(mut a, id[1], g0, 9)
+    assert a.groups.len() == 1 && a.groups[0].tabs.len() == 4 && a.groups[0].at == 3
+    split_tab(mut a, id[1], 9999, UP)
+    assert a.groups.len() == 1
+}
+
+test "names Windows refuses" {
+    assert bad_name("ok name.v2") == "" && !bad_name("a/b").is_empty() && !bad_name("con").is_empty() && !bad_name("CON.md").is_empty() && !bad_name("x.").is_empty() && !bad_name("  ").is_empty() && !bad_name("a [[b").is_empty() && !bad_name("C#").is_empty() && !bad_name(".x").is_empty()
+    assert clean_path("a:b/../c?. /d") == "ab/c/d" && clean_path("C# [[notes") == "C notes"
+}

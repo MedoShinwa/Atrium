@@ -1,0 +1,497 @@
+/// The network of the app for Windows. Sockets tell the window what happens on them, so nothing
+/// ever waits and there is no second thread. Safe connections go through Windows' own Schannel,
+/// and the certificate at the other end is checked before a single word of the app is sent.
+namespace atrium.win
+
+/// Every line has a message of its own out of this range. Windows gives the number of a closed socket
+/// to the next one, and what was still on its way about the old one must not be taken for the new.
+const TOLD: u32 = 0x8100
+const LAST: u32 = 0xA0FF
+const NAMED: u32 = 0x8003
+const NONE: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// Offsets in the block of memory a safe connection works with.
+const CRED: u64 = 0
+const CTX: u64 = 16
+const TIME: u64 = 32
+const FLAGS: u64 = 40
+const IN: u64 = 48
+const IN_BUF: u64 = 64
+const OUT: u64 = 128
+const OUT_BUF: u64 = 144
+const SIZES: u64 = 208
+const AUTH: u64 = 240
+const NAME: u64 = 336
+const ROOM: u64 = 1024
+const RAW: u64 = 131072
+
+struct Seal {
+    p: u64
+    /// Whether both sides have agreed, and whether there is a context to go on with.
+    ready: bool
+    met: bool
+    raw: Vec<u8>
+    head: u64
+    tail: u64
+    most: u64
+}
+
+struct Line {
+    id: u64
+    s: u64
+    m: u32
+    host: str
+    port: u64
+    /// Names are looked up into a piece of memory of their own.
+    look: u64
+    buf: u64
+    up: bool
+    out: Vec<u8>
+    sent: u64
+    closing: bool
+    /// What goes out after `out`: more bytes, and files that are read a piece at a time.
+    next: Vec<Load>
+    seal: Option<Seal>
+}
+
+/// Something that waits to be sent: bytes, or a file in base64 of which `at` bytes are gone already.
+struct Load { bytes: Vec<u8>, path: str, size: u64, at: u64 }
+
+pub struct Net { h: u64, begun: bool, ears: u64, ears_m: u32, lines: Vec<Line>, next: u64, turn: u32 }
+
+fn Net.new() -> Net { Net { h: 0, begun: false, ears: 0, ears_m: 0, lines: [], next: 0, turn: 0 } }
+
+fn address(ip: [u8; 4], port: u64) -> Vec<u8> {
+    let v: Vec<u8> = [2, 0, (port >> 8 & 255).to_u8(), (port & 255).to_u8(), ip[0], ip[1], ip[2], ip[3], 0, 0, 0, 0, 0, 0, 0, 0]
+    v
+}
+
+fn dotted(d: [u8]) -> str { "${d[0]}.${d[1]}.${d[2]}.${d[3]}" }
+
+/// `192.168.1.20` as four bytes.
+fn four(s: str) -> Option<[u8; 4]> {
+    let v = [p.clone() for p in s.split(".")]
+    if v.len() != 4 { return .None }
+    let o: [u8; 4] = [0u8; 4]
+    for i in 0..4u64 { let .Some(n) = atrium.http.number(v[i]) else { return .None }; if n > 255 { return .None }; o[i] = n.to_u8() }
+    .Some(o)
+}
+
+fn Net.begin(mut n: Net, h: u64) needs { glass.Net } {
+    n.h = h
+    if n.begun { return }
+    n.begun = true
+    let d: Vec<u8> = Vec.filled(512, 0u8)
+    let _ = glass.Net.start(0x0202, mut d)
+}
+
+/// The next message in turn.
+fn Net.mark(mut n: Net) -> u32 { n.turn = (n.turn + 1) % (LAST - TOLD + 1); TOLD + n.turn }
+
+/// The addresses other computers can reach this one at.
+fn homes() -> Vec<str> needs { glass.Win, glass.Net } {
+    let o: Vec<str> = []
+    let name: Vec<u8> = Vec.filled(260, 0u8)
+    if glass.Net.my_name(mut name, 256) != 0 { return o }
+    let e = glass.Net.addresses(name)
+    if e == 0 { return o }
+    for a in ip_list(e) { if !a.starts_with("127.") && !a.starts_with("169.254.") { o.push(a.clone()) } }
+    // Those of a home come first, those of virtual switches last.
+    o.sort_by { x, y => { let (p, q) = (rank_of(x), rank_of(y)); if p < q { .Less } else if p > q { .Greater } else { .Equal } } }
+    o
+}
+
+fn rank_of(a: str) -> u64 { if a.starts_with("192.168.") { 0 } else if a.starts_with("10.") { 1 } else if a.starts_with("100.") { 2 } else { 3 } }
+
+/// The IPv4 addresses in a `hostent`.
+fn ip_list(e: u64) -> Vec<str> needs { glass.Win } {
+    let o: Vec<str> = []
+    let list = glass.peek64(e + 24)
+    if list == 0 || glass.le(glass.grab(e + 16, 2), 0, 2) != 2 { return o }
+    for i in 0..16u64 { let p = glass.peek64(list + 8 * i); if p == 0 { break }; o.push(dotted(glass.grab(p, 4))) }
+    o
+}
+
+// ── What the app wants ──────────────────────────────────────────────────────────────────────
+
+fn Net.want(mut n: Net, w: atrium.wire.Want) -> Vec<atrium.wire.Heard> needs { glass.Win, glass.Net, std.sys.Fs } {
+    let o: Vec<atrium.wire.Heard> = []
+    match w {
+        .Listen { port, open } => {
+            if n.ears != 0 { let _ = glass.Net.close(n.ears); n.ears = 0 }
+            let s = glass.Net.socket(2, 1, 6)
+            if s == NONE { o.push(.Unheard("Windows gives no network to Atrium right now.")); return o }
+            // The port is for this program alone.
+            let _ = glass.Net.option(s, 0xFFFF, -5, [1u8, 0, 0, 0], 4)
+            let at = address(if open { [0u8, 0, 0, 0] } else { [127u8, 0, 0, 1] }, port)
+            if glass.Net.bind(s, at, 16) != 0 || glass.Net.listen(s, 16) != 0 {
+                let e = glass.Net.fault()
+                let _ = glass.Net.close(s)
+                o.push(.Unheard(match e { 10048 => "Port $port is in use by another program. Choose another number.", 10013 => "Windows keeps port $port for itself. Choose another number.", _ => "Windows can't listen on port $port (error $e)." }))
+                return o
+            }
+            n.ears_m = n.mark()
+            let _ = glass.Net.tell(s, n.h, n.ears_m, 0x08 | 0x20)
+            n.ears = s
+            o.push(.Listening { port, homes: if open { homes() } else { [] } })
+        },
+        .Deaf => if n.ears != 0 { let _ = glass.Net.close(n.ears); n.ears = 0 },
+        .Dial { id, host, port, tls } => {
+            let l = Line { id, s: NONE, m: n.mark(), host: host.clone(), port, look: 0, buf: 0, up: false, out: [], sent: 0, closing: false, next: [], seal: if tls { .Some(Seal { p: 0, ready: false, met: false, raw: [], head: 0, tail: 0, most: 0 }) } else { .None } }
+            let ip: Option<[u8; 4]> = if std.text.lower(host) == "localhost" { .Some([127u8, 0, 0, 1]) } else { four(host) }
+            if host.starts_with("[") { o.push(.Gone { id, why: "Addresses of the IPv6 kind can't be used here. Use the one with four numbers." }); return o }
+            if ip is .Some(a) { if !l.dial(n.h, a) { o.push(.Gone { id, why: "" }); return o } } else {
+                l.buf = glass.Win.alloc(0x40, 1024)
+                let name = std.slice.to_vec(std.bytes.of_str(host))
+                name.push(0u8)
+                l.look = glass.Net.lookup(n.h, NAMED, name, l.buf, 1024)
+                if l.look == 0 { let _ = glass.Win.free(l.buf); o.push(.Gone { id, why: "The name ${host} can't be found." }); return o }
+            }
+            n.lines.push(l)
+        },
+        .Send { id, bytes } => if n.lines.find_index({ l => l.id == id }) is .Some(i) {
+            n.lines[i].next.push(Load { bytes: bytes.clone(), path: "", size: 0, at: 0 })
+            n.lines[i].push_out()
+        },
+        .Pour { id, path, size } => if n.lines.find_index({ l => l.id == id }) is .Some(i) {
+            n.lines[i].next.push(Load { bytes: [], path: path.clone(), size, at: 0 })
+            n.lines[i].push_out()
+        },
+        .Shut(id) => if n.lines.find_index({ l => l.id == id }) is .Some(i) {
+            n.lines[i].closing = true
+            if (n.lines[i].sent >= n.lines[i].out.len() && n.lines[i].next.len() == 0) || !n.lines[i].up { n.drop(i); if id >= atrium.wire.CALLED { o.push(.Gone { id, why: "" }) } }
+        },
+    }
+    o
+}
+
+fn Line.dial(mut l: Line, h: u64, ip: [u8; 4]) -> bool needs { glass.Net } {
+    l.s = glass.Net.socket(2, 1, 6)
+    if l.s == NONE { return false }
+    let _ = glass.Net.option(l.s, 6, 1, [1u8, 0, 0, 0], 4)
+    let _ = glass.Net.tell(l.s, h, l.m, 0x01 | 0x02 | 0x10 | 0x20)
+    glass.Net.connect(l.s, address(ip, l.port), 16) == 0 || glass.Net.fault() == 10035
+}
+
+/// Sends what fits; the rest goes when Windows says there is room again. False when the line is dead.
+fn Line.push_out(mut l: Line) -> bool needs { glass.Win, glass.Net, std.sys.Fs } {
+    loop {
+        while l.sent < l.out.len() {
+            let k = std.num.min(l.out.len() - l.sent, 262144)
+            let r = glass.Net.send(l.s, l.out[l.sent..l.sent + k], k.to_i32(), 0)
+            if r <= 0 { return glass.Net.fault() == 10035 }
+            l.sent += r.to_u64()
+        }
+        l.out = []
+        l.sent = 0
+        if !l.up || !l.refill() { return true }
+    }
+}
+
+/// How much of a file is read at once. A multiple of three, so that base64 has no seams.
+const BITE: u64 = 98304
+
+/// Takes the next piece of what waits. False when nothing does.
+fn Line.refill(mut l: Line) -> bool needs { glass.Win, glass.Net, std.sys.Fs } {
+    if l.next.len() == 0 { return false }
+    let v: Vec<u8> = []
+    if l.next[0].path.is_empty() {
+        v = std.mem.replace(mut l.next[0].bytes, Vec.new<u8>())
+        let _ = l.next.remove(0) catch { _ => return false }
+    } else {
+        let (at, size) = (l.next[0].at, l.next[0].size)
+        let n = std.num.min(size - at, BITE)
+        let d = part_of(l.next[0].path, at, n)
+        // The length was promised: what is missing is made up for.
+        d.resize_u8(n, 0u8)
+        v.push_str(atrium.mcp.b64(d))
+        l.next[0].at = at + n
+        if at + n >= size { let _ = l.next.remove(0) catch { _ => return false } }
+    }
+    if l.seal is .Some(q) { l.out = seal_up(q, v) } else { l.out = v }
+    true
+}
+
+fn part_of(path: str, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let o: Vec<u8> = []
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return o }
+    let b = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, at, n, mut b) ?? 0
+    std.sys.Fs.close_quiet(move fd)
+    std.slice.to_vec(b)
+}
+
+/// Closes a line and gives back everything it held.
+fn Net.drop(mut n: Net, i: u64) needs { glass.Win, glass.Net } {
+    let l = n.lines[i].clone()
+    if l.s != NONE { let _ = glass.Net.finish(l.s, 1); let _ = glass.Net.close(l.s) }
+    // Memory that a name is still being written to stays; Windows is told nothing about it any more.
+    if l.buf != 0 && l.look == 0 { let _ = glass.Win.free(l.buf) }
+    if l.seal is .Some(q) { if q.p != 0 { if q.met { let _ = glass.Net.forget(q.p + CTX) }; let _ = glass.Net.forget_cred(q.p + CRED); let _ = glass.Win.free(q.p) } }
+    n.lines.retain { x => x.id != l.id }
+}
+
+// ── What Windows tells ──────────────────────────────────────────────────────────────────────
+
+fn Net.told(mut n: Net, m: u32, w: u64, l: i64) -> Vec<atrium.wire.Heard> needs { glass.Win, glass.Net, std.sys.Fs } {
+    let o: Vec<atrium.wire.Heard> = []
+    let what = l & 0xFFFF
+    let bad = l >> 16 & 0xFFFF
+    if m == NAMED {
+        let Some(i) = n.lines.find_index({ x => x.look == w && w != 0 }) else { return o }
+        n.lines[i].look = 0
+        let id = n.lines[i].id
+        let ips = if bad == 0 { ip_list(n.lines[i].buf) } else { [] }
+        let _ = glass.Win.free(n.lines[i].buf)
+        n.lines[i].buf = 0
+        if ips.len() == 0 { let host = n.lines[i].host.clone(); n.drop(i); o.push(.Gone { id, why: "The name $host can't be found. Is this computer online?" }); return o }
+        let h = n.h
+        if !n.lines[i].dial(h, four(ips[0]) ?? [0u8, 0, 0, 0]) { n.drop(i); o.push(.Gone { id, why: "" }) }
+        return o
+    }
+    if w == n.ears && n.ears != 0 && m == n.ears_m {
+        if what != 8 { return o }
+        let from: Vec<u8> = Vec.filled(32, 0u8)
+        let size: i32 = 32
+        let s = glass.Net.accept(n.ears, mut from, mut size)
+        if s == NONE { return o }
+        if n.lines.len() > 60 { let _ = glass.Net.close(s); return o }
+        let _ = glass.Net.option(s, 6, 1, [1u8, 0, 0, 0], 4)
+        let mine = n.mark()
+        let _ = glass.Net.tell(s, n.h, mine, 0x01 | 0x02 | 0x20)
+        n.next += 1
+        let id = atrium.wire.CALLED + n.next
+        n.lines.push(Line { id, s, m: mine, host: "", port: 0, look: 0, buf: 0, up: true, out: [], sent: 0, closing: false, next: [], seal: .None })
+        o.push(.Came { id, peer: dotted(from[4..8]) })
+        return o
+    }
+    let .Some(i) = n.lines.find_index({ x => x.s == w && x.m == m }) else { return o }
+    let id = n.lines[i].id
+    match what {
+        0x10 => {
+            if bad != 0 { let to = "${n.lines[i].host}:${n.lines[i].port}"; n.drop(i); o.push(.Gone { id, why: match bad { 10061 => "Nothing answers at $to. Is the server running there, and is the port right?", 10051 | 10065 => "$to can't be reached from this computer.", _ => "" } }); return o }
+            n.lines[i].up = true
+            if n.lines[i].seal is .Some(q0) {
+                let q = q0.clone()
+                let (say, why) = greet(mut q, n.lines[i].host)
+                n.lines[i].seal = .Some(q)
+                if !why.is_empty() { n.drop(i); o.push(.Gone { id, why }); return o }
+                n.lines[i].out.push_bytes(say)
+                let _ = n.lines[i].push_out()
+            } else { o.push(.Up(id)) }
+        },
+        0x02 => {
+            if !n.lines[i].push_out() { n.drop(i); o.push(.Gone { id, why: "" }); return o }
+            if n.lines[i].closing && n.lines[i].sent >= n.lines[i].out.len() && n.lines[i].next.len() == 0 { n.drop(i); o.push(.Gone { id, why: "" }) }
+        },
+        0x01 => { let _ = n.read(i, mut o) },
+        0x20 => {
+            // What came before the other side hung up still counts.
+            while n.lines.find_index({ x => x.id == id }) is .Some(k) { if !n.read(k, mut o) { break } }
+            if n.lines.find_index({ x => x.id == id }) is .Some(k) { n.drop(k); o.push(.Gone { id, why: "" }) }
+        },
+        _ => (),
+    }
+    o
+}
+
+/// Takes what has come. False when there was nothing.
+fn Net.read(mut n: Net, i: u64, mut o: Vec<atrium.wire.Heard>) -> bool needs { glass.Win, glass.Net, std.sys.Fs } {
+    let d: Vec<u8> = Vec.filled(65536, 0u8)
+    let r = glass.Net.recv(n.lines[i].s, mut d, 65536, 0)
+    if r <= 0 { return false }
+    d.truncate(r.to_u64())
+    let id = n.lines[i].id
+    let .Some(q0) = std.mem.replace(mut n.lines[i].seal, .None) else { o.push(.Bytes { id, data: d }); return true }
+    let q = q0
+    q.raw.push_bytes(d)
+    loop {
+        if !q.ready {
+            let (say, why) = greet(mut q, n.lines[i].host)
+            if say.len() > 0 { n.lines[i].out.push_bytes(say); let _ = n.lines[i].push_out() }
+            if !why.is_empty() { n.lines[i].seal = .Some(q); n.drop(i); o.push(.Gone { id, why }); return false }
+            if !q.ready { break }
+            // Agreed. Only when it is really the one that was meant does the app get to speak.
+            if q.head == 0 {
+                let no = if sizes(mut q) { who(q, n.lines[i].host) } else { "The safe connection couldn't be used." }
+                if !no.is_empty() { n.lines[i].seal = .Some(q); n.drop(i); o.push(.Gone { id, why: no }); return false }
+                o.push(.Up(id))
+            }
+            if q.raw.len() == 0 { break }
+        }
+        let (say, st) = unseal(mut q)
+        if say.len() > 0 { o.push(.Bytes { id, data: say }) }
+        if st == 1 { break }
+        if st == 2 { n.lines[i].seal = .Some(q); n.drop(i); o.push(.Gone { id, why: "" }); return false }
+        if st == 3 { n.lines[i].seal = .Some(q); n.drop(i); o.push(.Gone { id, why: "The safe connection was broken off." }); return false }
+        if q.raw.len() == 0 && q.ready { break }
+    }
+    n.lines[i].seal = .Some(q)
+    true
+}
+
+// ── Schannel ────────────────────────────────────────────────────────────────────────────────
+
+fn number_at(p: u64, n: u64, v: u64) needs { glass.Win } { let b: Vec<u8> = Vec.filled(n, 0u8); glass.set(mut b, 0, n, v); glass.Win.poke(p, b, n) }
+
+/// Writes one buffer of a list: how long, what for, and where.
+fn buffer(p: u64, i: u64, n: u64, kind: u64, at: u64) needs { glass.Win } { let b: Vec<u8> = Vec.filled(16, 0u8); glass.set(mut b, 0, 4, n); glass.set(mut b, 4, 4, kind); glass.set(mut b, 8, 8, at); glass.Win.poke(p + i * 16, b, 16) }
+
+fn described(p: u64, n: u64, at: u64) needs { glass.Win } { let b: Vec<u8> = Vec.filled(16, 0u8); glass.set(mut b, 4, 4, n); glass.set(mut b, 8, 8, at); glass.Win.poke(p, b, 16) }
+
+fn buffer_of(p: u64, i: u64) -> (u64, u64, u64) needs { glass.Win } { let b = glass.grab(p + i * 16, 16); (glass.le(b, 0, 4), glass.le(b, 4, 4), glass.le(b, 8, 8)) }
+
+/// One step of getting to know each other. Answers what to send, and what went wrong.
+fn greet(mut q: Seal, host: str) -> (Vec<u8>, str) needs { glass.Win, glass.Net } {
+    let say: Vec<u8> = []
+    if q.p == 0 {
+        q.p = glass.Win.alloc(0x40, ROOM + RAW)
+        if q.p == 0 { return (say, "There is no memory left for a safe connection.") }
+        // TLS 1.2, strong ciphers, and the certificate checked by Windows itself.
+        let a: Vec<u8> = Vec.filled(80, 0u8)
+        glass.set(mut a, 0, 4, 4)
+        glass.set(mut a, 56, 4, 0x800)
+        glass.set(mut a, 72, 4, 0x00400000 | 0x20 | 0x10)
+        glass.Win.poke(q.p + AUTH, a, 80)
+        let w = glass.wide(host)
+        glass.Win.poke16(q.p + NAME, w, std.num.min(w.len() * 2, ROOM - NAME))
+        let r = glass.Net.credentials(0, glass.wide("Microsoft Unified Security Protocol Provider"), 2, 0, q.p + AUTH, 0, 0, q.p + CRED, q.p + TIME)
+        if r != 0 { return (say, "Windows can't make safe connections right now (${code(r.to_i64())}).") }
+    }
+    let p = q.p
+    for _ in 0..32u8 {
+        if q.met && q.raw.len() == 0 { return (say, "") }
+        let k = std.num.min(q.raw.len(), RAW)
+        if k > 0 { glass.Win.poke(p + ROOM, q.raw[0..k], k) }
+        buffer(p + IN_BUF, 0, k, 2, p + ROOM)
+        buffer(p + IN_BUF, 1, 0, 0, 0)
+        described(p + IN, 2, p + IN_BUF)
+        buffer(p + OUT_BUF, 0, 0, 2, 0)
+        buffer(p + OUT_BUF, 1, 0, 17, 0)
+        buffer(p + OUT_BUF, 2, 0, 0, 0)
+        described(p + OUT, 3, p + OUT_BUF)
+        let r = glass.Net.greet(p + CRED, if q.met { p + CTX } else { 0 }, p + NAME, 0xC11C, 0, 0, if q.met { p + IN } else { 0 }, 0, if q.met { 0 } else { p + CTX }, p + OUT, p + FLAGS, p + TIME)
+        let c = r.to_i64() & 0xFFFFFFFF
+        // More has to come before this can be understood.
+        if c == 0x80090318 { return (say, "") }
+        let t = buffer_of(p + OUT_BUF, 0)
+        if t.2 != 0 { if t.0 > 0 { say.push_bytes(glass.grab(t.2, t.0)) }; let _ = glass.Net.free_buffer(t.2) }
+        let al = buffer_of(p + OUT_BUF, 1)
+        if al.2 != 0 { let _ = glass.Net.free_buffer(al.2) }
+        if c == 0 || c == 0x00090312 || c == 0x00090320 {
+            let first = !q.met
+            q.met = true
+            // What wasn't used is kept: it may be the next message already.
+            if !first && c != 0x00090320 { let x = buffer_of(p + IN_BUF, 1); q.raw = if x.1 == 5 && x.0 > 0 && x.0 <= q.raw.len() { std.slice.to_vec(q.raw[q.raw.len() - x.0..q.raw.len()]) } else { [] } }
+            if c == 0 { q.ready = true; return (say, "") }
+            if first { return (say, "") }
+            continue
+        }
+        return (say, blame(c, host))
+    }
+    (say, "")
+}
+
+/// What a refusal means, for a person.
+fn blame(c: i64, host: str) -> str {
+    match c {
+        0x80090325 | 0x800B0109 | 0x800B010A | 0x800B0112 => "$host shows a certificate from someone Windows doesn't trust, so nothing was sent.",
+        0x80090328 | 0x800B0101 => "The certificate of $host has expired, or the clock of this computer is wrong. Nothing was sent.",
+        0x80090322 | 0x800B010F => "The certificate belongs to someone else than $host, so nothing was sent.",
+        0x80090326 | 0x80090331 => "$host and Windows couldn't agree on a safe connection. Is it really https?",
+        0x800B010C | 0x80092010 => "The certificate of $host has been withdrawn, so nothing was sent.",
+        _ => "No safe connection with $host (${code(c)}).",
+    }
+}
+
+/// Has Windows judge the certificate that was shown: who made it, whether it is still good, and
+/// whether it belongs to `host`. "" when all is well.
+fn who(q: Seal, host: str) -> str needs { glass.Win, glass.Net } {
+    let m = glass.Win.alloc(0x40, 1024)
+    if m == 0 || glass.Net.sizes(q.p + CTX, 0x53, m) != 0 { return "$host didn't show who it is, so nothing was sent." }
+    let cert = glass.peek64(m)
+    if cert == 0 { let _ = glass.Win.free(m); return "$host didn't show who it is, so nothing was sent." }
+    // It must be a certificate for servers.
+    glass.Win.poke(m + 200, b"1.3.6.1.5.5.7.3.1\0", 18)
+    number_at(m + 192, 8, m + 200)
+    number_at(m + 16, 4, 32)
+    number_at(m + 32, 4, 1)
+    number_at(m + 40, 8, m + 192)
+    let got = glass.Net.chain(0, cert, 0, glass.peek64(cert + 32), m + 16, 0, 0, m + 8)
+    let bad: i64 = 1
+    if got != 0 {
+        let chain = glass.peek64(m + 8)
+        let w = glass.wide(host)
+        glass.Win.poke16(m + 300, w, std.num.min(w.len() * 2, 700))
+        number_at(m + 80, 4, 24)
+        number_at(m + 84, 4, 2)
+        number_at(m + 96, 8, m + 300)
+        number_at(m + 112, 4, 16)
+        number_at(m + 120, 8, m + 80)
+        number_at(m + 136, 4, 24)
+        bad = if glass.Net.judge(4, chain, m + 112, m + 136) != 0 { glass.le(glass.grab(m + 140, 4), 0, 4).to_i64() } else { 1 }
+        glass.Net.free_chain(chain)
+    }
+    let _ = glass.Net.free_cert(cert)
+    let _ = glass.Win.free(m)
+    if bad == 0 { "" } else { blame(bad, host) }
+}
+
+fn code(r: i64) -> str { let v = (r & 0xFFFFFFFF).to_u64(); let o: str = "0x"; for i in 0..8u64 { let d = v >> (28 - 4 * i) & 15; o.push("0123456789ABCDEF"[d..d + 1]) }; o }
+
+fn sizes(mut q: Seal) -> bool needs { glass.Win, glass.Net } {
+    if glass.Net.sizes(q.p + CTX, 4, q.p + SIZES) != 0 { return false }
+    let b = glass.grab(q.p + SIZES, 20)
+    q.head = glass.le(b, 0, 4)
+    q.tail = glass.le(b, 4, 4)
+    q.most = glass.le(b, 8, 4)
+    true
+}
+
+/// Bytes the way they go over the line.
+fn seal_up(q: Seal, d: Vec<u8>) -> Vec<u8> needs { glass.Win, glass.Net } {
+    let o: Vec<u8> = Vec.with_capacity(d.len() + 1024)
+    let i: u64 = 0
+    let p = q.p
+    if !q.ready || q.most == 0 { return o }
+    while i < d.len() {
+        let k = std.num.min(d.len() - i, q.most)
+        glass.Win.poke(p + ROOM + q.head, d[i..i + k], k)
+        buffer(p + OUT_BUF, 0, q.head, 7, p + ROOM)
+        buffer(p + OUT_BUF, 1, k, 1, p + ROOM + q.head)
+        buffer(p + OUT_BUF, 2, q.tail, 6, p + ROOM + q.head + k)
+        buffer(p + OUT_BUF, 3, 0, 0, 0)
+        described(p + OUT, 4, p + OUT_BUF)
+        if glass.Net.seal(p + CTX, 0, p + OUT, 0) != 0 { return [] }
+        let n = buffer_of(p + OUT_BUF, 0).0 + buffer_of(p + OUT_BUF, 1).0 + buffer_of(p + OUT_BUF, 2).0
+        o.push_bytes(glass.grab(p + ROOM, n))
+        i += k
+    }
+    o
+}
+
+/// Reads one record. 0 there may be more, 1 more has to come first, 2 the other side is done, 3 it is broken.
+fn unseal(mut q: Seal) -> (Vec<u8>, u8) needs { glass.Win, glass.Net } {
+    let o: Vec<u8> = []
+    if q.raw.len() == 0 { return (o, 1) }
+    let p = q.p
+    let k = std.num.min(q.raw.len(), RAW)
+    glass.Win.poke(p + ROOM, q.raw[0..k], k)
+    buffer(p + IN_BUF, 0, k, 1, p + ROOM)
+    for i in 1..4u64 { buffer(p + IN_BUF, i, 0, 0, 0) }
+    described(p + IN, 4, p + IN_BUF)
+    let r = glass.Net.unseal(p + CTX, p + IN, 0, 0).to_i64() & 0xFFFFFFFF
+    if r == 0x80090318 { return (o, 1) }
+    if r != 0 && r != 0x00090321 && r != 0x00090317 { return (o, 3) }
+    let extra: u64 = 0
+    for i in 0..4u64 {
+        let x = buffer_of(p + IN_BUF, i)
+        if x.1 == 1 && x.0 > 0 { o = glass.grab(x.2, x.0) }
+        if x.1 == 5 { extra = x.0 }
+    }
+    q.raw = std.slice.to_vec(q.raw[k - std.num.min(extra, k)..q.raw.len()])
+    if r == 0x00090317 { return (o, 2) }
+    // The other side wants to agree anew.
+    if r == 0x00090321 { q.ready = false }
+    (o, 0)
+}

@@ -1,0 +1,822 @@
+/// The instruments: what an AI model can do in the corpus. The MCP server and the chat hand out
+/// the same ones. Nothing here deletes a file, and nothing leaves the open folder.
+namespace atrium.tools
+
+/// Files listed at once, letters of a file or of pages given at once, pictures given at once.
+const LIST: u64 = 200
+const LETTERS: u64 = 60000
+const PICTURES: u64 = 10
+
+/// A tool at work. Long ones go on step by step, so that the app never stands still.
+pub struct Job {
+    n: u64
+    tool: str
+    args: std.json.Value
+    peer: str
+    out: Vec<atrium.mcp.Piece>
+    bad: bool
+    done: bool
+    /// Pages still to be read, and how: 0 words, 1 pictures, 2 whichever tells more.
+    todo: Vec<u64>
+    how: u8
+    path: str
+    q: str
+    said: u64
+    shown: u64
+    /// The download it waits for.
+    fetch: u64
+    got: Vec<u8>
+    links: Vec<atrium.http.Url>
+    /// What it does, for a person.
+    line: str
+    /// Tokens the model that asked has room for, 0 when nobody knows, and those that are used.
+    room: u64
+    held: u64
+    /// For a PDF: its text, the pictures still to be found, those that are, and those that can't be.
+    text: str
+    names: Vec<str>
+    art: Map<str, atrium.press.Plate>
+    miss: Vec<str>
+}
+
+pub fn nothing() -> Job { Job { n: 0, tool: "", args: .Null, peer: "", out: [], bad: false, done: false, todo: [], how: 0, path: "", q: "", said: 0, shown: 0, fetch: 0, got: [], links: [], line: "", room: 0, held: 0, text: "", names: [], art: Map.new(), miss: [] } }
+
+fn t(name: str, title: str, about: str, props: str, need: str, writes: bool) -> atrium.mcp.Tool {
+    atrium.mcp.Tool { name: name.clone(), title: title.clone(), about: about.clone(), schema: "{\"type\":\"object\",\"properties\":{$props}${if need.is_empty() { "" } else { ",\"required\":[$need]" }}}", writes }
+}
+
+fn s(name: str, about: str) -> str { "\"$name\":{\"type\":\"string\",\"description\":${atrium.mcp.q(about)}}" }
+fn i(name: str, about: str) -> str { "\"$name\":{\"type\":\"integer\",\"description\":${atrium.mcp.q(about)}}" }
+fn b(name: str, about: str) -> str { "\"$name\":{\"type\":\"boolean\",\"description\":${atrium.mcp.q(about)}}" }
+fn e(name: str, about: str, of: str) -> str { "\"$name\":{\"type\":\"string\",\"enum\":[$of],\"description\":${atrium.mcp.q(about)}}" }
+
+/// Every tool; without `writes` only those that look.
+pub fn list(writes: bool, sees: bool) -> Vec<atrium.mcp.Tool> {
+    let kinds = "\"all\",\"folders\",\"notes\",\"pdfs\",\"slides\",\"images\",\"other\""
+    let as_ = if sees { e("as", "\"text\" gives the words, \"image\" gives a picture of each page (for diagrams, tables, scans, handwriting), \"auto\" gives words and falls back to a picture for a page without words. Leave it out to use the person's own setting.", "\"auto\",\"text\",\"image\"") } else { "" }
+    let v = [
+        t("list_vault", "List files", "List the folders and files of the person's notes (their Atrium vault). Start here to see how things are arranged. Paths are relative to the top of the vault and use /.",
+            "${s("folder", "Folder to list, for example \"Medicine/Cardiology\". Leave out for the whole vault.")},${e("kind", "Only this kind.", kinds)},${b("deep", "Also list what is inside subfolders. Default true.")},${i("page", "Long lists come in pages of $LIST; 1 is the first.")}", "", false),
+        t("find_file", "Find a file", "Find files and folders by name. Misspelled or partial names work too. Use this when the person names a lecture, a PDF or a note.",
+            "${s("name", "The name, or part of it.")},${e("kind", "Only this kind.", kinds)}", "\"name\"", false),
+        t("search_notes", "Search in notes", "Search the text of all notes (.md). Gives the lines that match.",
+            "${s("text", "Words to look for. All of them must be in the note. Put a phrase in double quotes.")},${s("folder", "Only notes inside this folder.")}", "\"text\"", false),
+        t("read_note", "Read a note", "Read a note or another text file, with its line numbers left out.",
+            "${s("path", "Path or name of the note.")},${i("from_line", "First line to read, from 1.")},${i("to_line", "Last line to read.")}", "\"path\"", false),
+        t("document_info", "Look at a document", "Number of pages of a PDF or slides of a presentation (.pptx), and its table of contents with page numbers. Use this before reading pages.",
+            s("path", "Path or name of the PDF or .pptx."), "\"path\"", false),
+        t("read_pages", "Read pages", "Read chosen pages of a PDF, or slides of a .pptx. To find one section between two pages, use search_pages first, then read the pages it names.",
+            "${s("path", "Path or name of the PDF or .pptx.")},${s("pages", "Which pages, counted from 1: \"50-60\", \"3\", \"1,4,7-9\" or \"all\". What doesn't fit at once is named, so that you can go on.")}${if as_.is_empty() { "" } else { ",$as_" }}", "\"path\",\"pages\"", false),
+        t("search_pages", "Search in a document", "Find the pages of a PDF or .pptx that contain some words, with a piece of the text around them. Give pages to look only there, for example only from 50 to 60.",
+            "${s("path", "Path or name of the PDF or .pptx.")},${s("text", "Words or phrase to look for. Capitals don't matter.")},${s("pages", "Only these pages, for example \"50-60\". Leave out for the whole document.")}", "\"path\",\"text\"", false),
+        t("current_file", "What is open", "The file the person has open in Atrium right now, and the page they are on.", "", "", false),
+    ]
+    if sees { v.push(t("view_image", "Look at a picture", "Look at a picture file of the vault.", s("path", "Path or name of the picture."), "\"path\"", false)) }
+    if writes {
+        scribes(mut v)
+        v.push(t("save_pdf", "Save a PDF into the vault", "Download a PDF that another tool made and save it in a folder of the vault. Give note to link it there in the same step: the heading is looked up in the note, or made, and \"## [[name.pdf]]\" is put under it. The folder and the note are made if they don't exist. Files with other kinds (.pptx, .png, .jpg) work too.",
+            "${s("url", "The download link exactly as the other tool gave it. When it gave two, the Tailscale one.")},${s("folder", "Folder to save it in, for example \"Medicine/Cardiology\". Use list_vault to choose one. \"\" is the top.")},${s("name", "Name to save it under, for example \"L1(Heart failure).pdf\". Leave out to keep the name in the link.")},${s("note", "Path of the note (.md) to add the link to.")},${s("heading", "Heading in the note that it belongs to, without #, for example \"L1\".")},${b("replace", "Replace a file that already has this name. Default false: a number is added to the new name.")}", "\"url\",\"folder\"", true))
+        v.push(t("link_in_note", "Link a file in a note", "Add a link to a file of the vault under a heading of a note, as \"## [[file.pdf]]\". The heading is made if the note doesn't have it. A link that is already there isn't added twice.",
+            "${s("note", "Path of the note.")},${s("file", "Path or name of the file to link.")},${s("heading", "Heading it belongs to, without #. Leave out for the end of the note.")},${e("style", "\"heading\" writes ## [[file]], \"line\" writes [[file]], \"embed\" writes ![[file]] so that it shows in the note. Default heading.", "\"heading\",\"line\",\"embed\"")}", "\"note\",\"file\"", true))
+        v.push(t("make_vault_folder", "Make a folder", "Make a folder in the vault, with the folders above it when needed.", s("path", "Path of the new folder."), "\"path\"", true))
+        v.push(t("create_note", "Write a new note", "Make a new note (.md) with this text. An existing note is never overwritten.", "${s("path", "Path of the new note, for example \"Medicine/L2.md\".")},${s("text", "Its text, in Markdown.")}", "\"path\",\"text\"", true))
+        v.push(t("append_to_note", "Add to a note", "Add text to the end of a note, or to the end of the part under one heading.", "${s("path", "Path or name of the note.")},${s("text", "Markdown to add.")},${s("heading", "Heading whose part it belongs to, without #.")}", "\"path\",\"text\"", true))
+        v.push(t("edit_note", "Change a note", "Replace one piece of a note with another. The old text must be in the note exactly once, letter for letter. Earlier versions are kept, so the person can go back.", "${s("path", "Path or name of the note.")},${s("old_text", "The exact text to replace.")},${s("new_text", "What to put there.")}", "\"path\",\"old_text\",\"new_text\"", true))
+    }
+    v
+}
+
+/// What models are told about all of this once.
+pub const GUIDE: str = "Atrium is the person's notes app. These tools work in the vault that is open in it: folders with notes (.md), PDFs, presentations (.pptx) and pictures. Paths are relative to the top of the vault.\nTo answer from a document: find_file, then document_info for its contents, then search_pages or read_pages for just the pages you need. Name the pages you used.\nTo make a PDF: make_pdf writes it, saves it in the vault and links it in a note, all in one step. A PDF that another tool made is filed with save_pdf: its download link, the folder, the note and the heading."
+
+fn arg(j: Job, k: str) -> str {
+    let v = atrium.mcp.under(j.args, k)
+    if v.as_str() is .Some(x) { return x }
+    if v.is_null() { return "" }
+    std.json.encode(v)
+}
+
+fn number(j: Job, k: str) -> u64 { let x = arg(j, k); std.num.parse_u64(x.trim()) ?? 0 }
+fn yes(j: Job, k: str, if_none: bool) -> bool { match std.text.lower(arg(j, k)) { "true" | "yes" | "1" => true, "false" | "no" | "0" => false, _ => if_none } }
+
+fn say(mut j: Job, text: str) { j.out.push(.Text(text.clone())); j.done = true }
+fn refuse(mut j: Job, text: str) { j.out.push(.Text(text.clone())); j.bad = true; j.done = true }
+
+/// A path as it stands in the index: no \, no / at the ends, no steps upward.
+fn tidy(p: str) -> str {
+    let v: Vec<str> = []
+    for x in p.replace("\\", "/").split("/") { let y = x.trim(); if y.is_empty() || y == "." || y == ".." { continue }; v.push(y.clone()) }
+    std.text.join(v, "/")
+}
+
+/// The file somebody means: by path, by name, or by name without its ending when only one has it.
+pub fn locate(a: atrium.app.App, p0: str) -> Option<u64> {
+    let p = tidy(p0.replace("[[", "").replace("]]", ""))
+    if p.is_empty() { return .None }
+    if atrium.index.find(a.ix, p) is .Some(i) { if a.ix.files[i].alive { return .Some(i) } }
+    if atrium.index.resolve(a.ix, p, "") is .Some(i) { if a.ix.files[i].alive { return .Some(i) } }
+    let low = std.text.lower(atrium.txt.base(p))
+    let one: Option<u64> = .None
+    for i in 0..a.ix.files.len() {
+        if !a.ix.files[i].alive { continue }
+        let n = std.text.lower(atrium.txt.base(a.ix.files[i].path))
+        if n == low || atrium.txt.stem(n) == low { if one is .Some(_) { return .None }; one = .Some(i) }
+    }
+    one
+}
+
+/// Names like this one, for a model that got it wrong.
+fn near(a: atrium.app.App, p: str) -> str {
+    let v = rank(a, atrium.txt.base(tidy(p)), "all", 6)
+    if v.len() == 0 { "Nothing here has that name. Use list_vault to see what there is." } else { "No file is called \"$p\". Did you mean one of these?\n${std.text.join(v, "\n")}" }
+}
+
+fn kind_of(p: str) -> str {
+    match atrium.md.media_of(atrium.txt.ext(p)) { .Note => "notes", .Pdf => "pdfs", .Slides => "slides", .Image => "images", _ => "other" }
+}
+
+fn wanted(kind: str, p: str) -> bool { kind.is_empty() || kind == "all" || kind_of(p) == kind || (kind == "pdf" || kind == "note" || kind == "image" || kind == "folder") && "${kind}s" == kind_of(p) }
+
+fn about_file(a: atrium.app.App, i: u64) -> str {
+    let f = a.ix.files[i]
+    "${f.path}  (${match kind_of(f.path) { "notes" => "note", "pdfs" => "PDF", "slides" => "slides", "images" => "picture", _ => "file" }}, ${atrium.txt.bytes(f.size)})"
+}
+
+fn rank(a: atrium.app.App, q: str, kind: str, most: u64) -> Vec<str> {
+    let hays: Vec<str> = []
+    let shown: Vec<str> = []
+    let folders = kind.is_empty() || kind == "all" || kind == "folders" || kind == "folder"
+    if kind != "folders" && kind != "folder" { for i in 0..a.ix.files.len() { if a.ix.files[i].alive && wanted(kind, a.ix.files[i].path) { hays.push(a.ix.files[i].path.clone()); shown.push(about_file(a, i)) } } }
+    if folders { for d in a.ix.dirs.keys_view() { hays.push(d.clone()); shown.push("$d/  (folder)") } }
+    let out: Vec<str> = []
+    let low = std.text.lower(q.trim())
+    if low.is_empty() { return out }
+    // Whole words first, then letters in order.
+    let words = [w.clone() for w in low.split(" ") if !w.is_empty()]
+    let first: Vec<u64> = []
+    for k in 0..hays.len() { let h = std.text.lower(hays[k]); let ok = true; for w in words { if !h.contains(w) { ok = false; break } }; if ok { first.push(k) } }
+    first.sort_by { x, y => { let (bx, by) = (std.text.lower(atrium.txt.base(hays[x])).contains(low), std.text.lower(atrium.txt.base(hays[y])).contains(low)); if bx != by { if bx { .Less } else { .Greater } } else { atrium.txt.natural(hays[x], hays[y]) } } }
+    for k in first { if out.len() < most { out.push(shown[k].clone()) } }
+    if out.len() < most {
+        let m = fuzzy.Matcher.new(.Smart)
+        for r in m.rank_lines(q, hays, most, .Fuzzy) { if out.len() < most && !out.contains(shown[r.index]) { out.push(shown[r.index].clone()) } }
+    }
+    out
+}
+
+/// Page numbers, from 0, that a text like "50-60, 3" names; at most `n` pages exist.
+pub fn pages(text: str, n: u64) -> Vec<u64> {
+    let o: Vec<u64> = []
+    let low = std.text.lower(text).trim().clone()
+    // "all", "all pages", "the whole document", "*".
+    if low == "*" || low == "-" || ((low.contains("all") || low.contains("whole") || low.contains("every") || low.contains("entire")) && [c for c in std.bytes.of_str(low) if atrium.txt.is_digit(c)].len() == 0) { return [p for p in 0..n] }
+    // "first 5", "last 3", "10-end".
+    if low.contains("first") || low.contains("last") {
+        let d = [c for c in std.bytes.of_str(low) if atrium.txt.is_digit(c)]
+        let k = std.num.min(std.num.parse_u64(std.text.from_utf8_lossy(d)) ?? 1, n)
+        if !low.contains("-") { return if low.contains("first") { [p for p in 0..k] } else { [p for p in n - k..n] } }
+    }
+    let clean = low.replace("end", "").replace("to", "-").replace("–", "-").replace("—", "-").replace("..", "-")
+    let b: [u8] = clean
+    let i: u64 = 0
+    let from: Option<u64> = .None
+    while i < b.len() {
+        if atrium.txt.is_digit(b[i]) {
+            let v: u64 = 0
+            while i < b.len() && atrium.txt.is_digit(b[i]) { v = std.num.min(v * 10 + (b[i] - '0').to_u64(), 1_000_000); i += 1 }
+            let k = i
+            while k < b.len() && b[k] == ' ' { k += 1 }
+            if from is .Some(a) {
+                for p in std.num.min(a, v)..std.num.max(a, v) + 1 { if p >= 1 && p <= n && !o.contains(p - 1) { o.push(p - 1) } }
+                from = .None
+            } else if k < b.len() && b[k] == '-' { from = .Some(v); i = k + 1; if [c for c in b[i..b.len()] if atrium.txt.is_digit(c)].len() == 0 { for p in v..n + 1 { if p >= 1 && !o.contains(p - 1) { o.push(p - 1) } } } } else if v >= 1 && v <= n && !o.contains(v - 1) { o.push(v - 1) }
+        } else { i += 1 }
+    }
+    o
+}
+
+/// "3, 5-9" for a list of pages counted from 0.
+pub fn spans(v: Vec<u64>) -> str {
+    let o: str = ""
+    let i: u64 = 0
+    while i < v.len() {
+        let k = i
+        while k + 1 < v.len() && v[k + 1] == v[k] + 1 { k += 1 }
+        if !o.is_empty() { o.push(", ") }
+        o.push(if k > i { "${v[i] + 1}-${v[k] + 1}" } else { "${v[i] + 1}" })
+        i = k + 1
+    }
+    o
+}
+
+// ── Notes ───────────────────────────────────────────────────────────────────────────────────
+
+/// Puts `add` at the end of the part under `heading`, making the heading when it isn't there.
+/// Without a heading it goes to the end.
+pub fn put_under(text: str, heading: str, add: str) -> str {
+    let want = plain_head(heading)
+    let lines: Vec<str> = [l.clone() for l in text.split("\n")]
+    if want.is_empty() { return end_with(text, add) }
+    let at: Option<(u64, u64)> = .None
+    let fence = false
+    let stop = lines.len()
+    for i in 0..lines.len() {
+        let l = lines[i].trim()
+        if l.starts_with("```") || l.starts_with("~~~") { fence = !fence; continue }
+        if fence { continue }
+        let n = depth(lines[i])
+        if n == 0 { continue }
+        if at is .Some(a) { if n <= a.1 { stop = i; break } } else if plain_head(lines[i]) == want { at = .Some((i, n)) }
+    }
+    let .Some(a) = at else { return end_with(text, "# ${bare_head(heading)}\n$add") }
+    // Before the empty lines that lead to the next heading.
+    let k = stop
+    while k > a.0 + 1 && lines[k - 1].trim().is_empty() { k -= 1 }
+    let o: Vec<str> = [l.clone() for l in lines[0..k]]
+    o.push(add.clone())
+    if stop < lines.len() { o.push("") }
+    for l in lines[stop..lines.len()] { o.push(l.clone()) }
+    let r = std.text.join(o, "\n")
+    if stop == lines.len() && !r.ends_with("\n") { "$r\n" } else { r }
+}
+
+fn end_with(text: str, add: str) -> str { let s = text.trim_end().clone(); if s.is_empty() { "$add\n" } else { "$s\n\n$add\n" } }
+
+fn depth(l: str) -> u64 { let b: [u8] = l; let n: u64 = 0; while n < b.len() && b[n] == '#' { n += 1 }; if n >= 1 && n <= 6 && (n == b.len() || b[n] == ' ' || b[n] == '\t') { n } else { 0 } }
+fn bare_head(h: str) -> str { let s = h.trim().clone(); while s.starts_with("#") { s = s[1..s.len()].clone() }; s.trim().clone() }
+fn plain_head(h: str) -> str { std.text.lower(bare_head(h).replace("[[", "").replace("]]", "").replace("*", "")) }
+
+/// The link as it is written, one level below the heading it belongs to.
+fn link_line(text: str, heading: str, to: str, style: str) -> str {
+    if style == "embed" { return "![[$to]]" }
+    if style == "line" { return "[[$to]]" }
+    let n: u64 = 1
+    let want = plain_head(heading)
+    if !want.is_empty() { for l in text.split("\n") { let d = depth(l); if d > 0 && plain_head(l) == want { n = d; break } } }
+    "${"######"[0..std.num.min(n + 1, 6)]} [[$to]]"
+}
+
+/// Adds a link to file `i` to a note and tells what happened.
+fn link_file(mut b: atrium.body.Body, note: str, i: u64, heading: str, style: str) -> (str, bool) needs { std.sys.Fs } {
+    let path = tidy(note)
+    if path.is_empty() { return ("Say which note.", false) }
+    let have = locate(b.app, path)
+    let p = if have is .Some(k) { b.app.ix.files[k].path.clone() } else { let c = atrium.app.clean_path(path); if std.text.lower(c).ends_with(".md") { c } else { "$c.md" } }
+    if atrium.txt.ext(p) != "md" { return ("$p isn't a note. Links go into .md files.", false) }
+    let text = if have is .Some(k) { b.app.ix.files[k].text.clone() } else { "" }
+    let to = atrium.index.link_text(b.app.ix, i, p)
+    if text.contains("[[$to]]") || text.contains("[[$to|") || text.contains("[[$to#") { return ("$p already links to $to.", true) }
+    let now = put_under(text, heading, link_line(text, heading, to, style))
+    if have is .Some(_) { atrium.app.rewrite(mut b.app, p, now) } else { atrium.app.write_new(mut b.app, p, now) }
+    atrium.body.settle(mut b)
+    let l = link_line(text, heading, to, style)
+    ("Added \"$l\" to $p${if bare_head(heading).is_empty() { "" } else { " under \"${bare_head(heading)}\"" }}.", true)
+}
+
+// ── Starting ────────────────────────────────────────────────────────────────────────────────
+
+pub fn begin(mut d: atrium.disk.Disk, mut b: atrium.body.Body, n: u64, tool: str, args: std.json.Value, peer: str) -> Job needs { std.sys.Fs, atrium.disk.Walk } {
+    let j = Job { n, tool: tool.clone(), args: args.clone(), peer: peer.clone(), ..nothing() }
+    j.line = tell(j)
+    if !(b.app.stage is .Ready) { refuse(mut j, "No vault is open in Atrium. Ask the person to open one."); return j }
+    let can = atrium.app.pref(b.app, "ai_write") == "on"
+    if !can && list(true, true).find_index({ x => x.name == tool && x.writes }) is .Some(_) { refuse(mut j, "The person has set Atrium so that AI models may only read."); return j }
+    match tool {
+        "list_vault" => listing(b.app, mut j),
+        "find_file" => {
+            let q = arg(j, "name")
+            let v = rank(b.app, q, arg(j, "kind"), 30)
+            say(mut j, if v.len() == 0 { "Nothing is called anything like \"$q\"." } else { std.text.join(v, "\n") })
+        },
+        "search_notes" => search(b.app, mut j),
+        "read_note" => read_note(d, b.app, mut j),
+        "document_info" => info(d, mut b, mut j),
+        "read_pages" => start_pages(d, mut b, mut j),
+        "search_pages" => {
+            j.q = std.text.lower(arg(j, "text").trim().clone())
+            if j.q.is_empty() { refuse(mut j, "Say what to look for."); return j }
+            start_pages(d, mut b, mut j)
+        },
+        "current_file" => now_open(b, mut j),
+        "view_image" => view(d, b.app, mut j),
+        "save_pdf" => start_save(mut b, mut j),
+        "link_in_note" => {
+            let f = arg(j, "file")
+            let .Some(i) = locate(b.app, f) else { refuse(mut j, near(b.app, f)); return j }
+            let (w, ok) = link_file(mut b, arg(j, "note"), i, arg(j, "heading"), arg(j, "style"))
+            if ok { say(mut j, w); noticed(mut b, w, tidy(arg(j, "note"))) } else { refuse(mut j, w) }
+        },
+        "make_vault_folder" => {
+            let p = atrium.app.clean_path(tidy(arg(j, "path")))
+            if p.is_empty() { refuse(mut j, "Say what the folder is called."); return j }
+            if b.app.ix.dirs.contains(p) { say(mut j, "$p is already there."); return j }
+            atrium.disk.mkdirs("${d.root}/$p")
+            atrium.disk.look(mut d, mut b)
+            if b.app.ix.dirs.contains(p) { say(mut j, "Made the folder $p.") } else { refuse(mut j, "Windows didn't let Atrium make $p.") }
+        },
+        "create_note" => {
+            let p = atrium.app.clean_path(tidy(arg(j, "path")))
+            if p.is_empty() { refuse(mut j, "Say what the note is called."); return j }
+            if !std.text.lower(p).ends_with(".md") { p = "$p.md" }
+            if atrium.index.find(b.app.ix, p) is .Some(_) { refuse(mut j, "$p is already there. Use append_to_note or edit_note."); return j }
+            let x = arg(j, "text")
+            atrium.app.write_new(mut b.app, p, if x.ends_with("\n") { x } else { "$x\n" })
+            atrium.body.settle(mut b)
+            say(mut j, "Wrote $p.")
+            noticed(mut b, "An AI model wrote ${atrium.txt.base(p)}.", p)
+        },
+        "append_to_note" | "edit_note" => change(mut b, mut j),
+        "make_pdf" | "find_pictures" | "fetch_picture" | "search_images" | "fetch_image" => begin_scribe(mut b, mut j),
+        _ => refuse(mut j, "There is no tool called $tool."),
+    }
+    j
+}
+
+/// The same for a call that was made earlier, or by another server's tool.
+pub fn line_of(tool: str, args: str) -> str {
+    let a = atrium.mcp.read(std.bytes.of_str(args)) ?? std.json.Value.Null
+    match tool {
+        "create_pdf" | "make_pdf" => "Made the PDF \"${atrium.mcp.text(a, "title")}\"",
+        "pdf_markup_help" => "Read how PDFs are written",
+        "search_images" | "find_pictures" => "Looked for pictures of ${atrium.mcp.text(a, "query")}",
+        "fetch_image" | "fetch_picture" => "Fetched a picture",
+        "inspect_image" => "Looked at a picture",
+        _ => tell(Job { tool: tool.clone(), args: a, ..nothing() }),
+    }
+}
+
+/// One line for a person about what a call does.
+fn tell(j: Job) -> str {
+    let f = atrium.txt.base(tidy(arg(j, "path")))
+    match j.tool {
+        "list_vault" => { let x = tidy(arg(j, "folder")); if x.is_empty() { "Looked at the files" } else { "Looked into $x" } },
+        "find_file" => "Looked for \"${arg(j, "name")}\"",
+        "search_notes" => "Searched the notes for \"${arg(j, "text")}\"",
+        "read_note" => "Read $f",
+        "document_info" => "Looked at the contents of $f",
+        "read_pages" => { let p = arg(j, "pages").trim().clone(); if p.is_empty() || !atrium.txt.is_digit((std.bytes.of_str(p))[0]) { "Read ${if p.is_empty() || p == "whole" { "all" } else { p }}${if p.contains("first") || p.contains("last") { " pages" } else { "" }} of $f" } else { "Read ${if p.contains("-") || p.contains(",") { "pages" } else { "page" }} $p of $f" } },
+        "search_pages" => "Searched $f for \"${arg(j, "text")}\"",
+        "current_file" => "Looked at what is open",
+        "view_image" => "Looked at $f",
+        "save_pdf" => "Saved ${if arg(j, "name").is_empty() { atrium.txt.base(atrium.txt.unpercent(arg(j, "url"))) } else { arg(j, "name") }}",
+        "link_in_note" => "Linked ${atrium.txt.base(tidy(arg(j, "file")))} in ${atrium.txt.base(tidy(arg(j, "note")))}",
+        "make_vault_folder" => "Made the folder ${tidy(arg(j, "path"))}",
+        "create_note" => "Wrote $f",
+        "append_to_note" => "Added to $f",
+        "edit_note" => "Changed $f",
+        _ => "Used ${j.tool}",
+    }
+}
+
+/// The same while it is still being done, or still asks whether it may.
+pub fn line_now(tool: str, args: str) -> str {
+    let s = line_of(tool, args)
+    for w in [("Looked", "Looking"), ("Searched", "Searching"), ("Read ", "Reading "), ("Saved", "Saving"), ("Linked", "Linking"), ("Made", "Making"), ("Wrote", "Writing"), ("Added", "Adding"), ("Changed", "Changing"), ("Used", "Using"), ("Fetched", "Fetching")] {
+        if s.starts_with(w.0) { return "${w.1}${s[w.0.len()..s.len()]}…" }
+    }
+    s
+}
+
+/// Lets the person see that something of theirs was changed.
+fn noticed(mut b: atrium.body.Body, what: str, path: str) needs { std.sys.Fs } {
+    // Who watches the talk that did it sees it there, with links.
+    if atrium.app.tab_of(b.app) is .Some(t) { if t.at is .Chat(c) { if atrium.ai.index(b, c) is .Some(i) { if b.ai.chats[i].busy is .Using { atrium.body.settle(mut b); return } } } }
+    let p = if locate(b.app, path) is .Some(i) { b.app.ix.files[i].path.clone() } else { "" }
+    if p.is_empty() { atrium.app.drip(mut b.app, what, false) } else { atrium.app.drip_act(mut b.app, what, false, "Open", .Open { path: p, how: atrium.app.HERE }) }
+    atrium.body.settle(mut b)
+}
+
+fn listing(a: atrium.app.App, mut j: Job) {
+    let f = tidy(arg(j, "folder"))
+    let kind = arg(j, "kind")
+    let deep = yes(j, "deep", true)
+    if !f.is_empty() && !a.ix.dirs.contains(f) {
+        let low = std.text.lower(f)
+        let hit = ""
+        for d in a.ix.dirs.keys_view() { let x = std.text.lower(d); if x == low || x.ends_with("/$low") { hit = d.clone(); break } }
+        if hit.is_empty() { let v = rank(a, f, "folders", 6); refuse(mut j, if v.len() == 0 { "There is no folder called \"$f\"." } else { "There is no folder called \"$f\". Did you mean one of these?\n${std.text.join(v, "\n")}" }); return }
+        f = hit
+    }
+    let under = if f.is_empty() { "" } else { "$f/" }
+    let v: Vec<(str, str)> = []
+    if kind.is_empty() || kind == "all" || kind == "folders" || kind == "folder" { for d in a.ix.dirs.keys_view() { if !d.starts_with(under) || d.len() <= under.len() || (!deep && d[under.len()..d.len()].contains("/")) { continue }; v.push((d.clone(), "$d/")) } }
+    if kind != "folders" && kind != "folder" { for i in 0..a.ix.files.len() { let p = a.ix.files[i].path; if !a.ix.files[i].alive || !p.starts_with(under) || !wanted(kind, p) || (!deep && p[under.len()..p.len()].contains("/")) { continue }; v.push((p.clone(), about_file(a, i))) } }
+    v.sort_by { x, y => atrium.txt.natural(x.0, y.0) }
+    if v.len() == 0 { say(mut j, "Nothing${if f.is_empty() { "" } else { " in $f" }}."); return }
+    let of = (v.len() + LIST - 1) / LIST
+    let at = std.num.min(std.num.max(number(j, "page"), 1), of)
+    let o: str = ""
+    for k in (at - 1) * LIST..std.num.min(at * LIST, v.len()) { o.push(v[k].1); o.push("\n") }
+    if of > 1 { o.push("Page $at of $of, ${v.len()} in all.${if at < of { " Ask for page ${at + 1} to go on, or name a folder." } else { "" }}") }
+    say(mut j, o.trim_end().clone())
+}
+
+fn search(a: atrium.app.App, mut j: Job) {
+    let f = tidy(arg(j, "folder"))
+    let q = arg(j, "text")
+    let r = atrium.search.run(a.ix, atrium.search.parse(if f.is_empty() { q.clone() } else { "$q path:\"$f\"" }), 40)
+    r.retain { x => a.ix.files[x.file].media is .Note | .Canvas }
+    if r.len() == 0 { say(mut j, "No note has \"$q\" in it. search_pages looks inside one PDF."); return }
+    let o: str = ""
+    for x in r {
+        if o.len() > 16000 { o.push("There are more. Use more exact words.\n"); break }
+        o.push("${a.ix.files[x.file].path}\n")
+        for k in 0..std.num.min(x.hits.len(), 5) { let l = x.hits[k]; o.push("  line ${l.line + 1}: ${cut(l.text.trim(), 240)}\n") }
+        if x.hits.len() > 5 { o.push("  and ${x.hits.len() - 5} more lines\n") }
+    }
+    say(mut j, o.trim_end().clone())
+}
+
+fn cut(s: str, n: u64) -> str { if s.len() <= n { s.clone() } else { "${s[0..std.text.floor_char_boundary(s, n)]}…" } }
+
+fn read_note(d: atrium.disk.Disk, a: atrium.app.App, mut j: Job) needs { std.sys.Fs } {
+    let p = arg(j, "path")
+    let .Some(i) = locate(a, p) else { refuse(mut j, near(a, p)); return }
+    let f = a.ix.files[i]
+    match kind_of(f.path) { "pdfs" | "slides" => { refuse(mut j, "${f.path} has pages. Use document_info and read_pages."); return }, "images" => { refuse(mut j, "${f.path} is a picture. Use view_image."); return }, _ => () }
+    if f.size > 4_000_000 { refuse(mut j, "${f.path} is too large to be read as text."); return }
+    let text = if f.media is .Note | .Canvas { f.text.clone() } else { atrium.disk.text("${d.root}/${f.path}") }
+    if text.contains("\u{0}") { refuse(mut j, "${f.path} isn't a text file."); return }
+    if text.is_empty() { say(mut j, "${f.path} is empty."); return }
+    let from = std.num.max(number(j, "from_line"), 1)
+    let to = number(j, "to_line")
+    let o: str = ""
+    let n: u64 = 0
+    for l in text.split("\n") {
+        n += 1
+        if n < from { continue }
+        if to > 0 && n > to { break }
+        if o.len() + l.len() > LETTERS { o.push("\n[The note goes on. Read from line $n.]"); break }
+        if n > from { o.push("\n") }
+        o.push(l)
+    }
+    say(mut j, "${f.path}\n\n$o")
+}
+
+fn now_open(b: atrium.body.Body, mut j: Job) {
+    let o: str = ""
+    for g in 0..b.app.groups.len() {
+        let q = b.app.groups[g]
+        if q.at >= q.tabs.len() { continue }
+        let .File(p) = q.tabs[q.at].at else { continue }
+        let page = if b.films.find_index({ f => f.id == q.tabs[q.at].id }) is .Some(i) { ", page ${b.films[i].page + 1} of ${b.films[i].count()}" } else { "" }
+        o.push("$p$page${if g == b.app.active { "" } else { " (beside it)" }}\n")
+    }
+    say(mut j, if o.is_empty() { "No file is open." } else { o.trim_end().clone() })
+}
+
+// ── Documents ───────────────────────────────────────────────────────────────────────────────
+
+/// An opened document is kept for a while: a model rarely asks only once.
+pub struct Shelf { path: str, mtime: f64, size: u64, book: lens.Book, used: f64 }
+
+/// Opens the document a call names. Answers its place on the shelf.
+fn fetch_book(d: atrium.disk.Disk, mut b: atrium.body.Body, mut j: Job) -> Option<u64> needs { std.sys.Fs } {
+    let p = arg(j, "path")
+    if j.path.is_empty() {
+        let .Some(i) = locate(b.app, p) else { refuse(mut j, near(b.app, p)); return .None }
+        j.path = b.app.ix.files[i].path.clone()
+        let k = kind_of(j.path)
+        if k != "pdfs" && k != "slides" { refuse(mut j, "${j.path} has no pages. ${if k == "images" { "Use view_image." } else { "Use read_note." }}"); return .None }
+    }
+    let .Some(i) = atrium.index.find(b.app.ix, j.path) else { refuse(mut j, "${j.path} is gone."); return .None }
+    let (mt, sz) = (b.app.ix.files[i].mtime, b.app.ix.files[i].size)
+    if b.shelf.find_index({ s => s.path == j.path }) is .Some(k) {
+        if b.shelf[k].mtime == mt && b.shelf[k].size == sz && !b.shelf[k].book.moved() { b.shelf[k].used = b.app.now; return .Some(k) }
+        b.shelf.retain { s => s.path != j.path }
+    }
+    let full = "${d.root}/${j.path}"
+    let n = atrium.disk.size_of(full)
+    let why = ""
+    let book = if n > lens.HOLD { lens.Book.at(full, n) } else { lens.Book.open(std.sys.Fs.read(full) catch { std.sys.IoError { kind, .. } => { why = atrium.disk.why(kind); Vec.new<u8>() } }) }
+    if why.is_empty() { why = book.why() }
+    if !why.is_empty() || book.count() == 0 { refuse(mut j, "Atrium can't open ${j.path}. $why"); return .None }
+    if b.shelf.len() > 2 { let old: u64 = 0; for k in 1..b.shelf.len() { if b.shelf[k].used < b.shelf[old].used { old = k } }; let _ = b.shelf.remove(old) catch { _ => return .None } }
+    b.shelf.push(Shelf { path: j.path.clone(), mtime: mt, size: sz, book, used: b.app.now })
+    atrium.body.after(mut b, 30000.0, "shelf")
+    .Some(b.shelf.len() - 1)
+}
+
+/// Puts documents back that nobody has asked for in a while.
+pub fn put_back(mut b: atrium.body.Body) {
+    let now = b.app.now
+    b.shelf.retain { s => now - s.used < 29000.0 }
+    if b.shelf.len() > 0 { atrium.body.after(mut b, 30000.0, "shelf") }
+}
+
+fn info(d: atrium.disk.Disk, mut b: atrium.body.Body, mut j: Job) needs { std.sys.Fs } {
+    let .Some(k) = fetch_book(d, mut b, mut j) else { return }
+    let n = b.shelf[k].book.count()
+    let one = if kind_of(j.path) == "slides" { "slide" } else { "page" }
+    let what = atrium.txt.plural(n, one, "${one}s")
+    let o: str = "${j.path}: $what."
+    let v = b.shelf[k].book.outline()
+    if v.len() == 0 { o.push("\nIt has no table of contents. Use search_pages to find a part of it, or read its first pages.") } else {
+        o.push("\nContents:")
+        let c: u64 = 0
+        for s in v { c += 1; if c > 300 { o.push("\n…"); break }; o.push("\n${"            "[0..std.num.min(s.depth * 2, 12)]}${s.title.trim()} ($one ${s.page + 1})") }
+    }
+    say(mut j, o)
+}
+
+fn start_pages(d: atrium.disk.Disk, mut b: atrium.body.Body, mut j: Job) needs { std.sys.Fs } {
+    let .Some(k) = fetch_book(d, mut b, mut j) else { return }
+    let n = b.shelf[k].book.count()
+    let w = arg(j, "pages")
+    if w.trim().is_empty() { let (x, y) = (arg(j, "from"), arg(j, "to")); w = if x.is_empty() { if j.q.is_empty() { "1" } else { "1-$n" } } else { "$x-${if y.is_empty() { x.clone() } else { y }}" } }
+    j.todo = pages(w, n)
+    if j.todo.len() == 0 { refuse(mut j, "${j.path} has pages 1 to $n; \"$w\" is none of them."); return }
+    let how = std.text.lower(arg(j, "as"))
+    if how.is_empty() { how = atrium.app.pref(b.app, "ai_pages") }
+    j.how = match how { "image" | "images" | "picture" => 1, "auto" => 2, _ => 0 }
+}
+
+/// Goes on with a job for a moment.
+pub fn step(mut d: atrium.disk.Disk, mut b: atrium.body.Body, mut j: Job) needs { std.sys.Fs, atrium.disk.Walk } {
+    if j.done || j.fetch != 0 { return }
+    match j.tool { "read_pages" => page(d, mut b, mut j), "search_pages" => look_in(d, mut b, mut j), "make_pdf" => write_pdf(mut d, mut b, mut j), _ => j.done = true }
+}
+
+/// What a page may add before a model has no room for it.
+fn fits(mut j: Job, w: u64) -> bool { if j.room > 0 && j.held > 0 && j.held + w > j.room { return false }; j.held += w; true }
+
+fn page(d: atrium.disk.Disk, mut b: atrium.body.Body, mut j: Job) needs { std.sys.Fs } {
+    if j.todo.len() == 0 { j.done = true; return }
+    let .Some(k) = fetch_book(d, mut b, mut j) else { return }
+    let p = j.todo[0]
+    let n = b.shelf[k].book.count()
+    let head = "[${if kind_of(j.path) == "slides" { "Slide" } else { "Page" }} ${p + 1} of $n, ${j.path}]"
+    let text = ""
+    if j.how != 1 {
+        text = page_text(mut b, k, p)
+        if j.said + text.len() > LETTERS && j.said > 0 { more(mut j); return }
+        if !(j.how == 2 && text.trim().len() < 25) && !fits(mut j, atrium.talk.guess(text) + 20) { more(mut j); return }
+    }
+    let as_picture = j.how == 1 || (j.how == 2 && text.trim().len() < 25)
+    if as_picture {
+        // Without a known room there is a fixed number; otherwise the room is what counts.
+        if j.shown >= (if j.room > 0 { 40 } else { PICTURES }) { more(mut j); return }
+        let (pw, ph) = b.shelf[k].book.size(p)
+        let z = side(b.app) / std.f64.max(std.f64.max(pw, ph), 1.0)
+        if j.got.len() == 0 && !fits(mut j, (pw * z * ph * z / 900.0).to_u64() + 40) { more(mut j); return }
+        let s = b.shelf[k].book.render(mut b.u.f, p, z, vein.Box.new(0, 0, std.num.max((pw * z).to_i64(), 1), std.num.max((ph * z).to_i64(), 1)))
+        // Fonts and letters it lacked arrive before the next step; then the page is drawn once more.
+        if (b.u.f.need.len() > 0 || b.u.f.hunger.len() > 0) && j.got.len() < 5 { j.got.push(1); b.u.f.deep = false; return }
+        j.got = []
+        let pic = jpeg(s.px, s.w, s.h)
+        if pic.len() == 0 { j.out.push(.Text("$head\n(This page couldn't be drawn.)")) } else { j.out.push(.Text(head)); j.out.push(.Picture { mime: "image/jpeg", data: pic }) }
+        j.shown += 1
+    } else {
+        j.said += text.len() + 40
+        j.out.push(.Text("$head\n${if text.trim().is_empty() { "(No text on this page. It may be a scan or a picture: ask for it with \"as\": \"image\".)" } else { text }}"))
+    }
+    let _ = j.todo.remove(0) catch { _ => return }
+    if j.todo.len() == 0 { b.shelf[k].book.ease(); j.done = true }
+}
+
+/// What a page says. Slides are read by their parts, so that titles, lists, tables and the speaker's
+/// notes come through as what they are.
+fn page_text(mut b: atrium.body.Body, k: u64, p: u64) -> str needs { std.sys.Fs } {
+    if b.shelf[k].book.slides() { return b.shelf[k].book.script(p) }
+    let w = b.shelf[k].book.read(mut b.u.f, p)
+    w.said(0, w.chars.len(), false)
+}
+
+fn more(mut j: Job) { j.out.push(.Text("[That is as much as fits at once. Still to read: pages ${spans(j.todo)}. Note what matters from these pages, then call read_pages again with the next ones if you need them.]")); j.todo = []; j.done = true }
+
+/// Longer side of the pictures models get, in pixels.
+pub fn side(a: atrium.app.App) -> f64 { match atrium.app.pref(a, "ai_sharp") { "small" => 900.0, "large" => 1568.0, _ => 1240.0 } }
+
+pub fn jpeg(px: Vec<u32>, w: u64, h: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(px.len() * 4)
+    for c in px { v.push((c >> 16 & 255).to_u8()); v.push((c >> 8 & 255).to_u8()); v.push((c & 255).to_u8()); v.push(255u8) }
+    try { image.jpeg_encode_420(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: v }, 84)? } catch { _ => Vec.new<u8>() }
+}
+
+fn look_in(d: atrium.disk.Disk, mut b: atrium.body.Body, mut j: Job) needs { std.sys.Fs } {
+    let .Some(k) = fetch_book(d, mut b, mut j) else { return }
+    for _ in 0..4u64 {
+        if j.todo.len() == 0 { break }
+        let p = j.todo[0]
+        let _ = j.todo.remove(0) catch { _ => return }
+        let text = if b.shelf[k].book.slides() { std.text.replace(b.shelf[k].book.script(p), "\n", " ") } else { let w = b.shelf[k].book.read(mut b.u.f, p); w.said(0, w.chars.len(), true) }
+        let c = snippet(text, j.q)
+        if !c.is_empty() { j.shown += 1; j.said += c.len(); j.out.push(.Text("Page ${p + 1}: $c")) }
+        if j.said > 20000 { j.todo = []; j.out.push(.Text("There are more. Use more exact words, or fewer pages.")) }
+    }
+    if j.todo.len() > 0 { return }
+    b.shelf[k].book.ease()
+    let v: Vec<str> = []
+    for x in j.out { if x is .Text(s) { v.push(s.clone()) } }
+    j.out = [.Text(if v.len() == 0 { "\"${arg(j, "text")}\" isn't in the text of ${if arg(j, "pages").is_empty() { "" } else { "pages ${arg(j, "pages")} of " }}${j.path}. Try other words, or look at pages as pictures if it is a scan." } else { "${j.path}\n${std.text.join(v, "\n")}" })]
+    j.done = true
+}
+
+/// The words around the first place where `q` stands; when the phrase isn't there, where all of
+/// its words are.
+fn snippet(text: str, q: str) -> str {
+    let low = std.text.lower(text)
+    if low.len() != text.len() { low = text.clone() }
+    let at = atrium.http.spot(low, q)
+    if at is .None {
+        let ws = [w.clone() for w in q.split(" ") if w.len() > 1]
+        if ws.len() < 2 { return "" }
+        for w in ws { if !low.contains(w) { return "" } }
+        at = atrium.http.spot(low, ws[0])
+    }
+    let .Some(i) = at else { return "" }
+    let a = std.text.floor_char_boundary(text, if i > 90 { i - 90 } else { 0 })
+    let z = std.text.floor_char_boundary(text, std.num.min(i + 170, text.len()))
+    "${if a > 0 { "…" } else { "" }}${text[a..z].trim()}${if z < text.len() { "…" } else { "" }}"
+}
+
+fn view(d: atrium.disk.Disk, a: atrium.app.App, mut j: Job) needs { std.sys.Fs } {
+    let p = arg(j, "path")
+    let .Some(i) = locate(a, p) else { refuse(mut j, near(a, p)); return }
+    let f = a.ix.files[i].path.clone()
+    if kind_of(f) != "images" { refuse(mut j, "$f isn't a picture."); return }
+    let data = std.sys.Fs.read("${d.root}/$f") catch { std.sys.IoError { kind, .. } => { refuse(mut j, "Couldn't read $f. ${atrium.disk.why(kind)}"); return } }
+    let .Some(q) = picture(data, side(a)) else { refuse(mut j, "Atrium can't show $f."); return }
+    j.out.push(.Text("[$f]"))
+    j.out.push(.Picture { mime: q.0, data: q.1 })
+    j.done = true
+}
+
+/// A picture no larger than `most` on its longer side, in a format every model reads.
+pub fn picture(data: Vec<u8>, most: f64) -> Option<(str, Vec<u8>)> {
+    let .Some(n) = atrium.pic.load(data, 48, 48) else { return .None }
+    let (w, h) = (n.nat.0.to_f64(), n.nat.1.to_f64())
+    if w < 1.0 || h < 1.0 { return .None }
+    let z = std.f64.min(most / std.f64.max(w, h), 1.0)
+    let kind = if data.len() > 3 && data[0] == 0xFF && data[1] == 0xD8 { "image/jpeg" } else if data.len() > 8 && data[0] == 0x89 && data[1] == 'P' { "image/png" } else { "" }
+    if z >= 1.0 && !kind.is_empty() && data.len() < 1_200_000 { return .Some((kind, data.clone())) }
+    let .Some(s) = atrium.pic.load(data, std.num.max((w * z).to_u64(), 1), std.num.max((h * z).to_u64(), 1)) else { return .None }
+    let px = [over_white(c) for c in s.px]
+    let v = jpeg(px, s.w, s.h)
+    if v.len() == 0 { .None } else { .Some(("image/jpeg", v)) }
+}
+
+/// See-through places become white paper. Colours are kept with their share already taken.
+fn over_white(c: u32) -> u32 {
+    let a = c >> 24
+    if a == 255 { return c }
+    let k = 255 - a
+    let v: u32 = 0xFF000000
+    for h in [0u32, 8, 16] { v = v | (std.num.min((c >> h & 255) + k, 255) << h) }
+    v
+}
+
+// ── Files from other tools ──────────────────────────────────────────────────────────────────
+
+fn start_save(mut b: atrium.body.Body, mut j: Job) {
+    let link = arg(j, "url").trim().clone()
+    // Models like to wrap links.
+    for c in ["<", ">", "`", "\"", "'"] { link = link.replace(c, "") }
+    let base = atrium.ai.maker(b)
+    if !link.contains("/") && !base.is_empty() { if atrium.http.url(base) is .Some(u) { link = "http${if u.tls { "s" } else { "" }}://${u.at()}/files/${atrium.txt.percent(link)}" } }
+    let .Some(u) = atrium.http.url(link) else { refuse(mut j, "\"$link\" isn't a link. Give the download link exactly as the other tool gave it."); return }
+    if !(std.text.lower(link).starts_with("http://") || std.text.lower(link).starts_with("https://")) { refuse(mut j, "\"$link\" isn't a link. It must start with http:// or https://."); return }
+    // "This PC" in the link means the one the other tool runs on, not this one.
+    if home(u.host) {
+        for h in atrium.ai.far_homes(b) { if !home(h) && j.links.find_index({ l => l.host == h }) is .None { j.links.push(atrium.http.Url { host: h.clone(), ..u.clone() }) } }
+        if !j.peer.is_empty() && !home(j.peer) { j.links.push(atrium.http.Url { host: j.peer.clone(), ..u.clone() }) }
+    }
+    j.links.push(u)
+    next_link(mut b, mut j)
+}
+
+fn home(h: str) -> bool { h == "localhost" || h.starts_with("127.") || h == "[::1]" || h == "0.0.0.0" }
+
+fn next_link(mut b: atrium.body.Body, mut j: Job) {
+    let u = j.links[0].clone()
+    let _ = j.links.remove(0) catch { _ => return }
+    j.got = []
+    let now = b.app.now
+    j.fetch = b.wire.fetch(now, "GET", u, [("Accept", "*/*"), ("User-Agent", "Atrium")], [], 300_000_000)
+}
+
+/// News about the download of a job.
+pub fn heard(mut d: atrium.disk.Disk, mut b: atrium.body.Body, mut j: Job, n: atrium.wire.News) needs { std.sys.Fs, atrium.disk.Walk } {
+    match n {
+        .Head(h) => { let st = h.status(); if st != 200 { let f = j.fetch; b.wire.drop(f); j.fetch = 0; lost(mut b, mut j, "The link answered with error $st.") } else if j.tool == "save_pdf" { j.q = h.get("content-disposition") } },
+        .Bytes(x) => j.got.push_bytes(x),
+        .Done => { j.fetch = 0; if j.tool == "save_pdf" { arrived(mut d, mut b, mut j) } else { scribe_got(mut b, mut j) } },
+        .Failed(why) => { j.fetch = 0; lost(mut b, mut j, why) },
+    }
+}
+
+fn lost(mut b: atrium.body.Body, mut j: Job, why: str) {
+    // A PDF is made without the picture that didn't come.
+    if j.tool == "make_pdf" { let n = j.names[0].clone(); placed(mut j, n, .None); return }
+    if j.tool != "save_pdf" { refuse(mut j, "$why ${if j.tool.starts_with("fetch") { "Try another picture." } else { "Is this computer on the web?" }}"); return }
+    if j.links.len() > 0 { next_link(mut b, mut j) } else { refuse(mut j, "$why Is the link right, and can this computer reach it?") }
+}
+
+/// Ending of the file, by what is in it.
+fn ending(d: Vec<u8>, name: str) -> str {
+    let n = d.len()
+    for i in 0..std.num.min(n, 1024) { if i + 5 <= n && d[i] == '%' && d[i + 1] == 'P' && d[i + 2] == 'D' && d[i + 3] == 'F' && d[i + 4] == '-' { return "pdf" } }
+    if n > 8 && d[0] == 0x89 && d[1] == 'P' && d[2] == 'N' && d[3] == 'G' { return "png" }
+    if n > 3 && d[0] == 0xFF && d[1] == 0xD8 { return "jpg" }
+    if n > 12 && d[0] == 'R' && d[1] == 'I' && d[2] == 'F' && d[8] == 'W' && d[9] == 'E' { return "webp" }
+    if n > 6 && d[0] == 'G' && d[1] == 'I' && d[2] == 'F' { return "gif" }
+    if n > 4 && d[0] == 'P' && d[1] == 'K' { let e = atrium.txt.ext(name); if e == "pptx" || e == "ppsx" { return e } }
+    ""
+}
+
+fn arrived(mut d: atrium.disk.Disk, mut b: atrium.body.Body, mut j: Job) needs { std.sys.Fs, atrium.disk.Walk } {
+    let link = arg(j, "url")
+    let from = atrium.txt.unpercent(atrium.txt.base(link[0..(atrium.http.spot(link, "?") ?? link.len())].clone()))
+    let name = tidy(arg(j, "name"))
+    let e = ending(j.got, if name.is_empty() { from.clone() } else { name.clone() })
+    if e.is_empty() { refuse(mut j, "What came from the link isn't a PDF, a presentation or a picture, so nothing was saved."); return }
+    if !name.is_empty() && name.contains("/") { name = atrium.txt.base(name) }
+    if name.is_empty() { name = from }
+    let x = atrium.txt.ext(name)
+    let stem = if x == e || (x == "jpeg" && e == "jpg") { atrium.txt.stem(name) } else { name }
+    put_away(mut d, mut b, mut j, stem, e, arg(j, "folder"), "")
+}
+
+/// Saves what a job has got as a file of the vault, and links it in the note the call names.
+fn put_away(mut d: atrium.disk.Disk, mut b: atrium.body.Body, mut j: Job, name: str, e: str, folder: str, about: str) needs { std.sys.Fs, atrium.disk.Walk } {
+    let stem = atrium.app.clean_path(name)
+    if stem.is_empty() { stem = "Document" }
+    let dir = atrium.app.clean_path(tidy(folder))
+    // An existing folder is meant whatever its capitals.
+    for k in b.app.ix.dirs.keys_view() { if std.text.lower(k) == std.text.lower(dir) { dir = k.clone(); break } }
+    let to = atrium.txt.join(dir, "$stem.$e")
+    let had = atrium.index.find(b.app.ix, to)
+    let moved = false
+    if had is .Some(i) {
+        let same = b.app.ix.files[i].path.clone()
+        if yes(j, "replace", false) {
+            // The old one can be fetched back.
+            to = same
+            let bin = atrium.disk.free("${d.root}/.trash/$to")
+            atrium.disk.mkdirs(atrium.txt.dir(bin))
+            std.sys.Fs.rename("${d.root}/$to", bin) catch { std.sys.IoError { kind, .. } => { refuse(mut j, "Couldn't replace $to. ${atrium.disk.why(kind)} It may be open in another program."); return } }
+        } else { to = atrium.index.free_path(b.app.ix, dir, stem, ".$e"); moved = true }
+    }
+    if !dir.is_empty() { atrium.disk.mkdirs("${d.root}/$dir") }
+    std.sys.Fs.write_atomic("${d.root}/$to", j.got) catch { std.sys.IoError { kind, .. } => { refuse(mut j, "Couldn't save $to. ${atrium.disk.why(kind)}"); return } }
+    let size = j.got.len()
+    j.got = []
+    atrium.disk.look(mut d, mut b)
+    let .Some(i) = atrium.index.find(b.app.ix, to) else { refuse(mut j, "Saved $to, but it can't be seen in the vault."); return }
+    let o = "Saved $to ($about${atrium.txt.bytes(size)})."
+    if moved { o.push(" \"$stem.$e\" was there already and is still as it was, so this one got another name. With replace true it takes the place of the old one.") }
+    let note = arg(j, "note")
+    if !note.trim().is_empty() { let (w, _) = link_file(mut b, note, i, arg(j, "heading"), "heading"); o.push(" $w") } else { o.push(" To link it in a note, use link_in_note.") }
+    noticed(mut b, "An AI model ${if about.is_empty() { "saved" } else { "made" }} ${atrium.txt.base(to)}${if dir.is_empty() { "" } else { " in $dir" }}.", to)
+    say(mut j, o)
+}
+
+fn change(mut b: atrium.body.Body, mut j: Job) needs { std.sys.Fs } {
+    let p0 = arg(j, "path")
+    let .Some(i) = locate(b.app, p0) else { refuse(mut j, near(b.app, p0)); return }
+    let p = b.app.ix.files[i].path.clone()
+    if !(b.app.ix.files[i].media is .Note) { refuse(mut j, "$p isn't a note."); return }
+    let text = b.app.ix.files[i].text.clone()
+    let now = ""
+    if j.tool == "append_to_note" {
+        let add = arg(j, "text")
+        if add.trim().is_empty() { refuse(mut j, "There is nothing to add."); return }
+        now = put_under(text, arg(j, "heading"), add.trim_end().clone())
+    } else {
+        let old = arg(j, "old_text")
+        if old.is_empty() { refuse(mut j, "old_text is empty. Use append_to_note to add something."); return }
+        let c = [x.len() for x in text.split(old)].len() - 1
+        if c == 0 { refuse(mut j, "That text isn't in $p. Read the note again and copy it letter for letter."); return }
+        if c > 1 { refuse(mut j, "That text is in $p $c times. Take more of the lines around it, so that it is there once."); return }
+        now = text.replace(old, arg(j, "new_text"))
+    }
+    atrium.app.rewrite(mut b.app, p, now)
+    atrium.body.settle(mut b)
+    say(mut j, "Changed $p.")
+    noticed(mut b, "An AI model changed ${atrium.txt.base(p)}.", p)
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────────────────────────
+
+test "page lists as people and models write them" {
+    assert pages("50-60", 200).len() == 11 && pages("50-60", 200)[0] == 49
+    assert pages("3", 5) == [2u64] && pages("1,4, 7-9", 20) == [0u64, 3, 6, 7, 8]
+    assert pages("pages 50 to 52", 200) == [49u64, 50, 51] && pages("[2, 3]", 9) == [1u64, 2] && pages("8-", 10) == [7u64, 8, 9]
+    assert pages("9", 5).len() == 0 && pages("0-2", 5) == [0u64, 1] && pages("60-50", 55) == [49u64, 50, 51, 52, 53, 54]
+    assert spans([0u64, 1, 2, 6, 8, 9]) == "1-3, 7, 9-10"
+}
+
+test "a link finds its place in a note" {
+    assert put_under("", "L1", "## [[a.pdf]]") == "# L1\n## [[a.pdf]]\n"
+    assert put_under("# L1\n\n# L2\n", "L1", "## [[a.pdf]]") == "# L1\n## [[a.pdf]]\n\n# L2\n"
+    assert put_under("# L1\n## [[x.pdf]]\nwords\n\n\n# L2\ny\n", "# l1", "## [[a.pdf]]") == "# L1\n## [[x.pdf]]\nwords\n## [[a.pdf]]\n\n# L2\ny\n"
+    assert put_under("words\n", "L3", "## [[a.pdf]]") == "words\n\n# L3\n## [[a.pdf]]\n"
+    assert put_under("```\n# L1\n```\n", "L1", "x") == "```\n# L1\n```\n\n# L1\nx\n"
+    assert put_under("a", "", "b") == "a\n\nb\n"
+    assert link_line("## L1\n", "L1", "a.pdf", "") == "### [[a.pdf]]" && link_line("", "L1", "a.pdf", "embed") == "![[a.pdf]]"
+}
+
+test "what comes from a link is known by its bytes" {
+    assert ending(std.bytes.of_str("%PDF-1.7 …"), "x") == "pdf" && ending(std.bytes.of_str("<html>"), "x.pdf") == ""
+    assert ending([0xFF, 0xD8, 0xFF, 0xE0], "x") == "jpg" && ending([80u8, 75, 3, 4, 0], "a.pptx") == "pptx" && ending([80u8, 75, 3, 4, 0], "a.zip") == ""
+}

@@ -1,0 +1,210 @@
+/// Everything that is written: the words of each beat, the board with the numbers, and the last line.
+namespace film
+
+const CORAL: V3 = V3 { x: 1.95, y: 0.33, z: 0.215 }
+const RED: V3 = V3 { x: 1.05, y: 0.055, z: 0.062 }
+const PALE: V3 = V3 { x: 0.80, y: 0.56, z: 0.51 }
+const DIM: V3 = V3 { x: 0.20, y: 0.062, z: 0.060 }
+
+fn fit(mut n: Pen, s: str, wide: f32, most: f32) -> Hand {
+    let h = Hand { face: TITLE, size: 100.0, thin: 0.88, gap: 0.012, top: CORAL, foot: RED }
+    let w = n.width(h, s)
+    h.size = lo(100.0 * wide / w, most)
+    h
+}
+
+/// The words that lie in the blood, one plate for each beat that has some.
+pub fn words(mut n: Pen, all: Vec<Beat>) -> Vec<Plate> {
+    let v: Vec<Plate> = []
+    for b in all {
+        if b.kind == FEATURE {
+            let p = Plate.new(2048, 620)
+            let h = fit(mut n, b.word, 1640.0, 290.0)
+            let _ = n.write(mut p, h, b.word, 1024.0, 330.0, 0.5)
+            let _ = n.write(mut p, Hand { gap: 0.008, ..Hand.new(PLAIN, 60.0, v3(1.10, 0.50, 0.42)) }, b.under, 1024.0, 452.0, 0.5)
+            p.cloud()
+            v.push(p)
+        } else if b.kind == RUN {
+            let p = Plate.new(1600, 560)
+            let h = fit(mut n, b.word, 1000.0, 330.0)
+            let _ = n.write(mut p, h, b.word, 800.0, 390.0, 0.5)
+            p.cloud()
+            v.push(p)
+        }
+    }
+    v
+}
+
+pub fn made(mut n: Pen) -> Plate {
+    let p = Plate.new(2600, 420)
+    let h = fit(mut n, "MADE IN BLOOD", 2380.0, 420.0)
+    h.top = v3(2.0, 0.36, 0.235)
+    h.foot = v3(0.95, 0.030, 0.045)
+    let _ = n.write(mut p, h, "MADE IN BLOOD", 1300.0, 372.0, 0.5)
+    p
+}
+
+pub const BOARD_W: u64 = 1680
+pub const BOARD_H: u64 = 960
+
+/// The comparison at a moment. Lengths are true: both bars of a row have the same measure.
+pub fn numbers(mut n: Pen, mut p: Plate, all: Vec<Beat>, t: f32) {
+    p.clear()
+    let x0: f32 = 520.0
+    let full: f32 = 800.0
+    // Who is who.
+    let on = soft(18.5, 19.2, t)
+    let there = v3(0.46, 0.26, 0.245)
+    n.bar(mut p, 40.0, 58.0, 34.0, 34.0, there.scale(on * 0.55), there.scale(on * 0.40))
+    let w = n.write(mut p, Hand.new(STRONG, 54.0, there.scale(on * 1.25)), "Obsidian + llama.cpp", 92.0, 94.0, 0.0)
+    n.bar(mut p, 92.0 + w + 74.0, 58.0, 34.0, 34.0, CORAL.scale(on), RED.scale(on))
+    let _ = n.write(mut p, Hand { size: 74.0, ..Hand { face: TITLE, size: 74.0, thin: 0.95, gap: 0.0, top: CORAL.scale(on), foot: v3(1.35, 0.20, 0.15).scale(on) } }, "Atrium", 92.0 + w + 126.0, 97.0, 0.0)
+    let i: u64 = 0
+    let list = rows()
+    for b in all {
+        if b.kind != ROW { continue }
+        let r: view Row = list[i]
+        let y = 176.0 + 134.0 * i.to_f32()
+        i += 1
+        let d = t - b.at
+        if d <= 0.0 { continue }
+        let k = soft(0.0, 0.10, d)
+        let hot = 1.0 + 0.9 * thump(d)
+        let grow = motion.ease_at(motion.Ease.snap(), sat(d / 0.75))
+        let _ = n.write(mut p, Hand.new(STRONG, 54.0, PALE.scale(k * (0.9 + 0.5 * thump(d)))), r.name, 40.0, y + 58.0, 0.0)
+        let most = hi(r.there, r.here)
+        let a = full * r.there / most * grow
+        let c = full * r.here / most * grow
+        n.bar(mut p, x0, y, hi(a, 34.0), 34.0, there.scale(k * 0.62), there.scale(k * 0.42))
+        let _ = n.write(mut p, Hand.new(PLAIN, 46.0, there.scale(k * 1.35)), r.a, x0 + hi(a, 34.0) + 24.0, y + 33.0, 0.0)
+        n.bar(mut p, x0, y + 50.0, hi(c, 34.0), 34.0, CORAL.scale(k * hot), RED.scale(k * hot))
+        let _ = n.write(mut p, Hand.new(STRONG, 50.0, v3(1.75, 0.42, 0.30).scale(k * hot)), r.b, x0 + hi(c, 34.0) + 24.0, y + 85.0, 0.0)
+    }
+    let _ = n.write(mut p, Hand.new(PLAIN, 25.0, v3(0.30, 0.145, 0.135).scale(on)), "One computer, the same 500 notes, one note and one chat open. The model itself is not counted.", 40.0, 878.0, 0.0)
+    let _ = n.write(mut p, Hand.new(PLAIN, 25.0, v3(0.30, 0.145, 0.135).scale(on)), "Obsidian 1.16.2 with the llama.cpp page in Chrome 159, on Linux. Atrium 1.0 under Wine.", 40.0, 912.0, 0.0)
+}
+
+/// Words that Atrium also is, on their way past. The first is there long enough to be read.
+const NAMES: [str; 14] = ["Corpus", "Synapse", "Cortex", "Notebook", "Library", "Marrow", "Memory", "Lab book", "Archive", "Study", "Second brain", "Codex", "Mind palace", "Vault"]
+const STEP: f32 = 126.0
+
+pub struct Last { strip: Plate, size: f32, left: f32, slot: f32, after: f32 }
+
+fn talk(size: f32, c: V3) -> Hand { Hand { face: TITLE, size, thin: 0.96, gap: 0.004, top: c, foot: c } }
+
+pub fn Last.new(mut n: Pen) -> Last {
+    let size: f32 = 94.0
+    let strip = Plate.new(1000, (STEP * 15.0).to_u64())
+    // The last name on top: the wheel turns downwards.
+    let i: u64 = NAMES.len()
+    for s in NAMES { let _ = n.write(mut strip, Hand { top: v3(1.95, 0.34, 0.22), foot: v3(1.25, 0.12, 0.10), ..talk(size, CORAL) }, s, 20.0, STEP * i.to_f32(), 0.0); i -= 1 }
+    let h = talk(size, PALE)
+    let a = n.width(h, "Atrium is your new")
+    let gap = size * 0.24
+    let b = n.width(h, "Vault")
+    let c = n.width(h, "for Windows.")
+    let left = (W.to_f32() - (a + gap + b + gap + c)) / 2.0
+    Last { strip, size, left, slot: left + a + gap, after: left + a + gap + b + gap }
+}
+
+/// How many letters are there when typing began at `from`: people don't type like clocks.
+pub fn typed(s: str, from: f32, t: f32) -> u64 { let n: u64 = 0; for at in strokes(s, from) { if t >= at { n += 1 } }; n }
+
+/// The moment each key goes down.
+pub fn strokes(s: str, from: f32) -> Vec<f32> {
+    let v: Vec<f32> = []
+    let at = from
+    for c in s.chars() {
+        v.push(at)
+        at += 0.040 + 0.040 * dice(v.len().to_u32() * 3 + 17) + (if c == 32 { 0.030 } else { 0.0 })
+    }
+    v
+}
+
+/// Which name is in the window, counted with its fraction.
+pub fn rolled(t: f32) -> f32 {
+    let u = sat((t - ROLL) / (LAND - ROLL))
+    let last = 13.0f32
+    if t <= ROLL { return 0.0 }
+    // Slow to start, very fast, and it falls into place a little too far before it settles.
+    let e = if u < 0.80 { let q = u / 0.80; let k = q * q * (3.0 - 2.0 * q); (last - 1.0) * mix(q * q, k, 0.55) } else { let q = (u - 0.80) / 0.20; (last - 1.0) + mix(q, 1.0 - (1.0 - q) * (1.0 - q), 0.7) }
+    let d = t - LAND
+    e + (if d > 0.0 { 0.085 * std.f32.sin(d * 24.0) * std.f32.exp(-d * 9.0) } else { 0.0 })
+}
+
+/// The end: a black screen, and a line that is typed.
+pub fn Last.paint(l: Last, mut n: Pen, mut p: Plate, t: f32) {
+    p.clear()
+    let base: f32 = 575.0
+    let first = "Atrium is your new"
+    let k = typed(first, TYPE, t)
+    let h = talk(l.size, PALE)
+    let name = first[0..std.num.min(k, 6)].clone()
+    let end = l.left
+    if k > 0 { end += n.write(mut p, Hand { top: v3(1.60, 0.42, 0.30), foot: v3(1.20, 0.13, 0.11), ..h }, name, l.left, base, 0.0) }
+    if k > 6 {
+        let some = first[0..k].clone()
+        let w6 = n.width(h, name)
+        let rest = first[6..k].clone()
+        end = l.left + n.width(h, some)
+        let _ = n.write(mut p, h, rest, l.left + w6 + h.gap * h.size, base, 0.0)
+    }
+    if t > ROLL - 0.30 {
+        let at = rolled(t)
+        let fast = (rolled(t + 0.006) - rolled(t - 0.006)).abs() * STEP
+        let show = soft(ROLL - 0.30, ROLL - 0.12, t)
+        let many = lo(hi(fast * 0.5, 1.0), 14.0).to_u64()
+        let x0 = (l.slot - 20.0).to_u64()
+        let sw = std.num.min(l.strip.w, p.w - x0)
+        for y in 400u64..720 {
+            let dy = y.to_f32() + 0.5 - base
+            // The window: its own line clear, those above and below fading out.
+            let off = (dy + l.size * 0.34) / STEP
+            let m = show * (1.0 - soft(0.30, 0.98, off.abs())) * (if t > LAND { mix(1.0, 1.0 - soft(0.40, 0.56, off.abs()), soft(LAND, LAND + 0.25, t)) } else { 1.0 })
+            if m <= 0.0 { continue }
+            for q in 0..many {
+                let sub = (q.to_f32() + 0.5) / many.to_f32() - 0.5
+                let from = STEP * (NAMES.len().to_f32() - at) + sub * fast + dy
+                if !(from > 0.0) { continue }
+                let i = from.to_u64()
+                let f = from - i.to_f32()
+                if i + 1 >= l.strip.h { continue }
+                let (ra, rb) = (i * l.strip.w, (i + 1) * l.strip.w)
+                let e = m / many.to_f32()
+                for x in 0..sw {
+                    let c = l.strip.px[ra + x].mix(l.strip.px[rb + x], f)
+                    if c.x > 0.0 { let g = y * p.w + x0 + x; p.px[g] = p.px[g].plus(c, e) }
+                }
+            }
+        }
+        end = l.after - l.size * 0.24
+    }
+    if t >= REST {
+        let tail = "for Windows."
+        let j = typed(tail, REST, t)
+        end = l.after
+        if j > 0 { end += n.write(mut p, h, tail[0..j].clone(), l.after, base, 0.0) }
+    }
+    // The caret waits while the names roll.
+    let quiet = t > ROLL - 0.30 && t < REST - 0.15
+    let busy = t < ROLL - 0.35 || (t > REST && t < REST + 1.0)
+    if !quiet && t > BLACK + 0.25 && (busy || std.f32.floor(t * 1.9) % 2.0 == 0.0) { n.bar(mut p, end + 12.0, base - l.size * 0.72, 7.0, l.size * 0.88, CORAL, RED) }
+    // The mark, small, when everything has been said.
+    let m = soft(REST + 1.1, REST + 1.9, t)
+    if m > 0.0 {
+        let z: f32 = 1.75
+        let (x, y) = (W.to_f32() / 2.0 - 32.0 * z, 285.0 + 10.0 * (1.0 - m))
+        n.mark(mut p, TILE, x, y, z, v3(1.05, 0.13, 0.10).scale(m), v3(0.30, 0.004, 0.018).scale(m))
+        for d in [PAGE_A, PAGE_B] { n.mark(mut p, d, x, y, z, grey(1.15 * m).mul(v3(1.0, 0.90, 0.88)), grey(0.95 * m).mul(v3(1.0, 0.82, 0.80))) }
+        n.mark(mut p, SPARK, x, y, z, v3(0.95, 0.06, 0.06).scale(m), v3(0.55, 0.012, 0.03).scale(m))
+        n.p.clear()
+        n.p.svg(LINES, z, x, y)
+        let b = n.p.bounds(4.0)
+        n.r.reset(b)
+        n.p.stroke(mut n.r, 2.5 * z, 0.0)
+        n.m.clear()
+        n.r.finish(mut n.m)
+        let bw = b.w.to_u64()
+        for i in 0..n.m.len() { if n.m[i] > 0 { let g = (b.y.to_u64() + i / bw) * p.w + b.x.to_u64() + i % bw; p.px[g] = p.px[g].mix(v3(0.80, 0.03, 0.045).scale(m), n.m[i].to_f32() / 255.0) } }
+    }
+}

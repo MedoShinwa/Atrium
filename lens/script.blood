@@ -1,0 +1,191 @@
+/// What a presentation says, apart from how it looks: links, titles, notes, and each slide as text.
+namespace lens
+
+/// The presentation's links on a slide. Its words are laid out for this, as only then is it known
+/// where a link in the middle of a line stands.
+fn Book.deck_links(mut b: Book, p: u64) -> Vec<Link> needs { std.sys.Fs } {
+    let t = vein.Fonts.new()
+    b.links_with(mut t, p)
+}
+
+pub fn Book.links_with(mut b: Book, mut t: vein.Fonts, p: u64) -> Vec<Link> needs { std.sys.Fs } {
+    if !b.d.on { return b.links(p) }
+    if p >= b.count() { return [] }
+    let _ = b.read(mut t, p)
+    let v = std.mem.replace(mut b.d.hrefs, Vec.new<Link>())
+    // Letters of one link side by side become one box.
+    let out: Vec<Link> = []
+    for x in v {
+        let n = out.len()
+        if n > 0 { let l = out[n - 1].box; if out[n - 1].page == x.page && out[n - 1].url == x.url && std.f32.abs(l[1] - x.box[1]) < 0.5 && std.f32.abs(l[3] - x.box[3]) < 0.5 { out[n - 1].box = [std.f32.min(l[0], x.box[0]), l[1], std.f32.max(l[2], x.box[2]), l[3]]; continue } }
+        out.push(Link { box: x.box, page: x.page, y: x.y, url: x.url.clone() })
+    }
+    out
+}
+
+/// A slide's title, or its first words when it has none.
+fn Book.deck_title(mut b: Book, p: u64) -> str needs { std.sys.Fs } {
+    if b.d.leaves[p].title is .Some(s) { return s.clone() }
+    b.sweep()
+    let path = b.d.leaves[p].path.clone()
+    let .Some(d) = b.doc(path) else { return "" }
+    let (title, first): (str, str) = ("", "")
+    for k in b.d.kids(b.d.sub(b.d.root(d), "cSld/spTree")) {
+        if !b.d.is(k, "sp") { continue }
+        let kind = b.d.attr(b.d.sub(k, "nvSpPr/nvPr/ph"), "type")
+        let s: str = ""
+        for q in b.d.kids(b.d.kid(k, "txBody")) { if b.d.is(q, "p") { let w = std.text.trim(b.line_of(q, 0)); if !w.is_empty() { if !s.is_empty() { s.push(" ") }; s.push(w) } } }
+        if s.is_empty() || kind == "sldNum" || kind == "dt" || kind == "ftr" { continue }
+        if title.is_empty() && (kind == "title" || kind == "ctrTitle") { title = s } else if first.is_empty() { first = s }
+    }
+    let o = std.text.trim(if title.is_empty() { first } else { title })
+    if o.len() > 120 { let i: u64 = 110; let y: [u8] = o; while i < o.len() && y[i] >= 128 && y[i] < 192 { i += 1 }; o = "${o[0..i]}\u{2026}" }
+    b.d.leaves[p].title = .Some(o.clone())
+    b.d.leaves[p].hidden = .Some(!b.d.yes(b.d.root(d), "show", true))
+    o
+}
+
+/// Whether the maker of a presentation left this slide out of the show.
+pub fn Book.skipped(mut b: Book, p: u64) -> bool needs { std.sys.Fs } {
+    if !b.d.on || p >= b.d.leaves.len() { return false }
+    if b.d.leaves[p].hidden is .None { let _ = b.deck_title(p) }
+    b.d.leaves[p].hidden ?? false
+}
+
+/// Sections, and the slides in them by their titles.
+fn Book.deck_outline(mut b: Book) -> Vec<Spot> needs { std.sys.Fs } {
+    let out: Vec<Spot> = []
+    if b.d.leaves.len() == 0 { return out }
+    // Which section each slide opens.
+    let heads: Map<u64, str> = Map.new()
+    let root = b.d.root_of_deck()
+    let ids: Vec<str> = []
+    for s in b.d.kids(b.d.kid(root, "sldIdLst")) { if b.d.tie(s, "id") is .Some(q) { if b.d.place.contains(std.text.lower(q.0)) { ids.push(b.d.attr(s, "id")) } } }
+    for e in b.d.kids(b.d.kid(root, "extLst")) {
+        for s in b.d.kids(b.d.kid(e, "sectionLst")) {
+            let v = b.d.kids(b.d.kid(s, "sldIdLst"))
+            if v.len() == 0 { continue }
+            let id = b.d.attr(v[0], "id")
+            if ids.find_index({ x => x == id }) is .Some(i) { heads.insert(i, b.d.attr(s, "name")) }
+        }
+    }
+    let deep: u64 = if heads.len() > 1 { 1 } else { 0 }
+    for p in 0..b.d.leaves.len() {
+        if deep > 0 { if heads.get_cloned(p) is .Some(n) { out.push(Spot { title: n, depth: 0, page: p, y: 0.0 }) } }
+        let s = b.deck_title(p)
+        if s.is_empty() { s = "Slide ${p + 1}" }
+        out.push(Spot { title: s, depth: deep, page: p, y: 0.0 })
+    }
+    out
+}
+
+/// The words of one paragraph.
+fn Book.line_of(b: Book, p: At, depth: u64) -> str {
+    let o: str = ""
+    if depth > 6 { return o }
+    for x in b.d.kids(p) {
+        match b.d.tag(x) { "r" | "fld" => o.push(b.d.text(b.d.kid(x, "t"))), "br" => o.push(" "), "m" => o.push(b.sums(x)), _ => () }
+    }
+    o
+}
+
+/// A slide as text for reading: its title, its lists with their depth, tables, what diagrams and
+/// charts say, the names given to pictures, and the speaker's notes.
+pub fn Book.script(mut b: Book, p: u64) -> str needs { std.sys.Fs } {
+    if !b.d.on || p >= b.d.leaves.len() { return "" }
+    if !b.cast(p) { return "" }
+    let o: str = ""
+    let r = b.d.sub(b.d.root(b.d.slide), "cSld/spTree")
+    b.tell(r, mut o, 0)
+    let n = b.notes(p)
+    if !n.is_empty() { o.push("\nSpeaker notes:\n"); o.push(n); o.push("\n") }
+    o
+}
+
+/// What the speaker wrote down for a slide.
+pub fn Book.notes(mut b: Book, p: u64) -> str needs { std.sys.Fs } {
+    if !b.d.on || p >= b.d.leaves.len() { return "" }
+    let path = b.d.leaves[p].path.clone()
+    let .Some(s) = b.doc(path) else { return "" }
+    let .Some(d) = b.kin(s, "notesSlide") else { return "" }
+    let o: str = ""
+    for k in b.d.kids(b.d.sub(b.d.root(d), "cSld/spTree")) {
+        if b.d.attr(b.d.sub(k, "nvSpPr/nvPr/ph"), "type") != "body" { continue }
+        for q in b.d.kids(b.d.kid(k, "txBody")) { if b.d.is(q, "p") { let w = b.line_of(q, 0); if !o.is_empty() { o.push("\n") }; o.push(w) } }
+    }
+    std.text.trim(o).clone()
+}
+
+fn Book.tell(mut b: Book, a: At, mut o: str, depth: u64) needs { std.sys.Fs } {
+    if depth > 20 { return }
+    for k in b.d.kids(a) {
+        match b.d.tag(k) {
+            "sp" => {
+                let kind = b.d.attr(b.d.sub(k, "nvSpPr/nvPr/ph"), "type")
+                if kind == "sldNum" || kind == "dt" || kind == "ftr" { continue }
+                let body = b.d.kid(k, "txBody")
+                let some = false
+                for q in b.d.kids(body) {
+                    if !b.d.is(q, "p") { continue }
+                    let w = std.text.trim(b.line_of(q, 0)).clone()
+                    if w.is_empty() { continue }
+                    if !some && !o.is_empty() { o.push("\n") }
+                    some = true
+                    if kind == "title" || kind == "ctrTitle" { o.push("# $w\n"); continue }
+                    let lv = vein.within64(b.d.num(b.d.kid(q, "pPr"), "lvl", 0.0), 0.0, 8.0).to_u64()
+                    let list = body_kind(kind) && !kind.is_empty() || b.d.has(b.d.sub(k, "nvSpPr/nvPr/ph"), "idx") || b.d.sub(q, "pPr/buChar").some()
+                    o.push(if list { "${"  ".repeat(lv)}- $w\n" } else { "$w\n" })
+                }
+            },
+            "pic" => { let c = b.d.sub(k, "nvPicPr/cNvPr"); let w = b.d.attr(c, "descr"); if w.len() > 3 { o.push("\n[Picture: $w]\n") } else { o.push("\n[Picture]\n") } },
+            "grpSp" => b.tell(k, mut o, depth + 1),
+            "graphicFrame" => for x in b.d.kids(b.d.sub(k, "graphic/graphicData")) {
+                match b.d.tag(x) {
+                    "tbl" => b.tell_table(x, mut o),
+                    "chart" => if b.d.tie(x, "id") is .Some(q) { if b.doc(q.0) is .Some(c) { b.tell_chart(c, mut o) } },
+                    "relIds" => if b.d.tie(x, "dm") is .Some(q) { if b.doc(q.0) is .Some(c) { o.push("\n"); for e in b.d.kids(b.d.sub(b.d.root(c), "ptLst")) { for q2 in b.d.kids(b.d.kid(e, "t")) { if b.d.is(q2, "p") { let w = std.text.trim(b.line_of(q2, 0)).clone(); if !w.is_empty() { o.push("- $w\n") } } } } } },
+                    _ => (),
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+fn Book.tell_table(b: Book, a: At, mut o: str) {
+    o.push("\n")
+    let head = true
+    for r in b.d.kids(a) {
+        if !b.d.is(r, "tr") { continue }
+        let n: u64 = 0
+        for c in b.d.kids(r) {
+            if !b.d.is(c, "tc") { continue }
+            let s: str = ""
+            for q in b.d.kids(b.d.kid(c, "txBody")) { if b.d.is(q, "p") { let w = b.line_of(q, 0); if !s.is_empty() && !w.is_empty() { s.push(" / ") }; s.push(w) } }
+            o.push("| ${std.text.replace(s, "|", "/")} ")
+            n += 1
+        }
+        o.push("|\n")
+        if head { o.push("${"|---".repeat(n)}|\n") }
+        head = false
+    }
+}
+
+fn Book.tell_chart(b: Book, c: u64, mut o: str) {
+    let root = b.d.sub(b.d.root(c), "chart")
+    let say: str = ""
+    for q in b.d.kids(b.d.sub(root, "title/tx/rich")) { if b.d.is(q, "p") { say.push(b.line_of(q, 0)) } }
+    o.push(if say.is_empty() { "\n[Chart]\n" } else { "\n[Chart: $say]\n" })
+    for g in b.d.kids(b.d.kid(root, "plotArea")) {
+        for s in b.d.kids(g) {
+            if !b.d.is(s, "ser") { continue }
+            let (names, _) = b.cached(b.d.kid(s, "tx"))
+            let (cats, _) = b.cached(b.d.kid(s, if b.d.kid(s, "cat").some() { "cat" } else { "xVal" }))
+            let (_, vals) = b.cached(b.d.kid(s, if b.d.kid(s, "val").some() { "val" } else { "yVal" }))
+            let l: str = if names.len() > 0 { names[0].clone() } else { "Series" }
+            l.push(":")
+            for i in 0..std.num.min(vals.len(), 60) { if vals[i] == vals[i] { l.push("${if i > 0 { "," } else { "" }} ${if i < cats.len() { cats[i].clone() } else { "${i + 1}" }} = ${brief(vals[i])}") } }
+            o.push("$l\n")
+        }
+    }
+}

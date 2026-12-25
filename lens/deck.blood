@@ -1,0 +1,428 @@
+/// Presentations as PowerPoint saves them since 2007: a zip of XML parts that lean on one another.
+/// A slide takes what it does not say itself from its layout, that from its master, and that from
+/// the theme. Slides are drawn straight from their parts, by the same hand that draws PDF pages.
+namespace lens
+
+/// A node of one of the deck's documents. Node 0 is "none".
+@derive(Copy)
+struct At { d: u64, n: u64 }
+
+const NONE: At = At { d: 0, n: 0 }
+
+pub struct Leaf { path: str, title: Option<str>, hidden: Option<bool> }
+
+pub struct Deck {
+    on: bool
+    why: str
+    parts: Vec<Part>
+    place: Map<str, u64>
+    /// Parts read so far. The first is the presentation itself; others leave when there are too many.
+    docs: Vec<Doc>
+    beat: u64
+    w: f64
+    h: f64
+    leaves: Vec<Leaf>
+    first: i64
+    /// The page being drawn: its slide, layout, master and theme, as places in `docs`.
+    page: u64
+    slide: u64
+    layout: u64
+    master: u64
+    theme: u64
+    inks: Vec<(str, u32)>
+    map: Vec<(str, str)>
+    /// Names of the theme's fonts: headings then text, each Latin, East Asian and complex.
+    faces: Vec<str>
+    names: Vec<str>
+    group: Fil
+    sheets: u64
+    hrefs: Vec<Link>
+    /// Where links go, by the number text carries.
+    ways: Vec<(i64, str)>
+    /// Edges of letters: colour and width.
+    trims: Vec<(u32, f64)>
+    /// How a chart colours its rows by itself: 0 all accents, 1 grays, 2 to 7 shades of one; and how
+    /// many rows there are.
+    hues: (u64, u64)
+}
+
+/// What fills something. `kind`: 0 nothing, 1 a colour, 2 a paint, 3 a picture.
+@derive(Copy)
+struct Fil { kind: u8, ink: u32, paint: u64, at: At }
+
+const BARE: Fil = Fil { kind: 0, ink: 0, paint: 0, at: NONE }
+
+fn Deck.new() -> Deck {
+    Deck { on: false, why: "", parts: [], place: Map.new(), docs: [], beat: 0, w: 720.0, h: 540.0, leaves: [], first: 1, page: 0, slide: 0, layout: 0, master: 0, theme: 0, inks: [], map: [], faces: [], names: [""], group: BARE, sheets: 0, hrefs: [], ways: [], trims: [], hues: (0, 1) }
+}
+
+fn At.some(a: At) -> bool { a.n > 0 }
+fn Deck.kid(d: Deck, a: At, n: str) -> At { At { d: a.d, n: d.docs[a.d].kid(a.n, n) } }
+fn Deck.sub(d: Deck, a: At, w: str) -> At { At { d: a.d, n: d.docs[a.d].sub(a.n, w) } }
+fn Deck.kids(d: Deck, a: At) -> Vec<At> { if a.n == 0 && a.d == 0 { return [] }; [At { d: a.d, n: k } for k in d.docs[a.d].kids(a.n)] }
+fn Deck.num(d: Deck, a: At, n: str, or: f64) -> f64 { if a.n == 0 { or } else { d.docs[a.d].num(a.n, n, or) } }
+fn Deck.attr(d: Deck, a: At, n: str) -> str { if a.n == 0 { "" } else { d.docs[a.d].attr(a.n, n) } }
+fn Deck.yes(d: Deck, a: At, n: str, or: bool) -> bool { if a.n == 0 { or } else { d.docs[a.d].yes(a.n, n, or) } }
+fn Deck.has(d: Deck, a: At, n: str) -> bool { a.n > 0 && d.docs[a.d].has(a.n, n) }
+fn Deck.is(d: Deck, a: At, n: str) -> bool { a.n > 0 && d.docs[a.d].is(a.n, n) }
+fn Deck.tag(d: Deck, a: At) -> str { if a.n == 0 { "" } else { d.docs[a.d].tag(a.n) } }
+fn Deck.text(d: Deck, a: At) -> str { if a.n == 0 { "" } else { d.docs[a.d].text(a.n) } }
+/// The part or address that an `r:` attribute points to.
+fn Deck.tie(d: Deck, a: At, n: str) -> Option<(str, bool)> { if a.n == 0 { return .None }; if d.docs[a.d].tie(a.n, n) is .Some(i) { .Some((d.docs[a.d].rels[i].to.clone(), d.docs[a.d].rels[i].away)) } else { .None } }
+
+// ── Parts ───────────────────────────────────────────────────────────────────────────────────
+
+/// `../media/a.png` seen from `ppt/slides/slide1.xml`.
+fn resolve(from: str, to: str) -> str {
+    if to.starts_with("/") { return to[1..to.len()].clone() }
+    let v: Vec<str> = [x.clone() for x in from.split("/")]
+    if v.len() > 0 { v.truncate(v.len() - 1) }
+    for w in to.split("/") { if w == ".." { if v.len() > 0 { v.truncate(v.len() - 1) } } else if w != "." && !w.is_empty() { v.push(w.clone()) } }
+    let o: str = ""
+    for x in v { if !o.is_empty() { o.push("/") }; o.push(x) }
+    o
+}
+
+fn Book.part(mut b: Book, name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let i = b.d.place.get_cloned(std.text.lower(name)) ?? return []
+    let e = Part { name: "", at: b.d.parts[i].at, packed: b.d.parts[i].packed, size: b.d.parts[i].size, how: b.d.parts[i].how }
+    b.file.unpack_part(e)
+}
+
+/// The document of that name, read once.
+fn Book.doc(mut b: Book, name: str) -> Option<u64> needs { std.sys.Fs } {
+    b.d.beat += 1
+    if b.d.docs.find_index({ x => x.name == name }) is .Some(i) { b.d.docs[i].used = b.d.beat; return .Some(i) }
+    let src = b.part(name)
+    if src.len() == 0 { return .None }
+    let d = Doc.read(name, move src)
+    d.used = b.d.beat
+    let cut = std.text.rfind(name, "/") catch { _ => 0 }
+    let rels = if name.contains("/") { "${name[0..cut]}/_rels/${name[cut + 1..name.len()]}.rels" } else { "_rels/$name.rels" }
+    let r = Doc.read(rels, b.part(rels))
+    for x in r.kids(r.kid(0, "Relationships")) {
+        let to = r.attr(x, "Target")
+        let away = r.attr(x, "TargetMode") == "External"
+        let kind = r.attr(x, "Type")
+        let k = std.text.rfind(kind, "/") catch { _ => 0 }
+        d.rels.push(Rel { id: r.attr(x, "Id"), kind: if k > 0 { kind[k + 1..kind.len()].clone() } else { kind }, to: if away { to } else { resolve(name, to) }, away })
+    }
+    b.d.docs.push(d)
+    .Some(b.d.docs.len() - 1)
+}
+
+fn Book.kin(mut b: Book, d: u64, kind: str) -> Option<u64> needs { std.sys.Fs } {
+    if b.d.docs[d].rels.find_index({ r => r.kind == kind }) is .Some(i) { let n = b.d.docs[d].rels[i].to.clone(); return b.doc(n) }
+    .None
+}
+
+/// Lets parts go that were not needed lately. Places in `docs` change, so only between pages.
+fn Book.sweep(mut b: Book) {
+    let sum: u64 = 0
+    for d in b.d.docs { sum += d.src.len() + d.nodes.len() * 32 }
+    if b.d.docs.len() < 14 && sum < 6_000_000 { return }
+    let old = b.d.beat - std.num.min(b.d.beat, 6)
+    let i: u64 = 1
+    while i < b.d.docs.len() { if b.d.docs[i].used < old { let _ = b.d.docs.remove(i) catch { _ => return } } else { i += 1 } }
+}
+
+// ── Opening ─────────────────────────────────────────────────────────────────────────────────
+
+fn Book.unfold(mut b: Book) needs { std.sys.Fs } {
+    b.d.on = true
+    b.d.parts = b.file.parts()
+    for i in 0..b.d.parts.len() { b.d.place.insert(std.text.lower(b.d.parts[i].name), i) }
+    if b.d.parts.len() == 0 { b.d.why = "This presentation is damaged: its list of parts can't be read."; return }
+    let top = Doc.read("", b.part("_rels/.rels"))
+    let main: str = "ppt/presentation.xml"
+    for x in top.kids(top.kid(0, "Relationships")) { if top.attr(x, "Type").ends_with("/officeDocument") { main = resolve("", top.attr(x, "Target")) } }
+    let .Some(i) = b.doc(main) else { b.d.why = "This file has no presentation in it."; return }
+    let p = b.d.kid(At { d: i, n: 0 }, "presentation")
+    if !p.some() { b.d.why = "This file has no presentation in it."; return }
+    let z = b.d.kid(p, "sldSz")
+    b.d.w = vein.within64(b.d.num(z, "cx", 9144000.0) / 12700.0, 20.0, 8000.0)
+    b.d.h = vein.within64(b.d.num(z, "cy", 6858000.0) / 12700.0, 20.0, 8000.0)
+    b.d.first = b.d.num(p, "firstSlideNum", 1.0).to_i64()
+    for s in b.d.kids(b.d.kid(p, "sldIdLst")) { if b.d.tie(s, "id") is .Some(q) { if b.d.place.contains(std.text.lower(q.0)) { b.d.leaves.push(Leaf { path: q.0, title: .None, hidden: .None }) } } }
+    if b.d.leaves.len() == 0 { b.d.why = "There are no slides in this presentation." }
+}
+
+/// Finds the parts a slide leans on and the colours and fonts they agree on.
+fn Book.cast(mut b: Book, p: u64) -> bool needs { std.sys.Fs } {
+    b.sweep()
+    b.d.page = p
+    let path = b.d.leaves[p].path.clone()
+    let .Some(s) = b.doc(path) else { return false }
+    b.d.slide = s
+    b.d.layout = 0
+    b.d.master = 0
+    b.d.theme = 0
+    b.d.ways = []
+    b.d.trims = []
+    b.d.group = BARE
+    if b.kin(s, "slideLayout") is .Some(l) { b.d.layout = l; if b.kin(l, "slideMaster") is .Some(m) { b.d.master = m } }
+    if b.d.master == 0 { if b.kin(0, "slideMaster") is .Some(m) { b.d.master = m } }
+    if b.d.master > 0 { if b.kin(b.d.master, "theme") is .Some(q) { b.d.theme = q } }
+    if b.d.theme == 0 { if b.kin(0, "theme") is .Some(q) { b.d.theme = q } }
+    let el = b.d.sub(At { d: b.d.theme, n: 0 }, "theme/themeElements")
+    if b.d.theme == 0 { el = NONE }
+    let inks: Vec<(str, u32)> = []
+    b.d.inks = []
+    b.d.map = []
+    for c in (if el.some() { b.d.kids(b.d.kid(el, "clrScheme")) } else { [] }) { inks.push((b.d.tag(c), b.d.ink_in(c, 0xFF000000) ?? 0xFF000000)) }
+    if inks.len() < 12 { for x in [("dk1", 0xFF000000u32), ("lt1", 0xFFFFFFFF), ("dk2", 0xFF44546A), ("lt2", 0xFFE7E6E6), ("accent1", 0xFF4472C4), ("accent2", 0xFFED7D31), ("accent3", 0xFFA5A5A5), ("accent4", 0xFFFFC000), ("accent5", 0xFF5B9BD5), ("accent6", 0xFF70AD47), ("hlink", 0xFF0563C1), ("folHlink", 0xFF954F72)] { if inks.find_index({ q => q.0 == x.0 }) is .None { inks.push((x.0.clone(), x.1)) } } }
+    b.d.inks = inks
+    b.d.faces = []
+    for k in ["majorFont", "minorFont"] {
+        let f = if el.some() { b.d.sub(el, "fontScheme/$k") } else { NONE }
+        let (lt, ea, cs): (str, str, str) = (b.d.attr(b.d.kid(f, "latin"), "typeface"), b.d.attr(b.d.kid(f, "ea"), "typeface"), b.d.attr(b.d.kid(f, "cs"), "typeface"))
+        if cs.is_empty() && f.some() { for x in b.d.kids(f) { if b.d.is(x, "font") { let sc = b.d.attr(x, "script"); if sc == "Arab" { cs = b.d.attr(x, "typeface") } } } }
+        b.d.faces.push(if lt.is_empty() { "Calibri" } else { lt })
+        b.d.faces.push(ea)
+        b.d.faces.push(if cs.is_empty() { "Arial" } else { cs })
+    }
+    true
+}
+
+/// Which theme colours `tx1`, `bg1` and the others mean in a part.
+fn Book.mapped(mut b: Book, d: u64) {
+    b.d.map = []
+    let root = b.d.root(d)
+    let o = b.d.sub(root, "clrMapOvr/overrideClrMapping")
+    if !o.some() { o = b.d.kid(b.d.root(b.d.master), "clrMap") }
+    if d == b.d.slide && !b.d.sub(root, "clrMapOvr/overrideClrMapping").some() && b.d.layout > 0 { let q = b.d.sub(b.d.root(b.d.layout), "clrMapOvr/overrideClrMapping"); if q.some() { o = q } }
+    let map: Vec<(str, str)> = []
+    for k in ["bg1", "tx1", "bg2", "tx2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"] {
+        let v = b.d.attr(o, k)
+        if v.is_empty() { v = match k { "bg1" => "lt1", "tx1" => "dk1", "bg2" => "lt2", "tx2" => "dk2", _ => k.clone() } }
+        map.push((k.clone(), v))
+    }
+    b.d.map = map
+}
+
+/// The one element a document is made of.
+fn Deck.root(d: Deck, i: u64) -> At {
+    if i == 0 { return NONE }
+    let k = d.docs[i].nodes[0].kid.to_u64()
+    At { d: i, n: k }
+}
+
+// ── Colour ──────────────────────────────────────────────────────────────────────────────────
+
+fn hsl(c: u32) -> (f64, f64, f64) {
+    let (r, g, b) = (((c >> 16) & 255).to_f64() / 255.0, ((c >> 8) & 255).to_f64() / 255.0, (c & 255).to_f64() / 255.0)
+    let (hi, lo) = (std.f64.max(r, std.f64.max(g, b)), std.f64.min(r, std.f64.min(g, b)))
+    let l = (hi + lo) / 2.0
+    let d = hi - lo
+    if d < 1.0e-9 { return (0.0, 0.0, l) }
+    let s = if l > 0.5 { d / (2.0 - hi - lo) } else { d / (hi + lo) }
+    let h = if hi == r { (g - b) / d + (if g < b { 6.0 } else { 0.0 }) } else if hi == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 }
+    (h / 6.0, s, l)
+}
+
+fn unhsl(h: f64, s0: f64, l0: f64) -> u32 {
+    let (s, l) = (vein.within64(s0, 0.0, 1.0), vein.within64(l0, 0.0, 1.0))
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s }
+    let p = 2.0 * l - q
+    pack(hue(p, q, h + 1.0 / 3.0), hue(p, q, h), hue(p, q, h - 1.0 / 3.0))
+}
+
+fn hue(p: f64, q: f64, t0: f64) -> f64 {
+    let t = t0 - std.f64.floor(t0)
+    if t < 1.0 / 6.0 { p + (q - p) * 6.0 * t } else if t < 0.5 { q } else if t < 2.0 / 3.0 { p + (q - p) * (2.0 / 3.0 - t) * 6.0 } else { p }
+}
+
+fn to_light(v: f64) -> f64 { if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) } }
+fn from_light(v: f64) -> f64 { if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 } }
+
+/// The first colour written inside a node.
+fn Deck.ink_in(d: Deck, a: At, ph: u32) -> Option<u32> {
+    if a.n == 0 { return .None }
+    let k = d.docs[a.d].nodes[a.n].kid.to_u64()
+    while k > 0 { if d.ink(At { d: a.d, n: k }, ph) is .Some(c) { return .Some(c) }; k = d.docs[a.d].nodes[k].next.to_u64() }
+    .None
+}
+
+/// A colour element as red, green, blue and how solid it is. `ph` is what "the colour given" means.
+fn Deck.ink(d: Deck, a: At, ph: u32) -> Option<u32> {
+    let c: u32 = 0
+    match d.tag(a) {
+        "srgbClr" => c = 0xFF000000 | from_hex(std.bytes.of_str(d.attr(a, "val"))),
+        "schemeClr" => {
+            let n = d.attr(a, "val")
+            if n == "phClr" { c = ph } else {
+                for x in d.map { if x.0 == n { n = x.1.clone(); break } }
+                let hit = false
+                for x in d.inks { if x.0 == n { c = x.1; hit = true; break } }
+                if !hit { c = match n { "bg1" | "lt1" | "bg2" | "lt2" => 0xFFFFFFFF, _ => 0xFF000000 } }
+            }
+        },
+        "sysClr" => { let l = d.attr(a, "lastClr"); c = if l.is_empty() { if d.attr(a, "val") == "window" { 0xFFFFFFFF } else { 0xFF000000 } } else { 0xFF000000 | from_hex(std.bytes.of_str(l)) } },
+        "prstClr" => c = 0xFF000000 | named_ink(d.attr(a, "val")),
+        "scrgbClr" => c = pack(from_light(d.num(a, "r", 0.0) / 100000.0), from_light(d.num(a, "g", 0.0) / 100000.0), from_light(d.num(a, "b", 0.0) / 100000.0)),
+        "hslClr" => c = unhsl(d.num(a, "hue", 0.0) / TURN, d.num(a, "sat", 0.0) / 100000.0, d.num(a, "lum", 0.0) / 100000.0),
+        _ => return .None,
+    }
+    let solid = (c >> 24).to_f64() / 255.0
+    let k = d.docs[a.d].nodes[a.n].kid.to_u64()
+    // Between `gamma` and `invGamma` numbers are taken as they are.
+    let bare = false
+    while k > 0 {
+        let m = At { d: a.d, n: k }
+        let v = d.num(m, "val", 0.0) / 100000.0
+        let how = d.tag(m)
+        match how {
+            "alpha" => solid = v,
+            "alphaMod" => solid = solid * v,
+            "alphaOff" => solid = solid + v,
+            "lumMod" | "lumOff" | "lum" | "satMod" | "satOff" | "sat" | "hueMod" | "hueOff" | "hue" => {
+                let (h, s, l) = hsl(c)
+                match how {
+                    "lumMod" => l = l * v,
+                    "lumOff" => l = l + v,
+                    "lum" => l = v,
+                    "satMod" => s = s * v,
+                    "satOff" => s = s + v,
+                    "sat" => s = v,
+                    "hueMod" => h = h * v,
+                    "hueOff" => h = h + v / 216.0,
+                    _ => h = v / 216.0,
+                }
+                c = unhsl(h, s, l)
+            },
+            "tint" | "shade" => {
+                let o: u32 = 0xFF000000
+                for i in 0..3u32 { let z = ((c >> (i * 8)) & 255).to_f64() / 255.0; let x = if bare { z } else { to_light(z) }; let y = if how == "tint" { x * v + 1.0 - v } else { x * v }; o = o | ((vein.within64(if bare { y } else { from_light(y) }, 0.0, 1.0) * 255.0 + 0.5).to_u32() << (i * 8)) }
+                c = o
+            },
+            "gamma" => bare = true,
+            "invGamma" => bare = false,
+            "gray" => { let y = (((c >> 16) & 255) * 77 + ((c >> 8) & 255) * 151 + (c & 255) * 28) >> 8; c = 0xFF000000 | (y << 16) | (y << 8) | y },
+            "inv" => c = 0xFF000000 | (0xFFFFFF - (c & 0xFFFFFF)),
+            "comp" => { let (h, s, l) = hsl(c); c = unhsl(h + 0.5, s, l) },
+            _ => (),
+        }
+        k = d.docs[a.d].nodes[k].next.to_u64()
+    }
+    .Some((c & 0xFFFFFF) | ((vein.within64(solid, 0.0, 1.0) * 255.0 + 0.5).to_u32() << 24))
+}
+
+fn named_ink(n0: str) -> u32 {
+    let n = std.text.lower(n0)
+    if n.starts_with("dk") { n = "dark${n[2..n.len()]}" } else if n.starts_with("lt") { n = "light${n[2..n.len()]}" } else if n.starts_with("med") && !n.starts_with("medium") { n = "medium${n[3..n.len()]}" }
+    let hit = false
+    for w in NAMED.split(" ") { if hit { return from_hex(std.bytes.of_str(w)) }; hit = w == n }
+    0
+}
+
+// ── What fills a shape ──────────────────────────────────────────────────────────────────────
+
+/// The fill named inside `a`, for something that lies at `box` (x, y, width, height) under `m`.
+fn Book.wash(mut b: Book, a: At, ph: u32, box: [f64; 4], m: [f64; 6]) -> Option<Fil> {
+    if !a.some() { return .None }
+    let k = b.d.docs[a.d].nodes[a.n].kid.to_u64()
+    while k > 0 { if b.wash_one(At { d: a.d, n: k }, ph, box, m) is .Some(f) { return .Some(f) }; k = b.d.docs[a.d].nodes[k].next.to_u64() }
+    .None
+}
+
+fn Book.wash_one(mut b: Book, a: At, ph: u32, box: [f64; 4], m: [f64; 6]) -> Option<Fil> {
+    match b.d.tag(a) {
+        "noFill" => .Some(BARE),
+        "solidFill" => .Some(Fil { kind: 1, ink: b.d.ink_in(a, ph) ?? ph, paint: 0, at: a }),
+        "grpFill" => .Some(b.d.group),
+        "blipFill" => .Some(Fil { kind: 3, ink: ph, paint: 0, at: a }),
+        "gradFill" => if b.d.kid(a, "gsLst").some() { .Some(b.gradient(a, ph, box, m)) } else { .None },
+        "pattFill" => {
+            let (fg, bg) = (b.d.ink_in(b.d.kid(a, "fgClr"), ph) ?? 0xFF000000, b.d.ink_in(b.d.kid(a, "bgClr"), ph) ?? 0xFFFFFFFF)
+            let lut = pattern_of(b.d.attr(a, "prst"), fg, bg)
+            let cell = std.f64.max(std.f64.hypot(m[0], m[1]) * 0.75, 1.0)
+            b.paints.push(.Shade(Shade { kind: 10, c: [cell], lut, ext: (true, true), inv: PLAIN, fun: .None, cs: .Gray, inner: PLAIN, back: 0 }))
+            .Some(Fil { kind: 2, ink: vein.blend(bg, fg, 0.4), paint: b.paints.len(), at: a })
+        },
+        _ => .None,
+    }
+}
+
+fn Book.gradient(mut b: Book, a: At, ph: u32, box: [f64; 4], m: [f64; 6]) -> Fil {
+    let v: Vec<(f64, u32)> = []
+    for g in b.d.kids(b.d.kid(a, "gsLst")) { v.push((b.d.num(g, "pos", 0.0) / 100000.0, b.d.ink_in(g, ph) ?? ph)) }
+    if v.len() == 0 { return Fil { kind: 1, ink: ph, paint: 0, at: a } }
+    // In order, whatever order they were written in.
+    for i in 1..v.len() { let j = i; while j > 0 && v[j].0 < v[j - 1].0 { v.swap(j, j - 1); j -= 1 } }
+    let mid = v[v.len() / 2].1
+    if v.len() == 1 { return Fil { kind: 1, ink: mid, paint: 0, at: a } }
+    let lut: Vec<u32> = []
+    let j: u64 = 0
+    for i in 0..256u64 {
+        let t = i.to_f64() / 255.0
+        while j + 2 < v.len() && t > v[j + 1].0 { j += 1 }
+        let d = v[j + 1].0 - v[j].0
+        lut.push(both(v[j].1, v[j + 1].1, (vein.within64(if d <= 0.0 { if t >= v[j + 1].0 { 1.0 } else { 0.0 } } else { (t - v[j].0) / d }, 0.0, 1.0) * 256.0).to_u32()))
+    }
+    let (w, h) = (std.f64.max(box[2], 0.01), std.f64.max(box[3], 0.01))
+    let o = times6([1.0, 0.0, 0.0, 1.0, box[0], box[1]], m)
+    let p = b.d.kid(a, "path")
+    if p.some() {
+        let f = b.d.kid(p, "fillToRect")
+        // Without a place to begin it begins in the corner.
+        let corner = if f.some() { 0.0 } else { 100000.0 }
+        let (l, t, r, e) = (b.d.num(f, "l", 0.0) / 100000.0, b.d.num(f, "t", 0.0) / 100000.0, b.d.num(f, "r", corner) / 100000.0, b.d.num(f, "b", corner) / 100000.0)
+        b.paints.push(.Shade(Shade { kind: if b.d.attr(p, "path") == "circle" { 8 } else { 9 }, c: [l, t, std.f64.max(1.0 - r, l), std.f64.max(1.0 - e, t)], lut, ext: (true, true), inv: invert(times6([w, 0.0, 0.0, h, 0.0, 0.0], o)), fun: .None, cs: .Gray, inner: PLAIN, back: 0 }))
+        return Fil { kind: 2, ink: mid, paint: b.paints.len(), at: a }
+    }
+    let q = b.d.kid(a, "lin")
+    let ang = rad(b.d.num(q, "ang", if q.some() { 0.0 } else { 5400000.0 }))
+    let (cx, sy) = (std.f64.cos(ang), std.f64.sin(ang))
+    let (gx, gy): (f64, f64) = (cx, sy)
+    if b.d.yes(q, "scaled", false) { let s = std.f64.abs(cx) + std.f64.abs(sy); gx = cx / w / s; gy = sy / h / s } else { let s = std.f64.abs(w * cx) + std.f64.abs(h * sy); gx = cx / s; gy = sy / s }
+    let low_ = std.f64.min(gx * w, 0.0) + std.f64.min(gy * h, 0.0)
+    let g2 = std.f64.max(gx * gx + gy * gy, 1.0e-12)
+    let (x0, y0) = (gx * low_ / g2, gy * low_ / g2)
+    b.paints.push(.Shade(Shade { kind: 2, c: [x0, y0, x0 + gx / g2, y0 + gy / g2], lut, ext: (true, true), inv: invert(o), fun: .None, cs: .Gray, inner: PLAIN, back: 0 }))
+    Fil { kind: 2, ink: mid, paint: b.paints.len(), at: a }
+}
+
+/// Eight by eight dots of a pattern.
+fn pattern_of(n: str, fg: u32, bg: u32) -> Vec<u32> {
+    let order: [u8; 64] = [0, 32, 8, 40, 2, 34, 10, 42, 48, 16, 56, 24, 50, 18, 58, 26, 12, 44, 4, 36, 14, 46, 6, 38, 60, 28, 52, 20, 62, 30, 54, 22, 3, 35, 11, 43, 1, 33, 9, 41, 51, 19, 59, 27, 49, 17, 57, 25, 15, 47, 7, 39, 13, 45, 5, 37, 63, 31, 55, 23, 61, 29, 53, 21]
+    let part: u64 = if n.starts_with("pct") { std.num.parse_u64(n[3..n.len()]) ?? 50 } else { 0 }
+    let o: Vec<u32> = []
+    for y in 0..8u64 { for x in 0..8u64 {
+        let up = (x + y) % 8
+        let dn = (x + 8 - y) % 8
+        let on = match n {
+            "horz" | "dkHorz" => y % 4 < (if n == "dkHorz" { 2 } else { 1 }),
+            "ltHorz" | "narHorz" | "dashHorz" => y % (if n == "narHorz" { 2 } else { 4 }) == 0 && (n != "dashHorz" || (x < 4) == (y < 4)),
+            "vert" | "ltVert" => x % 4 == 0,
+            "dkVert" => x % 4 < 2,
+            "narVert" => x % 2 == 0,
+            "dashVert" => x % 4 == 0 && (y < 4) == (x < 4),
+            "dnDiag" | "ltDnDiag" | "dashDnDiag" => dn % 4 == 0,
+            "dkDnDiag" => dn % 4 < 2,
+            "wdDnDiag" => dn < 3,
+            "upDiag" | "ltUpDiag" | "dashUpDiag" => up % 4 == 0,
+            "dkUpDiag" => up % 4 < 2,
+            "wdUpDiag" => up < 3,
+            "smGrid" => x % 4 == 0 || y % 4 == 0,
+            "cross" | "lgGrid" | "dotGrid" => (x == 0 || y == 0) && (n != "dotGrid" || (x + y) % 2 == 0),
+            "diagCross" | "openDmnd" | "dotDmnd" | "trellis" => up == 0 || dn == 0,
+            "smCheck" => (x / 2 + y / 2) % 2 == 0,
+            "lgCheck" => (x / 4 + y / 4) % 2 == 0,
+            "solidDmnd" => (if x < 4 { 4 - x } else { x - 4 }) + (if y < 4 { 4 - y } else { y - 4 }) < 4,
+            _ => part == 0 && order[y * 8 + x] < 26,
+        }
+        if part > 0 { on = order[y * 8 + x].to_u64() * 100 < part * 64 }
+        o.push(if on { fg } else { bg })
+    } }
+    o
+}
+
+/// The `i`th of the theme's fills, lines or effects.
+fn Deck.styled(d: Deck, list: str, i: u64) -> At {
+    if d.theme == 0 || i == 0 { return NONE }
+    let (l, k): (str, u64) = if i >= 1001 && list == "fillStyleLst" { ("bgFillStyleLst", i - 1001) } else { (list.clone(), i - 1) }
+    let v = d.kids(d.sub(d.root(d.theme), "themeElements/fmtScheme/$l"))
+    if k < v.len() { v[k] } else { NONE }
+}
+
+const NAMED: str = "aliceblue F0F8FF antiquewhite FAEBD7 aqua 00FFFF aquamarine 7FFFD4 azure F0FFFF beige F5F5DC bisque FFE4C4 black 000000 blanchedalmond FFEBCD blue 0000FF blueviolet 8A2BE2 brown A52A2A burlywood DEB887 cadetblue 5F9EA0 chartreuse 7FFF00 chocolate D2691E coral FF7F50 cornflowerblue 6495ED cornsilk FFF8DC crimson DC143C cyan 00FFFF darkblue 00008B darkcyan 008B8B darkgoldenrod B8860B darkgray A9A9A9 darkgrey A9A9A9 darkgreen 006400 darkkhaki BDB76B darkmagenta 8B008B darkolivegreen 556B2F darkorange FF8C00 darkorchid 9932CC darkred 8B0000 darksalmon E9967A darkseagreen 8FBC8F darkslateblue 483D8B darkslategray 2F4F4F darkslategrey 2F4F4F darkturquoise 00CED1 darkviolet 9400D3 deeppink FF1493 deepskyblue 00BFFF dimgray 696969 dimgrey 696969 dodgerblue 1E90FF firebrick B22222 floralwhite FFFAF0 forestgreen 228B22 fuchsia FF00FF gainsboro DCDCDC ghostwhite F8F8FF gold FFD700 goldenrod DAA520 gray 808080 grey 808080 green 008000 greenyellow ADFF2F honeydew F0FFF0 hotpink FF69B4 indianred CD5C5C indigo 4B0082 ivory FFFFF0 khaki F0E68C lavender E6E6FA lavenderblush FFF0F5 lawngreen 7CFC00 lemonchiffon FFFACD lightblue ADD8E6 lightcoral F08080 lightcyan E0FFFF lightgoldenrodyellow FAFAD2 lightgreen 90EE90 lightgray D3D3D3 lightgrey D3D3D3 lightpink FFB6C1 lightsalmon FFA07A lightseagreen 20B2AA lightskyblue 87CEFA lightslategray 778899 lightslategrey 778899 lightsteelblue B0C4DE lightyellow FFFFE0 lime 00FF00 limegreen 32CD32 linen FAF0E6 magenta FF00FF maroon 800000 mediumaquamarine 66CDAA mediumblue 0000CD mediumorchid BA55D3 mediumpurple 9370DB mediumseagreen 3CB371 mediumslateblue 7B68EE mediumspringgreen 00FA9A mediumturquoise 48D1CC mediumvioletred C71585 midnightblue 191970 mintcream F5FFFA mistyrose FFE4E1 moccasin FFE4B5 navajowhite FFDEAD navy 000080 oldlace FDF5E6 olive 808000 olivedrab 6B8E23 orange FFA500 orangered FF4500 orchid DA70D6 palegoldenrod EEE8AA palegreen 98FB98 paleturquoise AFEEEE palevioletred DB7093 papayawhip FFEFD5 peachpuff FFDAB9 peru CD853F pink FFC0CB plum DDA0DD powderblue B0E0E6 purple 800080 rebeccapurple 663399 red FF0000 rosybrown BC8F8F royalblue 4169E1 saddlebrown 8B4513 salmon FA8072 sandybrown F4A460 seagreen 2E8B57 seashell FFF5EE sienna A0522D silver C0C0C0 skyblue 87CEEB slateblue 6A5ACD slategray 708090 slategrey 708090 snow FFFAFA springgreen 00FF7F steelblue 4682B4 tan D2B48C teal 008080 thistle D8BFD8 tomato FF6347 turquoise 40E0D0 violet EE82EE wheat F5DEB3 white FFFFFF whitesmoke F5F5F5 yellow FFFF00 yellowgreen 9ACD32"

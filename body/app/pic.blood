@@ -1,0 +1,80 @@
+/// Pictures from files, made the size they are shown at.
+namespace atrium.pic
+
+pub struct Shot { w: u64, h: u64, px: Vec<u32>, nat: (f32, f32) }
+
+/// How a camera was held, 1 to 8, from the EXIF block of a JPEG.
+pub fn turned(d: [u8]) -> u64 {
+    if d.len() < 20 || d[0] != 0xFF || d[1] != 0xD8 { return 1 }
+    let i: u64 = 2
+    while i + 4 < d.len() && d[i] == 0xFF {
+        let n = d[i + 2].to_u64() * 256 + d[i + 3].to_u64()
+        if d[i + 1] == 0xE1 && i + 18 < d.len() && atrium.txt.starts(d, i + 4, b"Exif") {
+            let t = i + 10
+            let little = d[t] == 'I'
+            let ifd = t + word(d, t + 4, 4, little)
+            let c = word(d, ifd, 2, little)
+            for k in 0..std.num.min(c, 200) {
+                let e = ifd + 2 + k * 12
+                if word(d, e, 2, little) == 0x0112 { let v = word(d, e + 8, 2, little); return if v >= 1 && v <= 8 { v } else { 1 } }
+            }
+            return 1
+        }
+        if d[i + 1] == 0xDA { return 1 }
+        i += 2 + n
+    }
+    1
+}
+
+priv fn word(d: [u8], at: u64, n: u64, little: bool) -> u64 {
+    if at + n > d.len() { return 0 }
+    let v: u64 = 0
+    for k in 0..n { v = v * 256 + d[if little { at + n - 1 - k } else { at + k }].to_u64() }
+    v
+}
+
+pub fn load(d: [u8], want_w: u64, want_h: u64) -> Option<Shot> {
+    let how = turned(d)
+    let side = how >= 5
+    let (tw, th) = if side { (want_h, want_w) } else { (want_w, want_h) }
+    // A JPEG can be read at a half, a quarter or an eighth of its size, which saves most of the work.
+    let full: Option<(u64, u64)> = .None
+    let img: Option<image.Image> = .None
+    if d.len() > 2 && d[0] == 0xFF && d[1] == 0xD8 {
+        let size = jpeg_size(d)
+        if size.0 > 0 {
+            full = .Some(size)
+            let s: u32 = 8
+            while s > 1 && size.0 * s.to_u64() / 16 >= tw && size.1 * s.to_u64() / 16 >= th && tw > 0 { s = s / 2 }
+            img = try { .Some(image.jpeg_decode(d, image.Caps { max_pixels: 90_000_000 }, s)?) } catch { _ => .None }
+        }
+    }
+    if img is .None { img = try { .Some(image.decode(d, image.Caps { max_pixels: 60_000_000 })?) } catch { _ => .None } }
+    let .Some(m) = img else { return .None }
+    let (iw, ih) = (m.w.to_u64(), m.h.to_u64())
+    if iw == 0 || ih == 0 { return .None }
+    let (fw, fh) = full ?? (iw, ih)
+    let nat = if side { (fh.to_f32(), fw.to_f32()) } else { (fw.to_f32(), fh.to_f32()) }
+    let px = vein.shrink(m.pixels, iw, ih, std.num.max(tw, 1), std.num.max(th, 1))
+    let (ow, oh) = (std.num.max(tw, 1), std.num.max(th, 1))
+    if how == 1 { return .Some(Shot { w: ow, h: oh, px, nat }) }
+    let (w, h) = if side { (oh, ow) } else { (ow, oh) }
+    let out: Vec<u32> = Vec.filled(w * h, 0u32)
+    for y in 0..h { for x in 0..w {
+        let (sx, sy) = match how { 2 => (ow - 1 - x, y), 3 => (ow - 1 - x, oh - 1 - y), 4 => (x, oh - 1 - y), 5 => (y, x), 6 => (y, oh - 1 - x), 7 => (ow - 1 - y, oh - 1 - x), _ => (ow - 1 - y, x) }
+        out[y * w + x] = px[sy * ow + sx]
+    } }
+    .Some(Shot { w, h, px: out, nat })
+}
+
+priv fn jpeg_size(d: [u8]) -> (u64, u64) {
+    let i: u64 = 2
+    while i + 9 < d.len() {
+        if d[i] != 0xFF { i += 1; continue }
+        let m = d[i + 1]
+        if m == 0xFF || m == 0xD8 || (m >= 0xD0 && m <= 0xD7) || m == 1 { i += if m == 0xFF { 1 } else { 2 }; continue }
+        if m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC { return (word(d, i + 7, 2, false), word(d, i + 5, 2, false)) }
+        i += 2 + word(d, i + 2, 2, false)
+    }
+    (0, 0)
+}

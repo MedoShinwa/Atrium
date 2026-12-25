@@ -1,0 +1,638 @@
+/// The disk: opening a corpus, saving, the Spleen, the Blood bank, and changes made elsewhere.
+namespace atrium.disk
+
+/// One file or folder below a root, its path with forward slashes and without the root.
+pub struct Entry { path: str, dir: bool, size: u64, mtime: f64, ctime: f64 }
+
+/// Lists a folder and all below it. Windows has a quick way of its own.
+pub service Walk {
+    fn walk(root: str) -> Vec<Entry>;
+}
+
+pub layer Plain: Walk needs { std.sys.Fs } {
+    fn walk(root: str) -> Vec<Entry> { let out: Vec<Entry> = []; branch(root, "", 0, mut out); out }
+}
+
+/// More than this is a whole drive and not a folder of notes: looking stops here and it isn't opened.
+pub const MOST: u64 = 150000
+
+/// Folders and files nobody writes notes in.
+pub fn skipped(name: str) -> bool { name.starts_with(".") || name == "node_modules" || name == "$$RECYCLE.BIN" || name.ends_with(".blood-tmp") }
+
+priv fn branch(root: str, at: str, depth: u64, mut out: Vec<Entry>) needs { std.sys.Fs } {
+    if depth > 40 { return }
+    let v: Vec<std.sys.DirEntry> = std.sys.Fs.list(if at.is_empty() { root.clone() } else { "$root/$at" }) ?? []
+    for e in v {
+        if out.len() >= MOST { return }
+        if skipped(e.name) { continue }
+        let p = if at.is_empty() { e.name.clone() } else { "$at/${e.name}" }
+        if e.kind is .Dir { out.push(Entry { path: p.clone(), dir: true, size: 0, mtime: 0.0, ctime: 0.0 }); branch(root, p, depth + 1, mut out); continue }
+        if !(e.kind is .File) { continue }
+        let s = std.sys.Fs.stat("$root/$p") catch { std.sys.IoError { .. } => continue }
+        let m = s.modified.ns.to_f64() / 1000000.0
+        out.push(Entry { path: p, dir: false, size: s.len, mtime: m, ctime: std.f64.min(m, s.changed.ns.to_f64() / 1000000.0) })
+    }
+}
+
+/// A corpus on its way in: files are read a few at a time so the window stays alive.
+pub struct Load { files: Vec<Entry>, at: u64 }
+
+pub struct Disk { load: Option<Load>, root: str, base: str, docs: str, zone: i64, recents: Vec<(str, str)>, told: str }
+
+pub fn Disk.new() -> Disk { Disk { load: .None, root: "", base: "", docs: "", zone: 0, recents: [], told: "" } }
+
+fn reads(p: str) -> bool { let e = atrium.txt.ext(p); e == "md" || e == "canvas" }
+
+pub fn text(path: str) -> str needs { std.sys.Fs } {
+    let v = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return "" }
+    plain(v)
+}
+
+/// Bytes of a text file as text: marks at its start are not part of the note, lines end one way,
+/// and what Notepad once saved as "Unicode" is read too.
+pub fn plain(v: Vec<u8>) -> str {
+    let n = v.len()
+    if n >= 2 && ((v[0] == 0xFF && v[1] == 0xFE) || (v[0] == 0xFE && v[1] == 0xFF)) {
+        let hi: u64 = if v[0] == 0xFE { 0 } else { 1 }
+        let o = std.bytes.Bytes.new()
+        let i: u64 = 2
+        while i + 1 < n {
+            let c = v[i + hi].to_u32() * 256 + v[i + 1 - hi].to_u32()
+            i += 2
+            if c >= 0xD800 && c < 0xDC00 && i + 1 < n { let l = v[i + hi].to_u32() * 256 + v[i + 1 - hi].to_u32(); if l >= 0xDC00 && l < 0xE000 { c = 0x10000 + ((c - 0xD800) << 10) + (l - 0xDC00); i += 2 } }
+            if c == 13 { continue }
+            if c < 0xD800 || c >= 0xE000 { let _ = o.push_scalar(c) }
+        }
+        return std.text.from_utf8_lossy(o)
+    }
+    let t = if n >= 3 && v[0] == 0xEF && v[1] == 0xBB && v[2] == 0xBF { std.text.from_utf8_lossy(v.view_of()[3..n]) } else { std.text.from_utf8_lossy(v) }
+    if t.contains("\r") { t.replace("\r\n", "\n") } else { t }
+}
+
+/// Whether the file on disk ends its lines the Windows way; then it goes on doing so.
+fn returns(path: str) -> bool needs { std.sys.Fs } {
+    let v = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return false }
+    for i in 0..v.len() { if v[i] == '\n' { return i > 0 && v[i - 1] == '\r' } }
+    false
+}
+
+fn put(path: str, t: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(t))?; "" } catch { std.sys.IoError { kind, .. } => why(kind) }
+}
+
+fn why(k: std.sys.IoKind) -> str {
+    match k {
+        .Denied => "Windows won't let Atrium write there.",
+        .NotFound => "The folder is gone.",
+        _ => "The disk refused it.",
+    }
+}
+
+fn mkdirs(p: str) needs { std.sys.Fs } { let _ = std.sys.Fs.make_dir_all(p) catch { std.sys.IoError { .. } => return } }
+
+/// First things: preferences, keys and the list of corpora.
+/// Takes over the settings, talks and earlier versions of the app from the time it was called
+/// Sanguine, when there are none here yet. They are copied: the old folder stays as it is. Of
+/// several places the one that was used last counts.
+pub fn adopt(base: str, places: Vec<str>) -> bool needs { std.sys.Fs } {
+    if (std.sys.Fs.exists("$base/prefs.json") ?? true) || (std.sys.Fs.exists("$base/recents.json") ?? true) { return false }
+    let (best, at): (str, f64) = ("", 0.0)
+    for p in places { for f in ["prefs.json", "recents.json"] { let t = age_of("$p/$f"); if t > at { at = t; best = p.clone() } } }
+    if best.is_empty() { return false }
+    copy_all(best, base, 0)
+    true
+}
+
+fn copy_all(from: str, to: str, deep: u64) needs { std.sys.Fs } {
+    if deep > 8 { return }
+    mkdirs(to)
+    for e in std.sys.Fs.list(from) ?? [] {
+        let (a, b) = ("$from/${e.name}", "$to/${e.name}")
+        if e.name == "running.txt" || e.name == "crash report.txt" || e.name == "About this folder.txt" { continue }
+        if e.kind is .Dir { copy_all(a, b, deep + 1); continue }
+        let d = std.sys.Fs.read(a) catch { std.sys.IoError { .. } => continue }
+        std.sys.Fs.write_atomic(b, d) catch { std.sys.IoError { .. } => continue }
+    }
+}
+
+pub fn boot(mut d: Disk, mut b: atrium.body.Body, base: str, docs: str, zone: i64) needs { std.sys.Fs } {
+    d.base = base.clone()
+    d.docs = docs.clone()
+    d.zone = zone
+    mkdirs(base)
+    recall(mut d)
+    atrium.body.tell(mut b, "boot", [text("$base/prefs.json"), text("$base/keys.json"), recents_json(d), "$zone", "1280", if b.app.touch { "1" } else { "" }])
+    atrium.body.restyle(mut b)
+    atrium.ai.load_list(mut b, text("$base/chats/list.json"))
+}
+
+fn recall(mut d: Disk) needs { std.sys.Fs } {
+    d.recents = []
+    let v = atrium.app.parse_json(text("${d.base}/recents.json"))
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { let p = atrium.app.js(x, "path"); if !p.is_empty() { d.recents.push((p, atrium.app.js(x, "name"))) } } }
+}
+
+fn recents_json(d: Disk) -> str {
+    let o: str = "["
+    for i in 0..d.recents.len() { o.push("${if i > 0 { ",\n " } else { "" }}{\"path\": ${std.json.encode(d.recents[i].0)}, \"name\": ${std.json.encode(d.recents[i].1)}}") }
+    o.push("]")
+    o
+}
+
+pub fn slashes(p: str) -> str { let q = p.replace("\\", "/"); while q.len() > 3 && q.ends_with("/") { q = q[0..q.len() - 1].clone() }; q }
+
+/// Everything typed goes to the folder it was typed in before that folder is left. False when it
+/// couldn't be written; then the folder stays open, so that nothing is lost.
+fn finish(mut d: Disk, mut b: atrium.body.Body) -> bool needs { std.sys.Fs, Walk } {
+    if d.root.is_empty() { return true }
+    atrium.body.commit(mut b)
+    atrium.body.close_card(mut b)
+    atrium.body.tell(mut b, "flush", [])
+    chores(mut d, mut b)
+    if b.app.dirty.len() == 0 { return true }
+    atrium.body.tell(mut b, "say", [atrium.app.say(b.app, "This corpus stays open, because not everything in it could be saved."), "bad"])
+    false
+}
+
+pub fn open(mut d: Disk, mut b: atrium.body.Body, path: str) needs { std.sys.Fs, Walk } {
+    let root = slashes(path)
+    let there = std.sys.Fs.exists(root) ?? false
+    if !there {
+        atrium.body.tell(mut b, "failed", ["$path isn't there any more. If it is on a drive that is unplugged, plug it in and try again."])
+        return
+    }
+    if !finish(mut d, mut b) { return }
+    let name = atrium.txt.base(root)
+    if name.is_empty() { name = root.clone() }
+    let all = Walk.walk(root)
+    if all.len() >= MOST {
+        atrium.body.tell(mut b, "failed", ["$path holds more than $MOST files, so it looks like a whole drive. Choose the folder your notes are in, or make a new one."])
+        return
+    }
+    d.root = root.clone()
+    let files: Vec<Entry> = []
+    let dirs: Vec<str> = []
+    for e in all { if e.dir { dirs.push(e.path.clone()) } else { files.push(e.clone()) } }
+    clear(mut b)
+    let own = "$root/.atrium"
+    // The app was called Sanguine before. What it kept in this folder goes on under the new name.
+    if !(std.sys.Fs.exists(own) ?? true) && (std.sys.Fs.exists("$root/.sanguine") ?? false) { std.sys.Fs.rename("$root/.sanguine", own) catch { std.sys.IoError { .. } => () } }
+    let obs = "$root/.obsidian"
+    atrium.body.tell(mut b, "vault", [root.clone(), name.clone(), "${files.len()}", text("$own/vitals.json"), text("$own/pulses.json"), text("$obs/app.json"), text("$obs/daily-notes.json"), text("$obs/templates.json"), text("$obs/bookmarks.json"), text("$obs/plugins/handwritten-notes/data.json")])
+    atrium.body.tell(mut b, "dirs", move dirs)
+    d.load = .Some(Load { files, at: 0 })
+    d.recents.retain { r => r.0 != root }
+    d.recents.insert(0, (root.clone(), name)) ?? ()
+    d.recents.truncate(12)
+    let _ = put("${d.base}/recents.json", recents_json(d))
+    atrium.body.tell(mut b, "recents", [recents_json(d)])
+}
+
+/// Nothing on screen or waiting belongs to the folder that was open.
+fn clear(mut b: atrium.body.Body) {
+    b.eds = []
+    b.leaves = []
+    b.films = []
+    b.card = .None
+    b.u.input = .None
+    b.timers.retain { t => t.1.starts_with("drip:") }
+}
+
+/// Reads files for about `ms` milliseconds. True while there is more.
+pub fn load(mut d: Disk, mut b: atrium.body.Body, ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(l0) = std.mem.replace(mut d.load, .None) else { return false }
+    let l = l0
+    let end = std.sys.Clock.now() + ms * 1000000
+    while l.at < l.files.len() {
+        let f = l.files[l.at]
+        let t = if reads(f.path) { text("${d.root}/${f.path}") } else { "" }
+        let _ = atrium.index.put(mut b.app.ix, f.path, move t, f.mtime, f.ctime, f.size)
+        l.at += 1
+        if l.at % 16 == 0 && std.sys.Clock.now() > end { break }
+    }
+    b.dirty = true
+    if l.at < l.files.len() { d.load = .Some(l); return true }
+    let seen = text("${d.root}/.atrium/workspace.json")
+    atrium.body.tell(mut b, "loaded", [seen.clone()])
+    // The sample opens at its first page.
+    if seen.is_empty() && atrium.index.find(b.app.ix, "Start here.md") is .Some(_) { atrium.body.tell(mut b, "opened", ["Start here.md"]) }
+    false
+}
+
+/// The folder may have changed: compare it with what is known.
+pub fn look(mut d: Disk, mut b: atrium.body.Body) needs { std.sys.Fs, Walk } {
+    if !(b.app.stage is .Ready) || d.root.is_empty() { return }
+    let all = Walk.walk(d.root)
+    if all.len() >= MOST || (all.len() == 0 && !(std.sys.Fs.exists(d.root) ?? false)) { return }
+    let seen: Set<str> = Set.new()
+    let dirs: Set<str> = Set.new()
+    let many = false
+    for e in all {
+        if e.dir {
+            let _ = dirs.insert(e.path.clone())
+            if !b.app.ix.dirs.contains(e.path) { atrium.body.tell(mut b, "disk", ["dir", e.path.clone()]) }
+            continue
+        }
+        let _ = seen.insert(std.text.lower(e.path))
+        let known = atrium.index.find(b.app.ix, e.path)
+        if known is .Some(i) { if std.f64.abs(b.app.ix.files[i].mtime - e.mtime) < 2.0 && b.app.ix.files[i].size == e.size { continue }; if b.app.dirty.contains(e.path) && b.app.ix.files[i].mtime >= e.mtime { continue } }
+        let t = if reads(e.path) { text("${d.root}/${e.path}") } else { "" }
+        if known is .Some(_) {
+            if atrium.md.paged(atrium.app.ext_of(e.path)) { atrium.body.film_stale(mut b, e.path); b.g.forget_sheets(e.path) }
+            b.g.forget(atrium.md.asset(e.path))
+        }
+        atrium.body.tell(mut b, "disk", ["file", e.path.clone(), "${e.mtime}", "${e.ctime}", "${e.size}", t, "more"])
+        if known is .None { many = true }
+        if atrium.index.find(b.app.ix, e.path) is .Some(i) { b.app.ix.files[i].size = e.size; b.app.ix.files[i].mtime = e.mtime }
+        b.g.bad.clear()
+    }
+    let gone: Vec<str> = []
+    for f in b.app.ix.files { if f.alive && !seen.contains(std.text.lower(f.path)) && !b.app.dirty.contains(f.path) && b.app.saving == 0 { gone.push(f.path.clone()) } }
+    // A renamed file is a loss and a find with the same words; keep its tabs by moving it.
+    for p in gone { atrium.body.tell(mut b, "disk", ["gone", p.clone(), "more"]) }
+    if many || gone.len() > 0 { atrium.body.tell(mut b, "disk", ["relink"]) }
+    let lost: Vec<str> = []
+    for k in b.app.ix.dirs.keys_view() { if !dirs.contains(k) { lost.push(k.clone()) } }
+    for k in lost { atrium.body.tell(mut b, "disk", ["undir", k.clone()]) }
+}
+
+fn stamp(path: str) -> (f64, u64) needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return (0.0, 0) }
+    (s.modified.ns.to_f64() / 1000000.0, s.len)
+}
+
+/// Where earlier versions of a file are kept: outside the corpus, one folder for each path.
+fn vault_of(d: Disk, p: str) -> str {
+    let h = std.hash.wyhash(std.bytes.of_str(std.text.lower("${d.root}/$p")), 7)
+    "${d.base}/bank/$h"
+}
+
+const EVERY: f64 = 300000.0
+const KEEP: u64 = 60
+
+fn bank(d: Disk, mut b: atrium.body.Body, p: str) needs { std.sys.Fs } {
+    if b.banked.get_cloned(p) is .Some(t) { if b.app.now - t < EVERY { return } }
+    let old = std.sys.Fs.read("${d.root}/$p") catch { std.sys.IoError { .. } => return }
+    if old.len() == 0 { return }
+    let dir = vault_of(d, p)
+    mkdirs(dir)
+    let v = stamps(dir)
+    if v.len() > 0 { let last = std.sys.Fs.read("$dir/${v[0].0}.txt") ?? []; if last == old { b.banked.insert(p.clone(), b.app.now); return } }
+    let _ = std.sys.Fs.write_atomic("$dir/${b.app.now.to_u64()}.txt", old) catch { std.sys.IoError { .. } => return }
+    b.banked.insert(p.clone(), b.app.now)
+    for i in KEEP..std.num.max(v.len(), KEEP) { let _ = std.sys.Fs.remove("$dir/${v[i].0}.txt") catch { std.sys.IoError { .. } => break } }
+}
+
+/// Newest first: the moment, and the size.
+fn stamps(dir: str) -> Vec<(str, u64)> needs { std.sys.Fs } {
+    let out: Vec<(str, u64)> = []
+    let v: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    for e in v { if e.name.ends_with(".txt") { out.push((e.name[0..e.name.len() - 4].clone(), stamp("$dir/${e.name}").1)) } }
+    out.sort_by { x, y => atrium.txt.natural(y.0, x.0) }
+    out
+}
+
+fn spleen(d: Disk) -> Vec<str> needs { std.sys.Fs } {
+    let v: Vec<Entry> = []
+    branch("${d.root}/.trash", "", 0, mut v)
+    let out: Vec<str> = []
+    for e in v { if !e.dir { out.push(e.path.clone()) } }
+    out.sort_by { x, y => atrium.txt.natural(x, y) }
+    out
+}
+
+/// A path that is free on disk, numbering as Windows does.
+fn free(p: str) -> str needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(p) ?? true) { return p.clone() }
+    let e = atrium.txt.ext(p)
+    let bare = if e.is_empty() { p.clone() } else { p[0..p.len() - e.len() - 1].clone() }
+    for n in 1..5000u64 { let q = "$bare ($n)${if e.is_empty() { "" } else { ".$e" }}"; if !(std.sys.Fs.exists(q) ?? true) { return q } }
+    "$bare ${std.hash.wyhash(std.bytes.of_str(p), 1)}"
+}
+
+/// Does everything the app asked of the disk.
+pub fn chores(mut d: Disk, mut b: atrium.body.Body) needs { std.sys.Fs, Walk } {
+    let rounds: u64 = 0
+    while b.fs.len() > 0 && rounds < 40 {
+        rounds += 1
+        let v = std.mem.replace(mut b.fs, Vec.new<atrium.app.Fx>())
+        // Leaving a folder comes last: whatever else was asked for still belongs to it.
+        for f in v { if f.name != "open" && f.name != "leave" { chore(mut d, mut b, f) } }
+        for f in v { if f.name == "open" || f.name == "leave" { chore(mut d, mut b, f) } }
+    }
+}
+
+fn chore(mut d: Disk, mut b: atrium.body.Body, f: atrium.app.Fx) needs { std.sys.Fs, Walk } {
+    let x = f.args.get_cloned(0) ?? ""
+    let y = f.args.get_cloned(1) ?? ""
+    let root = d.root.clone()
+    // Without an open folder there is no place for any of these; "/name" would be the top of the drive.
+    if root.is_empty() { match f.name { "write" | "mkdir" | "move" | "trash" | "revive" | "spleen" | "empty" | "copyfile" | "config" | "bank" | "bankread" | "film" | "outside" | "show" | "clipfile" | "hand-make" | "hand-page" => return, _ => () } }
+    match f.name {
+        "write" => {
+            bank(d, mut b, x)
+            let dir = atrium.txt.dir(x)
+            if !dir.is_empty() { mkdirs("$root/$dir") }
+            // Files that came with Windows line ends keep them.
+            let bad = put("$root/$x", if returns("$root/$x") { y.replace("\n", "\r\n") } else { y })
+            if bad.is_empty() {
+                let s = stamp("$root/$x")
+                atrium.body.tell(mut b, "wrote", [x.clone(), "${s.0}"])
+                if atrium.index.find(b.app.ix, x) is .Some(i) { b.app.ix.files[i].size = s.1 }
+            } else { atrium.body.tell(mut b, "unwrote", [x, bad]) }
+        },
+        "mkdir" => mkdirs("$root/$x"),
+        "move" => {
+            let to = atrium.txt.dir(y)
+            if !to.is_empty() { mkdirs("$root/$to") }
+            let bad = try { std.sys.Fs.rename("$root/$x", "$root/$y")?; "" } catch { std.sys.IoError { kind, .. } => why(kind) }
+            if !bad.is_empty() { atrium.body.tell(mut b, "say", ["Couldn't move ${atrium.txt.base(x)}. $bad", "bad"]); look(mut d, mut b) }
+        },
+        "trash" => if y == "system" { b.asks.push(f.clone()) } else {
+            let to = free("$root/.trash/$x")
+            mkdirs(atrium.txt.dir(to))
+            let bad = try { std.sys.Fs.rename("$root/$x", to)?; "" } catch { std.sys.IoError { kind, .. } => why(kind) }
+            if !bad.is_empty() && (std.sys.Fs.exists("$root/$x") ?? false) { atrium.body.tell(mut b, "say", ["Couldn't delete ${atrium.txt.base(x)}. $bad", "bad"]); look(mut d, mut b) }
+        },
+        "revive" => {
+            let from = "$root/.trash/$x"
+            let to = free("$root/$x")
+            mkdirs(atrium.txt.dir(to))
+            let bad = try { std.sys.Fs.rename(from, to)?; "" } catch { std.sys.IoError { kind, .. } => why(kind) }
+            if bad.is_empty() { look(mut d, mut b); atrium.body.tell(mut b, "say", ["${atrium.txt.base(x)} is back.", ""]) } else { atrium.body.tell(mut b, "say", ["Couldn't bring ${atrium.txt.base(x)} back. $bad", "bad"]) }
+            atrium.body.tell(mut b, "trash", spleen(d))
+        },
+        "spleen" => atrium.body.tell(mut b, "trash", spleen(d)),
+        "empty" => { let _ = std.sys.Fs.remove_tree("$root/.trash") catch { std.sys.IoError { .. } => return } },
+        "copyfile" => { let _ = std.sys.Fs.copy_file("$root/$x", "$root/$y") catch { std.sys.IoError { .. } => return }; look(mut d, mut b) },
+        "config" => { mkdirs("$root/.atrium"); let _ = put("$root/.atrium/$x.json", y) },
+        "prefs" => { let _ = put("${d.base}/prefs.json", x) },
+        "hotkeys" => { let _ = put("${d.base}/keys.json", x) },
+        "forget" => { d.recents.retain { r => r.0 != x }; let _ = put("${d.base}/recents.json", recents_json(d)) },
+        "open" => open(mut d, mut b, x),
+        "leave" => {
+            if !finish(mut d, mut b) { return }
+            d.root = ""
+            d.load = .None
+            clear(mut b)
+            atrium.body.tell(mut b, "left", [])
+        },
+        "bank" => {
+            let v: Vec<str> = [x.clone()]
+            for s in stamps(vault_of(d, x)) { v.push(s.0.clone()); v.push("${s.1}") }
+            atrium.body.tell(mut b, "bank", move v)
+        },
+        "bankread" => { let t = text("${vault_of(d, x)}/$y.txt"); atrium.body.tell(mut b, "bankread", [y, t]) },
+        "show-file" => {
+            let why_: str = ""
+            let n = size_of("$root/$x")
+            if n > lens.HOLD { atrium.body.show_in(mut b, [], "$root/$x", n, "") } else {
+                let d8: Vec<u8> = std.sys.Fs.read("$root/$x") catch { std.sys.IoError { kind, .. } => { why_ = "Couldn't read ${atrium.txt.base(x)}. ${why(kind)}"; Vec.new<u8>() } }
+                atrium.body.show_in(mut b, d8, "", 0, why_)
+            }
+        },
+        "film" => {
+            let id = std.num.parse_u64(x) ?? 0
+            let why_: str = ""
+            let n = size_of("$root/$y")
+            // A large file stays on disk, and is read a page at a time.
+            if n > lens.HOLD { atrium.body.film_in(mut b, id, [], "$root/$y", n, "") } else {
+                let d8: Vec<u8> = std.sys.Fs.read("$root/$y") catch { std.sys.IoError { kind, .. } => { why_ = "Couldn't read ${atrium.txt.base(y)}. ${why(kind)}"; Vec.new<u8>() } }
+                atrium.body.film_in(mut b, id, d8, "", 0, why_)
+            }
+        },
+        "flushed" => (),
+        "chat-save" => { mkdirs("${d.base}/chats"); let _ = put("${d.base}/chats/$x.json", y) },
+        "chat-load" => atrium.ai.loaded(mut b, x, text("${d.base}/chats/$x.json")),
+        "chat-drop" => drop_talk("${d.base}/chats", x, b.app.now),
+        "clipfile" => b.asks.push(atrium.app.Fx { name: "clipfile", args: ["$root/$x"] }),
+        "hand-list" => { let v: Vec<str> = []; for p in papers(d, x) { v.push(p.0.clone()); v.push(p.1.clone()) }; atrium.body.tell(mut b, "papers", move v) },
+        "hand-show" => { let p = paper_home(d, x); mkdirs(p); b.asks.push(atrium.app.Fx { name: "show", args: [p] }) },
+        "hand-drop" => {
+            // Taken away, not destroyed: it can be fetched back from the bin of its folder.
+            let home = paper_home(d, y)
+            let from = "$home/$x"
+            if !x.contains("/") && !x.contains("\\") && (std.sys.Fs.exists(from) ?? false) {
+                let to = free(if y.is_empty() { "$home/.trash/$x" } else { "$root/.trash/$y/$x" })
+                mkdirs(atrium.txt.dir(to))
+                let bad = try { std.sys.Fs.rename(from, to)?; "" } catch { std.sys.IoError { kind, .. } => why(kind) }
+                if !bad.is_empty() { atrium.body.tell(mut b, "say", ["Couldn't delete $x. $bad", "bad"]) } else { look(mut d, mut b) }
+            }
+            let v: Vec<str> = []
+            for p in papers(d, y) { v.push(p.0.clone()); v.push(p.1.clone()) }
+            atrium.body.tell(mut b, "papers", move v)
+        },
+        "hand-make" => {
+            let z = f.args.get_cloned(2) ?? ""
+            let then = f.args.get_cloned(3) ?? ""
+            let sheet = paper(d, y, z)
+            let dir = atrium.txt.dir(x)
+            if !dir.is_empty() { mkdirs("$root/$dir") }
+            let bad = try { std.sys.Fs.write_atomic("$root/$x", sheet)?; "" } catch { std.sys.IoError { kind, .. } => why(kind) }
+            if !bad.is_empty() { atrium.body.tell(mut b, "say", ["Couldn't make ${atrium.txt.base(x)}. $bad", "bad"]); return }
+            look(mut d, mut b)
+            atrium.body.tell(mut b, "handmade", [x, then])
+        },
+        "hand-page" => {
+            let z = f.args.get_cloned(2) ?? ""
+            let why_: str = ""
+            let old: Vec<u8> = std.sys.Fs.read("$root/$x") catch { std.sys.IoError { kind, .. } => { why_ = why(kind); Vec.new<u8>() } }
+            if !why_.is_empty() { atrium.body.tell(mut b, "say", ["Couldn't read ${atrium.txt.base(x)}. $why_", "bad"]); return }
+            let g = lens.add_page(move old, paper(d, y, z))
+            if !g.why.is_empty() { atrium.body.tell(mut b, "say", [g.why, "bad"]); return }
+            let bad = try { std.sys.Fs.write_atomic("$root/$x", g.data)?; "" } catch { std.sys.IoError { kind, .. } => why(kind) }
+            if !bad.is_empty() { atrium.body.tell(mut b, "say", ["Couldn't add the page to ${atrium.txt.base(x)}. $bad If it is open in another program, close it there and try again.", "bad"]); return }
+            look(mut d, mut b)
+            b.g.forget_sheets(x)
+            atrium.body.film_end(mut b, x)
+            atrium.body.tell(mut b, "say", ["One more page at the end of ${atrium.txt.base(x)}.", ""])
+        },
+        "outside" => b.asks.push(atrium.app.Fx { name: "outside", args: ["$root/$x"] }),
+        "show" => b.asks.push(atrium.app.Fx { name: "show", args: [if x.is_empty() { root } else { "$root/$x" }] }),
+        _ => b.asks.push(f.clone()),
+    }
+}
+
+/// Starts a corpus in a new folder and fills it from the sample.
+pub fn sample(mut d: Disk, mut b: atrium.body.Body, path: str) needs { std.sys.Fs, Walk } {
+    let root = slashes(path)
+    if !(std.sys.Fs.exists("$root/Start here.md") ?? false) {
+        for f in atrium.sample.files() {
+            let p = "$root/${f.0}"
+            mkdirs(atrium.txt.dir(p))
+            let _ = put(p, f.1)
+        }
+    }
+    open(mut d, mut b, root)
+}
+
+// ── Pictures ────────────────────────────────────────────────────────────────────────────────
+
+/// Loads the pictures the last frames asked for, one a call. True when it did something.
+pub fn picture(mut d: Disk, mut b: atrium.body.Body) -> bool needs { std.sys.Fs } {
+    // What scrolled away before its turn came is not wanted any more.
+    let frame = b.u.frame
+    b.g.want.retain { q => q.seen + 1 >= frame }
+    let i = b.g.want.find_index { w => b.app.now - w.at >= 80.0 }
+    let .Some(k) = i else { return false }
+    let w = b.g.want[k].clone()
+    b.g.want.retain { q => !(q.src == w.src && q.w == w.w && q.h == w.h) }
+    b.dirty = true
+    if w.src.starts_with("pdf:") { sheet_of(d, mut b, w); return true }
+    let path = if w.src.starts_with("corpus://body/") { atrium.txt.unpercent(w.src[14..w.src.len()].clone()) } else { w.src.clone() }
+    let bytes = std.sys.Fs.read(if w.src.starts_with("talk:") { "${d.base}/chats/pics/${w.src[5..w.src.len()]}" } else { "${d.root}/$path" }) catch { std.sys.IoError { .. } => { b.g.bad.insert(w.src.clone(), true); return true } }
+    let key = atrium.leaf.key_at(w.src, w.w, w.h)
+    let frame2 = b.u.frame
+    if bytes.len() > 6 && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' {
+        if b.g.thread(w.src, bytes, b.app.now) is .Some(n) {
+            b.g.sizes.insert(w.src.clone(), (n.0.to_f32(), n.1.to_f32()))
+            if b.g.still(w.src, w.w, w.h) is .Some(px) { b.g.hang(key, w.src, w.w, w.h, px.clone(), frame2) }
+            return true
+        }
+    }
+    if atrium.pic.load(bytes, w.w, w.h) is .Some(p) {
+        b.g.sizes.insert(w.src.clone(), p.nat)
+        b.g.hang(key, w.src, p.w, p.h, p.px.clone(), frame2)
+    } else { b.g.bad.insert(w.src.clone(), true) }
+    true
+}
+
+/// Asked of the opened file, because a link in its place has a size of its own.
+fn size_of(path: str) -> u64 needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return 0 }
+    let n = std.sys.Fs.size(fd) ?? 0
+    std.sys.Fs.close_quiet(move fd)
+    n
+}
+
+/// A page of a PDF that stands in a note: `pdf:3:Lectures/Heart.pdf`.
+fn sheet_of(d: Disk, mut b: atrium.body.Body, w: atrium.leaf.Want) needs { std.sys.Fs } {
+    let c = std.text.find_from(w.src, ":", 4) ?? w.src.len()
+    if c >= w.src.len() { b.g.bad.insert(w.src.clone(), true); return }
+    let page = std.num.max(std.num.parse_u64(w.src[4..c].clone()) ?? 1, 1)
+    let path = w.src[c + 1..w.src.len()].clone()
+    let n = size_of("${d.root}/$path")
+    let data: Vec<u8> = if n > lens.HOLD { [] } else { std.sys.Fs.read("${d.root}/$path") catch { std.sys.IoError { .. } => { b.g.bad.insert(w.src.clone(), true); return } } }
+    let k = if n > lens.HOLD { lens.Book.at("${d.root}/$path", n) } else { lens.Book.open(move data) }
+    if k.count() == 0 || !k.why().is_empty() { b.g.bad.insert(w.src.clone(), true); return }
+    let q = std.num.min(page, k.count()) - 1
+    let (pw, ph) = k.size(q)
+    let was: (f32, f32) = b.g.sizes.get_cloned(w.src) ?? (595.0, 842.0)
+    let fresh = !b.g.sizes.contains(w.src)
+    b.g.sizes.insert(w.src.clone(), (pw.to_f32(), ph.to_f32()))
+    // Of another shape than was thought: the note is laid out again first, and asks once more.
+    if fresh && std.f32.abs(was.1 / was.0 - ph.to_f32() / std.f32.max(pw.to_f32(), 1.0)) > 0.004 { return }
+    let s = k.render(mut b.u.f, q, w.w.to_f64() / std.f64.max(pw, 1.0), vein.Box.new(0, 0, w.w.to_i64(), w.h.to_i64()))
+    let frame = b.u.frame
+    b.g.hang(atrium.leaf.key_at(w.src, w.w, w.h), w.src, s.w, s.h, s.px, frame)
+}
+
+// ── Paper for handwritten notes ─────────────────────────────────────────────────────────────
+
+/// Where templates are kept: a folder of the corpus, or one of the app's own.
+fn paper_home(d: Disk, stems: str) -> str { if stems.is_empty() { "${d.base}/paper" } else { "${d.root}/$stems" } }
+
+const PLUGIN: str = ".obsidian/plugins/handwritten-notes/templates"
+
+/// Every template there is: its name, and its folder when that isn't the usual one.
+fn papers(d: Disk, stems: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let home = paper_home(d, stems)
+    // The three that come with the app are laid out once. One that is deleted stays deleted.
+    if stems.is_empty() && !(std.sys.Fs.exists(home) ?? false) {
+        mkdirs(home)
+        for n in atrium.app.PAPERS { let _ = std.sys.Fs.write_atomic("$home/$n", lens.paper(atrium.txt.stem(n))) catch { std.sys.IoError { .. } => break } }
+    }
+    let out: Vec<(str, str)> = [("blank.pdf", "")]
+    let more: Vec<(str, str)> = []
+    for q in [(home, ""), ("${d.root}/$PLUGIN", PLUGIN.clone())] {
+        if d.root.is_empty() && !q.1.is_empty() { continue }
+        let v: Vec<std.sys.DirEntry> = std.sys.Fs.list(q.0) ?? []
+        for e in v { if atrium.txt.ext(e.name) == "pdf" && e.name != "blank.pdf" && e.kind is .File && more.find_index({ x => x.0 == e.name }) is .None { more.push((e.name.clone(), if q.1.is_empty() { "" } else { "${q.1}/${e.name}" })) } }
+    }
+    more.sort_by { x, y => atrium.txt.natural(x.0, y.0) }
+    for p in more { out.push(p.clone()) }
+    out
+}
+
+/// A template by name; plain paper when it is gone.
+fn paper(d: Disk, name: str, stems: str) -> Vec<u8> needs { std.sys.Fs } {
+    if !name.contains("/") && !name.contains("\\") && !name.is_empty() {
+        for p in [paper_home(d, stems), "${d.root}/$PLUGIN"] { let v = std.sys.Fs.read("$p/$name") catch { std.sys.IoError { .. } => continue }; if v.len() > 0 { return v } }
+    }
+    lens.paper("blank")
+}
+
+// ── Files from outside ──────────────────────────────────────────────────────────────────────
+
+/// Copies a file into the corpus and links it: at the caret, under the pointer, or on the dish.
+pub fn bring(mut d: Disk, mut b: atrium.body.Body, path0: str, x: f32, y: f32) needs { std.sys.Fs, Walk } {
+    let path = slashes(path0)
+    if !(b.app.stage is .Ready) { let s = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return }; if s.kind is .Dir { open(mut d, mut b, path) }; return }
+    let s = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return }
+    if s.kind is .Dir { atrium.body.tell(mut b, "say", [atrium.app.say(b.app, "Drop files, not folders. To open a folder as a corpus, press Ctrl + O."), ""]); return }
+    let low = std.text.lower(path)
+    let mine = std.text.lower("${d.root}/")
+    if low.starts_with(mine) { link(mut b, path[mine.len()..path.len()].clone(), x, y); return }
+    // In a talk, pictures and texts go along with the question as they are; others are kept here
+    // first, so that their pages can be read.
+    if atrium.body.chat_open(b) && s.len < 20_000_000 && atrium.body.chat_likes(path) {
+        let data = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => { atrium.body.tell(mut b, "say", ["Couldn't read ${atrium.txt.base(path)}. ${why(kind)}", "bad"]); return } }
+        if atrium.body.chat_takes(mut b, atrium.txt.base(path), data) { return }
+    }
+    let e = atrium.txt.ext(path)
+    let dir = if e == "md" || e == "canvas" { "" } else { atrium.app.conf(b.app, "attach_dir") }
+    let to = atrium.index.free_path(b.app.ix, dir, atrium.txt.stem(path), if e.is_empty() { "" } else { ".$e" })
+    mkdirs("${d.root}/$dir")
+    let _ = std.sys.Fs.copy_file(path, "${d.root}/$to") catch { std.sys.IoError { kind, .. } => { atrium.body.tell(mut b, "say", ["Couldn't copy ${atrium.txt.base(path)} here. ${why(kind)}", "bad"]); return } }
+    look(mut d, mut b)
+    link(mut b, to, x, y)
+}
+
+/// Keeps bytes as a new attachment and links them at the caret.
+pub fn keep(mut d: Disk, mut b: atrium.body.Body, name: str, bytes: Vec<u8>) needs { std.sys.Fs, Walk } {
+    if !(b.app.stage is .Ready) { return }
+    let dir = atrium.app.conf(b.app, "attach_dir")
+    let to = atrium.index.free_path(b.app.ix, dir, atrium.txt.stem(name), ".${atrium.txt.ext(name)}")
+    mkdirs("${d.root}/$dir")
+    let _ = std.sys.Fs.write_atomic("${d.root}/$to", bytes) catch { std.sys.IoError { kind, .. } => { atrium.body.tell(mut b, "say", ["Couldn't save the picture. ${why(kind)}", "bad"]); return } }
+    look(mut d, mut b)
+    link(mut b, to, -1.0, -1.0)
+}
+
+/// Forgets a talk, and the pictures no other talk shows. Pictures nobody has needed for a day go too:
+/// they belonged to questions that were changed or taken away.
+fn drop_talk(dir: str, x: str, now: f64) needs { std.sys.Fs } {
+    let own = text("$dir/$x.json")
+    std.sys.Fs.remove("$dir/$x.json") catch { std.sys.IoError { .. } => () }
+    let all: Vec<std.sys.DirEntry> = std.sys.Fs.list("$dir/pics") ?? []
+    if all.len() == 0 { return }
+    let v = [p.name.clone() for p in all if p.kind is .File]
+    let rest: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    for f in rest { if v.len() > 0 && f.name.ends_with(".json") { let t = text("$dir/${f.name}"); v.retain { n => !t.contains(n) } } }
+    for n in v {
+        let old = false
+        if !own.contains(n) { let s = std.sys.Fs.stat("$dir/pics/$n") catch { std.sys.IoError { .. } => continue }; old = now - s.modified.ns.to_f64() / 1000000.0 > 86400000.0 } else { old = true }
+        if old { std.sys.Fs.remove("$dir/pics/$n") catch { std.sys.IoError { .. } => () } }
+    }
+}
+
+fn link(mut b: atrium.body.Body, p: str, x: f32, y: f32) needs { std.sys.Fs } {
+    if atrium.body.chat_pins(mut b, p) { return }
+    if x >= 0.0 && atrium.app.dish_here(b.app) is .Some(_) { atrium.body.dropped(mut b, p, x, y); return }
+    if atrium.body.ed_here(mut b) is .Some(i) {
+        if x >= 0.0 { atrium.body.dropped(mut b, p, x, y); return }
+        if atrium.index.find(b.app.ix, p) is .Some(f) { b.eds[i].insert("${if b.app.ix.files[f].media is .Note { "" } else { "!" }}[[${atrium.index.link_text(b.app.ix, f, b.eds[i].path)}]]", b.app.now); atrium.body.changed(mut b, i) }
+        return
+    }
+    if atrium.app.dish_here(b.app) is .Some(k) { let (cx, cy) = (b.app.boards[k].w / 2.0, b.app.boards[k].h / 2.0); atrium.body.tell(mut b, "board", ["drop", "$cx", "$cy", p.clone()]); return }
+    atrium.body.tell(mut b, "opened", [p.clone()])
+}
+
+test "text files of every kind read the same" {
+    assert plain([0xEF, 0xBB, 0xBF, 'a', '\r', '\n', 'b']) == "a\nb"
+    assert plain([0xFF, 0xFE, 'a', 0, '\r', 0, '\n', 0, 0x28, 0x06]) == "a\nب"
+    assert plain([0xFE, 0xFF, 0, 'a']) == "a" && plain([0x64, 0x0A]) == "d\n"
+}
+
+/// When a file was last written, in milliseconds.
+pub fn age_of(path: str) -> f64 needs { std.sys.Fs } { stamp(path).0 }

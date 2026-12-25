@@ -1,0 +1,223 @@
+/// XML as a list of nodes that point into its own text. Prefixes are left out of names: nothing here
+/// needs to tell apart two elements of the same name.
+namespace lens
+
+/// `a..b` the name, `p..q` the attributes as written, `t..u` the text in it. Node 0 is the document
+/// itself, and stands for "there is none" wherever a node is asked for.
+@derive(Copy)
+struct Node { a: u32, b: u32, p: u32, q: u32, t: u32, u: u32, kid: u32, next: u32 }
+
+pub struct Doc { name: str, src: Vec<u8>, nodes: Vec<Node>, rels: Vec<Rel>, used: u64 }
+
+pub struct Rel { id: str, kind: str, to: str, away: bool }
+
+fn bytes_of(s: str) -> Vec<u8> { [c for c in std.bytes.of_str(s)] }
+
+fn letter_of(b: u8) -> bool { !white(b) && b != '>' && b != '/' && b != '=' && b != '<' }
+
+fn Doc.read(name: str, move src0: Vec<u8>) -> Doc {
+    let src = src0
+    if src.len() > 2 && ((src[0] == 0xFF && src[1] == 0xFE) || (src[0] == 0xFE && src[1] == 0xFF)) { src = narrow(src) }
+    let nodes: Vec<Node> = [Node { a: 0, b: 0, p: 0, q: 0, t: 0, u: 0, kid: 0, next: 0 }]
+    let n = src.len()
+    // The elements still open, and the last child of each.
+    let open: Vec<(u32, u32)> = [(0, 0)]
+    let i: u64 = 0
+    while i < n {
+        if src[i] != '<' {
+            let e = i
+            while e < n && src[e] != '<' { e += 1 }
+            let k = open[open.len() - 1].0.to_u64()
+            if nodes[k].u == 0 && k > 0 { nodes[k].t = i.to_u32(); nodes[k].u = e.to_u32() }
+            i = e
+            continue
+        }
+        if i + 1 >= n { break }
+        let c = src[i + 1]
+        if c == '!' || c == '?' {
+            if starts(src, i, b"<!--") { i = (seek(src, i + 4, n, b"-->") ?? n) + 3; continue }
+            if starts(src, i, b"<![CDATA[") {
+                let e = seek(src, i + 9, n, b"]]>") ?? n
+                let k = open[open.len() - 1].0.to_u64()
+                nodes[k].t = (i + 9).to_u32()
+                nodes[k].u = e.to_u32()
+                i = e + 3
+                continue
+            }
+            while i < n && src[i] != '>' { i += 1 }
+            i += 1
+            continue
+        }
+        if c == '/' {
+            while i < n && src[i] != '>' { i += 1 }
+            i += 1
+            if open.len() > 1 { open.truncate(open.len() - 1) }
+            continue
+        }
+        let a = i + 1
+        let b = a
+        while b < n && letter_of(src[b]) { if src[b] == ':' { a = b + 1 }; b += 1 }
+        let e = b
+        let quote: u8 = 0
+        while e < n && (quote != 0 || src[e] != '>') { if quote != 0 { if src[e] == quote { quote = 0 } } else if src[e] == '"' || src[e] == '\'' { quote = src[e] }; e += 1 }
+        let shut = e > b && src[e - 1] == '/'
+        let k = nodes.len().to_u32()
+        if nodes.len() > 6_000_000 { break }
+        nodes.push(Node { a: a.to_u32(), b: b.to_u32(), p: b.to_u32(), q: (if shut { e - 1 } else { e }).to_u32(), t: 0, u: 0, kid: 0, next: 0 })
+        let o = open.len() - 1
+        if open[o].1 == 0 { nodes[open[o].0.to_u64()].kid = k } else { nodes[open[o].1.to_u64()].next = k }
+        open[o].1 = k
+        if !shut { if open.len() < 400 { open.push((k, 0)) } }
+        i = e + 1
+    }
+    Doc { name: name.clone(), src, nodes, rels: [], used: 0 }
+}
+
+/// UTF-16 to UTF-8.
+fn narrow(d: Vec<u8>) -> Vec<u8> {
+    let o = std.bytes.Bytes.new()
+    let little = d[0] == 0xFF
+    let i: u64 = 2
+    let hi: u32 = 0
+    while i + 1 < d.len() {
+        let c = if little { d[i].to_u32() + d[i + 1].to_u32() * 256 } else { d[i].to_u32() * 256 + d[i + 1].to_u32() }
+        i += 2
+        if c >= 0xD800 && c < 0xDC00 { hi = c; continue }
+        if c >= 0xDC00 && c < 0xE000 { if hi > 0 { let _ = o.push_scalar(0x10000 + ((hi - 0xD800) << 10) + (c - 0xDC00)) }; hi = 0; continue }
+        let _ = o.push_scalar(c)
+    }
+    o.view_of().to_vec()
+}
+
+fn Doc.is(d: Doc, n: u64, name: str) -> bool {
+    let x = d.nodes[n]
+    let w: [u8] = name
+    (x.b - x.a).to_u64() == w.len() && starts(d.src, x.a.to_u64(), w)
+}
+
+fn Doc.tag(d: Doc, n: u64) -> str { let x = d.nodes[n]; text(d.src.view_of()[x.a.to_u64()..x.b.to_u64()]) }
+
+/// The first child of that name, 0 when there is none.
+fn Doc.kid(d: Doc, n: u64, name: str) -> u64 {
+    let k = d.nodes[n].kid.to_u64()
+    while k > 0 { if d.is(k, name) { return k }; k = d.nodes[k].next.to_u64() }
+    0
+}
+
+/// The same several levels down: `a/b/c`.
+fn Doc.sub(d: Doc, n: u64, way: str) -> u64 {
+    let k = n
+    for w in way.split("/") { k = d.kid(k, w); if k == 0 { return 0 } }
+    k
+}
+
+/// Its children. Where a newer and an older version of the same thing are offered, the older is
+/// taken, which every reader is expected to know.
+fn Doc.kids(d: Doc, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let k = d.nodes[n].kid.to_u64()
+    while k > 0 {
+        if d.is(k, "AlternateContent") {
+            let q = d.kid(k, "Fallback")
+            if d.nodes[q].kid == 0 || q == 0 { q = d.kid(k, "Choice") }
+            if q > 0 { for x in d.kids(q) { out.push(x) } }
+        } else { out.push(k) }
+        k = d.nodes[k].next.to_u64()
+    }
+    out
+}
+
+/// Where the value of an attribute is written, with its name as it is spelt after any prefix. `tied`
+/// asks for one that has a prefix, as `r:id` has.
+fn Doc.spot(d: Doc, n: u64, name: str, tied: bool) -> (u64, u64) {
+    let (p, q) = (d.nodes[n].p.to_u64(), d.nodes[n].q.to_u64())
+    let w: [u8] = name
+    let i = p
+    while i < q {
+        while i < q && white(d.src[i]) { i += 1 }
+        let a = i
+        let colon = false
+        while i < q && letter_of(d.src[i]) { if d.src[i] == ':' { a = i + 1; colon = true }; i += 1 }
+        let b = i
+        while i < q && d.src[i] != '"' && d.src[i] != '\'' { i += 1 }
+        if i >= q { break }
+        let k = d.src[i]
+        let v = i + 1
+        i = v
+        while i < q && d.src[i] != k { i += 1 }
+        if b - a == w.len() && colon == tied && starts(d.src, a, w) { return (v, i) }
+        i += 1
+    }
+    (0, 0)
+}
+
+fn Doc.has(d: Doc, n: u64, name: str) -> bool { d.spot(n, name, false).0 > 0 }
+
+fn Doc.attr(d: Doc, n: u64, name: str) -> str { let (a, b) = d.spot(n, name, false); if a == 0 { "" } else { plain_xml(d.src.view_of()[a..b]) } }
+
+/// The same for a name with a prefix.
+fn Doc.tied(d: Doc, n: u64, name: str) -> str { let (a, b) = d.spot(n, name, true); if a == 0 { "" } else { plain_xml(d.src.view_of()[a..b]) } }
+
+/// The first letter of an element's prefix, 0 when it has none.
+fn Doc.prefix(d: Doc, n: u64) -> u8 { let a = d.nodes[n].a.to_u64(); if a < 2 || d.src[a - 1] != ':' { return 0 }; let i = a - 1; while i > 0 && letter_of(d.src[i - 1]) { i -= 1 }; d.src[i] }
+
+/// The target of a relation, named in an attribute such as `r:embed`.
+fn Doc.tie(d: Doc, n: u64, name: str) -> Option<u64> {
+    let (a, b) = d.spot(n, name, true)
+    if a == 0 { return .None }
+    for i in 0..d.rels.len() { let w: [u8] = d.rels[i].id; if w.len() == b - a && starts(d.src, a, w) { return .Some(i) } }
+    .None
+}
+
+fn Doc.num(d: Doc, n: u64, name: str, or: f64) -> f64 {
+    let (a, b) = d.spot(n, name, false)
+    if a == 0 { return or }
+    // Newer files may write 45% for 45000.
+    let e = b
+    let k: f64 = 1.0
+    if e > a && d.src[e - 1] == '%' { e -= 1; k = 1000.0 }
+    let v = std.num.parse_f64(text(d.src.view_of()[a..e])) ?? return or
+    if v == v && std.f64.abs(v) < 1.0e15 { v * k } else { or }
+}
+
+fn Doc.yes(d: Doc, n: u64, name: str, or: bool) -> bool {
+    let (a, b) = d.spot(n, name, false)
+    if a == 0 || a == b { return or }
+    d.src[a] == '1' || d.src[a] == 't' || (d.src[a] == 'o' && b - a == 2)
+}
+
+fn Doc.text(d: Doc, n: u64) -> str { let x = d.nodes[n]; if x.u <= x.t { "" } else { plain_xml(d.src.view_of()[x.t.to_u64()..x.u.to_u64()]) } }
+
+/// `&amp;` and its like as the characters they stand for.
+fn plain_xml(s: [u8]) -> str {
+    let any = false
+    for i in 0..s.len() { if s[i] == '&' { any = true; break } }
+    if !any { return text(s) }
+    let o = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] != '&' { o.push_byte(s[i]); i += 1; continue }
+        let e = i + 1
+        while e < s.len() && e - i < 12 && s[e] != ';' { e += 1 }
+        if e >= s.len() || s[e] != ';' { o.push_byte(s[i]); i += 1; continue }
+        let w = s[i + 1..e]
+        if w.len() > 1 && w[0] == '#' {
+            let c: u32 = 0
+            if w[1] == 'x' || w[1] == 'X' { c = from_hex(w[2..w.len()]) } else { for k in 1..w.len() { if digit(w[k]) { c = std.num.min(c * 10 + (w[k] - '0').to_u32(), 0x10FFFF) } } }
+            let _ = o.push_scalar(c)
+        } else { match text(w) { "amp" => o.push_byte('&'), "lt" => o.push_byte('<'), "gt" => o.push_byte('>'), "quot" => o.push_byte('"'), "apos" => o.push_byte('\''), _ => { for k in i..e + 1 { o.push_byte(s[k]) } } } }
+        i = e + 1
+    }
+    text(o.view_of())
+}
+
+test "xml as nodes" {
+    let d = Doc.read("x", b"<?xml version='1.0'?><!-- a --><p:a x=\"1\" r:id='rId2'><b/><c y='a &lt; &#65;'>one &amp; two</c><mc:AlternateContent><mc:Choice><z/></mc:Choice><mc:Fallback><w v='45%'/><w/></mc:Fallback></mc:AlternateContent></p:a>".to_vec())
+    let a = d.kid(0, "a")
+    assert a > 0 && d.num(a, "x", 0.0) == 1.0 && d.attr(a, "id") == "" && d.spot(a, "id", true).0 > 0
+    let c = d.kid(a, "c")
+    assert d.text(c) == "one & two" && d.attr(c, "y") == "a < A" && d.kid(a, "z") == 0
+    let k = d.kids(a)
+    assert k.len() == 4 && d.is(k[2], "w") && d.num(k[2], "v", 0.0) == 45000.0
+    assert d.sub(0, "a/c") == c && d.sub(0, "a/q/c") == 0
+}

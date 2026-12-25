@@ -1,0 +1,483 @@
+/// Making PDFs: pages of real text, lines and pictures, written from nothing. Every letter that is
+/// used is taken out of its font and carried along, with the character it stands for, so that the
+/// words can be searched, copied and read aloud.
+namespace atrium.press
+
+/// A font as far as it is used: its slot, the glyphs taken from it in the order of their new
+/// numbers, and what each of them says.
+struct Cut { face: u8, gids: Vec<u64>, to: Map<u64, u64>, says: Vec<str> }
+
+/// A picture ready to go into a file. `kind`: 1 a grey JPEG, 3 a JPEG in colours, 4 one in four inks,
+/// and 0 for bare pixels, three bytes each.
+pub struct Plate { w: u64, h: u64, kind: u8, data: Vec<u8> }
+
+struct Hop { page: u64, x: f32, y: f32, w: f32, h: f32, to: str }
+struct Mark { title: str, level: u64, page: u64, y: f32, key: str }
+
+/// A PDF that is being made. Places are counted in points from the top left of a page.
+pub struct Press {
+    w: f32
+    h: f32
+    pages: Vec<str>
+    cur: str
+    /// Colour, line colour and see-through as they stand on this page.
+    fill: u32
+    pen: u32
+    mist: u32
+    fades: Vec<u32>
+    cuts: Vec<Cut>
+    plates: Vec<Plate>
+    hops: Vec<Hop>
+    marks: Vec<Mark>
+}
+
+pub fn Press.new(w: f32, h: f32) -> Press { Press { w, h, pages: [], cur: "", fill: 1, pen: 1, mist: 255, fades: [], cuts: [], plates: [], hops: [], marks: [] } }
+
+/// Number of the page that is being drawn, from 0.
+pub fn Press.at(p: Press) -> u64 { p.pages.len() }
+
+pub fn Press.turn(mut p: Press) {
+    let c = std.mem.replace(mut p.cur, "")
+    p.pages.push(c)
+    p.fill = 1
+    p.pen = 1
+    p.mist = 255
+}
+
+fn n(v: f32) -> str {
+    let s = std.text.fmt_f64_fixed(if v == v { v.to_f64() } else { 0.0 }, 2)
+    let e = s.len()
+    let t: [u8] = s
+    while e > 1 && t[e - 1] == '0' { e -= 1 }
+    if t[e - 1] == '.' { e -= 1 }
+    let o = s[0..e].clone()
+    if o == "-0" { "0" } else { o }
+}
+
+fn part(c: u32, by: u32) -> str { n(((c >> by) & 255).to_f32() / 255.0) }
+
+fn Press.mist_to(mut p: Press, a: u32) {
+    if p.mist == a { return }
+    p.mist = a
+    if !p.fades.contains(a) { p.fades.push(a) }
+    p.cur.push("/A$a gs\n")
+}
+
+/// Colour of what is filled, with how much shines through it.
+fn Press.ink(mut p: Press, c: u32) {
+    p.mist_to(c >> 24)
+    if p.fill == c | 0xFF000000 { return }
+    p.fill = c | 0xFF000000
+    p.cur.push("${part(c, 16)} ${part(c, 8)} ${part(c, 0)} rg\n")
+}
+
+fn Press.nib(mut p: Press, c: u32, w: f32, dash: f32) {
+    p.mist_to(c >> 24)
+    if p.pen != c | 0xFF000000 { p.pen = c | 0xFF000000; p.cur.push("${part(c, 16)} ${part(c, 8)} ${part(c, 0)} RG\n") }
+    p.cur.push("${n(w)} w ${if dash > 0.0 { "[${n(dash)}] 0 d" } else { "[] 0 d" }}\n")
+}
+
+// ── Shapes ──────────────────────────────────────────────────────────────────────────────────
+
+pub fn Press.rect(mut p: Press, x: f32, y: f32, w: f32, h: f32, c: u32) {
+    p.ink(c)
+    p.cur.push("${n(x)} ${n(p.h - y - h)} ${n(w)} ${n(h)} re f\n")
+}
+
+/// Outline of a box with round corners.
+fn Press.pillow(mut p: Press, x: f32, y: f32, w: f32, h: f32, r0: f32) {
+    let r = std.f32.min(r0, std.f32.min(w, h) / 2.0)
+    let k = r * 0.44771526
+    let (l, b, t, e) = (x, p.h - y - h, p.h - y, x + w)
+    p.cur.push("${n(l + r)} ${n(b)} m ${n(e - r)} ${n(b)} l ${n(e - k)} ${n(b)} ${n(e)} ${n(b + k)} ${n(e)} ${n(b + r)} c ${n(e)} ${n(t - r)} l ${n(e)} ${n(t - k)} ${n(e - k)} ${n(t)} ${n(e - r)} ${n(t)} c ${n(l + r)} ${n(t)} l ${n(l + k)} ${n(t)} ${n(l)} ${n(t - k)} ${n(l)} ${n(t - r)} c ${n(l)} ${n(b + r)} l ${n(l)} ${n(b + k)} ${n(l + k)} ${n(b)} ${n(l + r)} ${n(b)} c h ")
+}
+
+pub fn Press.round(mut p: Press, x: f32, y: f32, w: f32, h: f32, r: f32, c: u32) { p.ink(c); p.pillow(x, y, w, h, r); p.cur.push("f\n") }
+pub fn Press.ring(mut p: Press, x: f32, y: f32, w: f32, h: f32, r: f32, thick: f32, c: u32) { p.nib(c, thick, 0.0); p.pillow(x, y, w, h, r); p.cur.push("S\n") }
+pub fn Press.dot(mut p: Press, x: f32, y: f32, r: f32, c: u32) { p.round(x - r, y - r, 2.0 * r, 2.0 * r, r, c) }
+
+/// A line through points; `dash` 0 for an unbroken one.
+pub fn Press.line(mut p: Press, v: Vec<(f32, f32)>, width: f32, dash: f32, c: u32) {
+    p.nib(c, width, dash)
+    p.track(v)
+    p.cur.push("S\n")
+}
+
+pub fn Press.shape(mut p: Press, v: Vec<(f32, f32)>, c: u32) { p.ink(c); p.track(v); p.cur.push("h f\n") }
+
+fn Press.track(mut p: Press, v: Vec<(f32, f32)>) { for i in 0..v.len() { p.cur.push("${n(v[i].0)} ${n(p.h - v[i].1)} ${if i == 0 { "m" } else { "l" }} ") } }
+
+pub fn Press.plate(mut p: Press, move v: Plate) -> u64 { p.plates.push(move v); p.plates.len() - 1 }
+
+pub fn Press.show(mut p: Press, i: u64, x: f32, y: f32, w: f32, h: f32) {
+    p.mist_to(255)
+    p.cur.push("q ${n(w)} 0 0 ${n(h)} ${n(x)} ${n(p.h - y - h)} cm /P$i Do Q\n")
+}
+
+/// Something to click: an address on the web, or `#` with the key of a mark.
+pub fn Press.hop(mut p: Press, x: f32, y: f32, w: f32, h: f32, to: str) { let page = p.at(); p.hops.push(Hop { page, x, y, w, h, to: to.clone() }) }
+
+/// A place that can be jumped to and stands in the contents beside the document.
+pub fn Press.mark(mut p: Press, title: str, level: u64, y: f32, key: str) { let page = p.at(); p.marks.push(Mark { title: title.clone(), level, page, y, key: key.clone() }) }
+
+// ── Letters ─────────────────────────────────────────────────────────────────────────────────
+
+/// The new number of a glyph.
+fn Press.take(mut p: Press, face: u8, gid: u64, say: str) -> u64 {
+    let i = p.cuts.find_index({ c => c.face == face }) ?? p.cuts.len()
+    // Number 0 is the sign for a letter that is missing.
+    if i == p.cuts.len() { p.cuts.push(Cut { face, gids: [0u64], to: Map.new(), says: [""] }) }
+    if p.cuts[i].to.lookup(gid) is .Some(k) { if p.cuts[i].says[k].is_empty() && !say.is_empty() { p.cuts[i].says[k] = say.clone() }; return k }
+    let k = p.cuts[i].gids.len()
+    p.cuts[i].gids.push(gid)
+    p.cuts[i].says.push(say.clone())
+    p.cuts[i].to.insert(gid, k)
+    k
+}
+
+fn four(v: u64) -> str { let s = ""; for by in [12u64, 8, 4, 0] { s.push_byte(b"0123456789ABCDEF"[(v >> by) & 15]) }; s }
+
+/// One glyph where it belongs: across, and up from the line.
+struct Spot { face: u8, gid: u64, x: f32, up: f32, say: str, c: u32, size: f32 }
+
+/// Width of a glyph in thousandths, as the file will say it.
+fn wide(f: vein.Fonts, face: u8, gid: u64) -> f32 { if f.faces[face.to_u64()] is .Some(x) { std.f32.floor(x.advance(gid) * 1000.0 / x.upem + 0.5) } else { 0.0 } }
+
+fn Press.write(mut p: Press, f: vein.Fonts, v: Vec<Spot>, base: f32, glow: u32) {
+    let i: u64 = 0
+    while i < v.len() {
+        // Coloured signs are made of layers, each in its own colour.
+        if f.faces[v[i].face.to_u64()] is .Some(x) {
+            let l = x.layers(v[i].gid)
+            if l.len() > 0 {
+                for k in 0..l.len() {
+                    p.ink(if l[k].1 == 0 { v[i].c } else { l[k].1 })
+                    let g = p.take(v[i].face, l[k].0, if k == 0 { v[i].say } else { "" })
+                    p.cur.push("BT /F${v[i].face} ${n(v[i].size)} Tf 1 0 0 1 ${n(v[i].x)} ${n(p.h - base + v[i].up)} Tm <${four(g)}> Tj ET\n")
+                }
+                i += 1
+                continue
+            }
+        }
+        let j = i + 1
+        while j < v.len() && v[j].face == v[i].face && v[j].c == v[i].c && v[j].size == v[i].size && v[j].up == v[i].up { j += 1 }
+        // One stretch of letters, with the gaps where they aren't as wide as the font has them.
+        let pen = v[i].x
+        let body = "<"
+        for k in i..j {
+            let off = (pen - v[k].x) * 1000.0 / v[i].size
+            if std.f32.abs(off) > 4.0 { body.push("> ${n(off)} <"); pen = v[k].x }
+            body.push(four(p.take(v[k].face, v[k].gid, v[k].say)))
+            pen += wide(f, v[k].face, v[k].gid) * v[i].size / 1000.0
+        }
+        body.push(">")
+        let line = "BT /F${v[i].face} ${n(v[i].size)} Tf 1 0 0 1 ${n(v[i].x)} ${n(p.h - base + v[i].up)} Tm"
+        if glow != 0 {
+            // Letters and their light in one go, so that a reader finds the words once.
+            let c = v[i].c | 0xFF000000
+            p.mist_to(256 + (glow >> 24))
+            if p.fill != c { p.fill = c; p.cur.push("${part(c, 16)} ${part(c, 8)} ${part(c, 0)} rg\n") }
+            if p.pen != c { p.pen = c; p.cur.push("${part(c, 16)} ${part(c, 8)} ${part(c, 0)} RG\n") }
+            p.cur.push("2 w 1 j [] 0 d $line 2 Tr [$body] TJ 0 Tr ET\n")
+        } else {
+            p.ink(v[i].c)
+            p.cur.push("$line [$body] TJ ET\n")
+        }
+        i = j
+    }
+}
+
+/// Draws the lines `a` to `z` of a paragraph that was laid out from `s`, line `a` at `y`.
+pub fn Press.lines(mut p: Press, f: vein.Fonts, s: str, t: vein.Laid, a: u64, z: u64, x: f32, y: f32, glow: u32) {
+    if a >= t.lines.len() { return }
+    let off = y - t.lines[a].y
+    for l in a..std.num.min(z, t.lines.len()) {
+        let k = t.lines[l]
+        let base = off + k.y + k.base
+        // From left to right as they stand on the page.
+        let order: Vec<u64> = [i for i in k.p0..k.p1 if t.spans[t.pieces[i].span].obj < 0]
+        order.sort_by { q, r => if t.pieces[q].x < t.pieces[r].x { std.Ordering.Less } else if t.pieces[q].x > t.pieces[r].x { std.Ordering.Greater } else { std.Ordering.Equal } }
+        for i in order {
+            let q = t.pieces[i]
+            let st = t.spans[q.span].sty
+            if st.back >> 24 != 0 { p.round(x + q.x - 1.0, base - st.size * 1.0, q.w + 2.0, st.size * 1.32, 2.5, st.back) }
+        }
+        let v: Vec<Spot> = []
+        for i in order {
+            let q = t.pieces[i]
+            let st = t.spans[q.span].sty
+            // Where the characters of each glyph end: at the next one that another glyph begins with.
+            let ends: Vec<u64> = [t.ink[g].at.to_u64() for g in q.ink0..q.ink1]
+            ends.push(q.to)
+            ends.sort()
+            let run: Vec<Spot> = []
+            for g in q.ink0..q.ink1 {
+                let e = t.ink[g]
+                let from = e.at.to_u64()
+                let to = q.to
+                for m in ends { if m > from { to = m; break } }
+                // Of several glyphs for one character the first says it.
+                let again = g > q.ink0 && t.ink[g - 1].at == e.at
+                run.push(Spot { face: e.face, gid: e.gid.to_u64(), x: x + e.x, up: -e.y, say: if again || from >= to { "" } else { s[from..to].clone() }, c: st.color, size: st.size })
+            }
+            if q.level % 2 == 1 { run.reverse() }
+            for w in run { v.push(w.clone()) }
+        }
+        p.write(f, v, base, glow)
+        for i in order {
+            let q = t.pieces[i]
+            let st = t.spans[q.span].sty
+            let thick = st.size * 0.055
+            if st.line & vein.UNDER != 0 { p.rect(x + q.x, base + st.size * 0.13, q.w, thick, st.color) }
+            if st.line & vein.STRIKE != 0 { p.rect(x + q.x, base - st.size * 0.28, q.w, thick, st.color) }
+        }
+    }
+}
+
+pub fn Press.text(mut p: Press, f: vein.Fonts, s: str, t: vein.Laid, x: f32, y: f32) { p.lines(f, s, t, 0, t.lines.len(), x, y, 0) }
+
+/// A formula, its baseline at `x, y`. `says` knows the character behind a glyph.
+pub fn Press.formula(mut p: Press, f: vein.Fonts, m: vein.Formula, x: f32, y: f32, c: u32, says: Map<u64, str>) {
+    let v: Vec<Spot> = []
+    for g in m.ink { v.push(Spot { face: g.face, gid: g.gid.to_u64(), x: x + g.x, up: g.y, say: says.get_cloned(g.face.to_u64() << 32 | g.gid.to_u64()) ?? "", c, size: g.size }) }
+    p.write(f, v, y, 0)
+    for r in m.rules { p.rect(x + r.x, y - r.y, r.w, r.h, c) }
+    for s in m.strokes { p.line([(x + s.0, y - s.1), (x + s.2, y - s.3)], std.f32.max(m.h * 0.05, 0.6), 0.0, c) }
+}
+
+/// Asks for every outline that is still in a font's file. False while some are missing.
+pub fn Press.ripe(p: Press, mut f: vein.Fonts) -> bool {
+    let ok = true
+    for c in p.cuts { for g in c.gids { if g != 0 && !f.ripe(c.face, g) { ok = false } } }
+    ok
+}
+
+// ── The font inside ─────────────────────────────────────────────────────────────────────────
+
+fn p16(mut o: Vec<u8>, v: u64) { o.push((v >> 8 & 255).to_u8()); o.push((v & 255).to_u8()) }
+fn p32(mut o: Vec<u8>, v: u64) { p16(mut o, v >> 16 & 0xFFFF); p16(mut o, v & 0xFFFF) }
+
+/// A small TrueType font with just these glyphs, numbered anew. Parts that glyphs are put together
+/// from come along at the end.
+fn cut_font(f: vein.Face, gids0: Vec<u64>) -> (Vec<u8>, Vec<u64>) {
+    let gids = gids0.clone()
+    let glyf: Vec<u8> = []
+    let loca: Vec<u8> = []
+    let hmtx: Vec<u8> = []
+    let i: u64 = 0
+    while i < gids.len() {
+        p32(mut loca, glyf.len())
+        let d = f.raw(gids[i])
+        p16(mut hmtx, std.num.min(f.advance(gids[i]).to_u64(), 65535))
+        if d.len() < 12 { p16(mut hmtx, 0); i += 1; continue }
+        // The outline begins at its own left edge.
+        hmtx.push(d[2])
+        hmtx.push(d[3])
+        let nc = vein.i16_at(d, 0)
+        if nc >= 0 {
+            // Instructions for small screens refer to tables that stay behind, so they do too.
+            let e = 10 + 2 * nc.to_u64()
+            let skip = e + 2 + vein.u16_at(d, e)
+            for k in 0..std.num.min(e, d.len()) { glyf.push(d[k]) }
+            p16(mut glyf, 0)
+            for k in std.num.min(skip, d.len())..d.len() { glyf.push(d[k]) }
+        } else {
+            for k in 0..10u64 { glyf.push(d[k]) }
+            let q: u64 = 10
+            while q + 4 <= d.len() {
+                let flags = vein.u16_at(d, q)
+                let sub = vein.u16_at(d, q + 2)
+                let k = gids.find_index({ g => g == sub }) ?? gids.len()
+                if k == gids.len() { gids.push(sub) }
+                p16(mut glyf, flags & (0xFFFF - 0x100))
+                p16(mut glyf, k)
+                let more = (if flags & 1 != 0 { 4 } else { 2 }) + (if flags & 8 != 0 { 2 } else if flags & 0x40 != 0 { 4 } else if flags & 0x80 != 0 { 8 } else { 0 })
+                for m in q + 4..std.num.min(q + 4 + more, d.len()) { glyf.push(d[m]) }
+                q += 4 + more
+                if flags & 0x20 == 0 { break }
+            }
+        }
+        while glyf.len() % 4 != 0 { glyf.push(0u8) }
+        i += 1
+    }
+    p32(mut loca, glyf.len())
+    let count = gids.len()
+    let head = copy(f, b"head", 54)
+    for k in 8..12u64 { head[k] = 0u8 }
+    head[50] = 0u8
+    head[51] = 1u8
+    let hhea = copy(f, b"hhea", 36)
+    hhea[34] = (count >> 8 & 255).to_u8()
+    hhea[35] = (count & 255).to_u8()
+    let maxp = copy(f, b"maxp", 32)
+    maxp[4] = (count >> 8 & 255).to_u8()
+    maxp[5] = (count & 255).to_u8()
+    let post: Vec<u8> = []
+    p32(mut post, 0x00030000)
+    for _ in 0..7u64 { p32(mut post, 0) }
+    let parts: Vec<(str, Vec<u8>)> = [("glyf", glyf), ("head", head), ("hhea", hhea), ("hmtx", hmtx), ("loca", loca), ("maxp", maxp), ("post", post)]
+    let o: Vec<u8> = []
+    p32(mut o, 0x00010000)
+    p16(mut o, parts.len())
+    p16(mut o, 64)
+    p16(mut o, 2)
+    p16(mut o, parts.len() * 16 - 64)
+    let at = 12 + 16 * parts.len()
+    let head_at: u64 = 0
+    for q in parts {
+        for c in std.bytes.of_str(q.0) { o.push(c) }
+        p32(mut o, sum(q.1))
+        p32(mut o, at)
+        p32(mut o, q.1.len())
+        if q.0 == "head" { head_at = at }
+        at += (q.1.len() + 3) / 4 * 4
+    }
+    for q in parts { o.push_bytes(q.1); while o.len() % 4 != 0 { o.push(0u8) } }
+    let whole = (0xB1B0AFBA + 0x100000000 - sum(o)) & 0xFFFFFFFF
+    for k in 0..4u64 { o[head_at + 8 + k] = (whole >> (24 - 8 * k) & 255).to_u8() }
+    (o, gids)
+}
+
+fn copy(f: vein.Face, t: [u8], size: u64) -> Vec<u8> {
+    let (a, len) = f.find(t)
+    let o: Vec<u8> = []
+    for k in 0..size { o.push(if k < len && a + k < f.data.len() { f.data[a + k] } else { 0u8 }) }
+    o
+}
+
+fn sum(d: [u8]) -> u64 {
+    let s: u64 = 0
+    let i: u64 = 0
+    while i < d.len() { let v: u64 = 0; for k in 0..4u64 { v = v << 8 | (if i + k < d.len() { d[i + k].to_u64() } else { 0 }) }; s = (s + v) & 0xFFFFFFFF; i += 4 }
+    s
+}
+
+const NAMES: [str; 32] = ["Rubik-Regular", "Rubik-SemiBold", "Rubik-ExtraBold", "Rubik-Italic", "Rubik-SemiBoldItalic", "Literata-Regular", "Literata-Bold", "Literata-Italic", "Literata-BoldItalic", "JetBrainsMono-Regular", "JetBrainsMono-Bold", "STIXTwoMath-Regular", "System", "SystemSymbol", "SystemEmoji", "SystemCJK", "SystemKana", "SystemHangul", "SystemIndic", "SystemThai", "Arial", "Arial-Bold", "Arial-Italic", "Arial-BoldItalic", "TimesNewRoman", "TimesNewRoman-Bold", "TimesNewRoman-Italic", "TimesNewRoman-BoldItalic", "CourierNew", "CourierNew-Bold", "CourierNew-Italic", "CourierNew-BoldItalic"]
+
+// ── The file ────────────────────────────────────────────────────────────────────────────────
+
+struct Book { objs: Vec<Vec<u8>> }
+
+fn Book.add(mut b: Book, s: str) -> u64 { b.objs.push(std.slice.to_vec(std.bytes.of_str(s))); b.objs.len() }
+
+/// A stream, made smaller. `dict` holds what it says about itself.
+fn Book.stream(mut b: Book, dict: str, data: [u8], squeeze: bool) -> u64 {
+    let z: Vec<u8> = if squeeze { std.compress.deflate.deflate_zlib(data) } else { std.slice.to_vec(data) }
+    let o = std.slice.to_vec(std.bytes.of_str("<<$dict${if squeeze { "/Filter/FlateDecode" } else { "" }}/Length ${z.len()}>>\nstream\n"))
+    o.push_bytes(z)
+    o.push_str("\nendstream")
+    b.objs.push(o)
+    b.objs.len()
+}
+
+/// Text outside of pages, in UTF-16.
+fn said(s: str) -> str {
+    let o: str = "<FEFF"
+    for w in vein.wide16(s) { o.push(four(w.to_u64())) }
+    o.push(">")
+    o
+}
+
+fn link_text(s: str) -> str { let o: str = "("; for c in std.bytes.of_str(s) { if c == '(' || c == ')' || c == '\\' { o.push("\\") }; if c >= 32 && c < 127 { o.push_byte(c) } else { let h = b"0123456789ABCDEF"; o.push("%"); o.push_byte(h[(c >> 4).to_u64()]); o.push_byte(h[(c & 15).to_u64()]) } }; o.push(")"); o }
+
+/// Ends the last page and answers the whole file. `when` is the moment as `YYYYMMDDHHmmss`.
+pub fn Press.finish(mut p: Press, f: vein.Fonts, title: str, when: str) -> Vec<u8> {
+    if !p.cur.is_empty() || p.pages.len() == 0 { p.turn() }
+    let b = Book { objs: [] }
+    // The first three are filled in at the end.
+    for _ in 0..3u64 { let _ = b.add("") }
+    let fonts: str = ""
+    for c in p.cuts {
+        let .Some(x) = f.faces[c.face.to_u64()] else { continue }
+        let (data, all) = cut_font(x, c.gids)
+        let name = "SANGUI+${if c.face.to_u64() < NAMES.len() { NAMES[c.face.to_u64()] } else { "Guest${c.face}" }}"
+        let k = 1000.0 / x.upem
+        let file = b.stream("/Length1 ${data.len()}", data, true)
+        let slant = name.contains("Italic")
+        let desc = b.add("<</Type/FontDescriptor/FontName/$name/Flags ${if slant { "68" } else { "4" }}/FontBBox[${n(-500.0)} ${n(x.descent * k - 200.0)} 2000 ${n(x.ascent * k + 200.0)}]/ItalicAngle ${if slant { "-12" } else { "0" }}/Ascent ${n(x.ascent * k)}/Descent ${n(x.descent * k)}/CapHeight 700/StemV ${if name.contains("Bold") { "140" } else { "80" }}/FontFile2 $file 0 R>>")
+        let ws: Vec<str> = [n(wide(f, c.face, g)) for g in all]
+        let kid = b.add("<</Type/Font/Subtype/CIDFontType2/BaseFont/$name/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/FontDescriptor $desc 0 R/DW 0/W[0[${std.text.join(ws, " ")}]]/CIDToGIDMap/Identity>>")
+        // What each glyph says.
+        let rows: Vec<str> = []
+        for i in 1..c.says.len() { if !c.says[i].is_empty() { let h: str = ""; for w in vein.wide16(c.says[i]) { h.push(four(w.to_u64())) }; if h.len() <= 512 { rows.push("<${four(i)}> <$h>") } } }
+        let map: str = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo <</Registry (Adobe) /Ordering (UCS) /Supplement 0>> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+        let i: u64 = 0
+        while i < rows.len() { let e = std.num.min(i + 100, rows.len()); map.push("${e - i} beginbfchar\n"); for q in i..e { map.push("${rows[q]}\n") }; map.push("endbfchar\n"); i = e }
+        map.push("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+        let uni = b.stream("", std.bytes.of_str(map), true)
+        let top = b.add("<</Type/Font/Subtype/Type0/BaseFont/$name/Encoding/Identity-H/DescendantFonts[$kid 0 R]/ToUnicode $uni 0 R>>")
+        fonts.push("/F${c.face} $top 0 R")
+    }
+    let pics: str = ""
+    for i in 0..p.plates.len() {
+        let q = p.plates[i]
+        let dict = "/Type/XObject/Subtype/Image/Width ${q.w}/Height ${q.h}/BitsPerComponent 8/ColorSpace/${match q.kind { 1 => "DeviceGray", 4 => "DeviceCMYK", _ => "DeviceRGB" }}"
+        let k = if q.kind == 0 {
+            // Each row is written as what differs from the one above, which packs far better.
+            let row = q.w * 3
+            let d: Vec<u8> = Vec.with_capacity((row + 1) * q.h)
+            for y in 0..q.h { d.push(2u8); for x in 0..row { let v = q.data[y * row + x].to_u64(); let up = if y > 0 { q.data[(y - 1) * row + x].to_u64() } else { 0 }; d.push(((v + 256 - up) & 255).to_u8()) } }
+            b.stream("$dict/DecodeParms<</Predictor 15/Colors 3/Columns ${q.w}>>", d, true)
+        } else { b.stream("$dict/Filter/DCTDecode${if q.kind == 4 { "/Decode[1 0 1 0 1 0 1 0]" } else { "" }}", q.data, false) }
+        pics.push("/P$i $k 0 R")
+    }
+    let mists: str = "/A255<</ca 1/CA 1>>"
+    // From 256 on only what is stroked is see-through.
+    for a in p.fades { if a >= 256 { mists.push("/A$a<</ca 1/CA ${n((a - 256).to_f32() / 255.0)}>>") } else if a != 255 { mists.push("/A$a<</ca ${n(a.to_f32() / 255.0)}/CA ${n(a.to_f32() / 255.0)}>>") } }
+    let have = b.add("<</Font<<$fonts>>/XObject<<$pics>>/ExtGState<<$mists>>>>")
+    // Pages come one after another, each with its content before it and its links behind.
+    let count = p.pages.len()
+    let first = b.objs.len()
+    // Page i is object first + 2 i + 2.
+    for i in 0..count {
+        let c = b.stream("", std.bytes.of_str(p.pages[i]), true)
+        let notes: str = ""
+        for h in p.hops {
+            if h.page != i { continue }
+            let to: str = ""
+            if h.to.starts_with("#") {
+                let .Some(m) = p.marks.find_index({ q => q.key == h.to[1..h.to.len()] }) else { continue }
+                to = "/Dest[${first + 2 * p.marks[m].page + 2} 0 R/XYZ null ${n(p.h - p.marks[m].y + 8.0)} null]"
+            } else { to = "/A<</S/URI/URI${link_text(h.to)}>>" }
+            notes.push("<</Type/Annot/Subtype/Link/Rect[${n(h.x)} ${n(p.h - h.y - h.h)} ${n(h.x + h.w)} ${n(p.h - h.y)}]/Border[0 0 0]$to>>")
+        }
+        let _ = b.add("<</Type/Page/Parent 2 0 R/MediaBox[0 0 ${n(p.w)} ${n(p.h)}]/Resources $have 0 R/Contents $c 0 R${if notes.is_empty() { "" } else { "/Annots[$notes]" }}>>")
+    }
+    // The contents beside the document. A level that is skipped counts as the next one.
+    let tree = 0u64
+    if p.marks.len() > 1 {
+        let m = p.marks.len()
+        let up: Vec<u64> = []
+        let stack: Vec<u64> = []
+        for i in 0..m {
+            while stack.len() > 0 && p.marks[stack[stack.len() - 1]].level >= p.marks[i].level { stack.truncate(stack.len() - 1) }
+            up.push(if stack.len() > 0 { stack[stack.len() - 1] + 1 } else { 0 })
+            stack.push(i)
+        }
+        tree = b.objs.len() + 1
+        let kids_of: Vec<Vec<u64>> = [[] for _ in 0..m + 1]
+        for i in 0..m { kids_of[up[i]].push(i + 1) }
+        let _ = b.add("<</Type/Outlines/First ${tree + kids_of[0][0]} 0 R/Last ${tree + kids_of[0][kids_of[0].len() - 1]} 0 R/Count ${kids_of[0].len()}>>")
+        for i in 0..m {
+            let sib = kids_of[up[i]].clone()
+            let k = sib.find_index({ s => s == i + 1 }) ?? 0
+            let own = kids_of[i + 1].clone()
+            let _ = b.add("<</Title${said(p.marks[i].title)}/Parent ${tree + up[i]} 0 R/Dest[${first + 2 * p.marks[i].page + 2} 0 R/XYZ null ${n(p.h - p.marks[i].y + 8.0)} null]${if k > 0 { "/Prev ${tree + sib[k - 1]} 0 R" } else { "" }}${if k + 1 < sib.len() { "/Next ${tree + sib[k + 1]} 0 R" } else { "" }}${if own.len() > 0 { "/First ${tree + own[0]} 0 R/Last ${tree + own[own.len() - 1]} 0 R/Count -${own.len()}" } else { "" }}>>")
+        }
+    }
+    let kids: Vec<str> = ["${first + 2 * i + 2} 0 R" for i in 0..count]
+    b.objs[0] = std.slice.to_vec(std.bytes.of_str("<</Type/Catalog/Pages 2 0 R${if tree > 0 { "/Outlines $tree 0 R/PageMode/UseOutlines" } else { "" }}/ViewerPreferences<</DisplayDocTitle true>>>>"))
+    b.objs[1] = std.slice.to_vec(std.bytes.of_str("<</Type/Pages/Kids[${std.text.join(kids, " ")}]/Count $count>>"))
+    b.objs[2] = std.slice.to_vec(std.bytes.of_str("<</Title${said(title)}/Producer(Atrium)/Creator(Atrium)/CreationDate(D:$when)>>"))
+    let o: Vec<u8> = []
+    o.push_str("%PDF-1.7\n%")
+    for x in [0xE2u8, 0xE3u8, 0xCFu8, 0xD3u8] { o.push(x) }
+    o.push_str("\n")
+    let at: Vec<u64> = []
+    for i in 0..b.objs.len() { at.push(o.len()); o.push_str("${i + 1} 0 obj\n"); o.push_bytes(b.objs[i]); o.push_str("\nendobj\n") }
+    let x = o.len()
+    o.push_str("xref\n0 ${at.len() + 1}\n0000000000 65535 f \n")
+    for a in at { let s = "$a"; while s.len() < 10 { s = "0$s" }; o.push_str("$s 00000 n \n") }
+    o.push_str("trailer\n<</Size ${at.len() + 1}/Root 1 0 R/Info 3 0 R>>\nstartxref\n$x\n%%EOF\n")
+    o
+}
