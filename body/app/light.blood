@@ -97,6 +97,7 @@ priv fn film_prune(mut b: Body) {
 
 priv fn film(mut b: Body, t: atrium.app.Tab, p: str, x0: f32, y0: f32, w0: f32, h0: f32) {
     let i = film_of(mut b, t.id, p)
+    let lately = b.films[i].seen + 1 == b.u.frame
     b.films[i].seen = b.u.frame
     b.films[i].resting = false
     b.films[i].want = []
@@ -112,6 +113,7 @@ priv fn film(mut b: Body, t: atrium.app.Tab, p: str, x0: f32, y0: f32, w0: f32, 
     if tone.0 != b.films[i].tone.0 || tone.1 != b.films[i].tone.1 { film_drop(mut b, i); b.films[i].tone = tone }
     if b.films[i].hunt is .Some(_) { let fh = film_find(mut b, i, x, y, w); y += fh; h -= fh }
     if atrium.app.pdf_of(b.app, p).thumbs && w > 380.0 { let sw: f32 = if b.app.touch { 176.0 } else { 160.0 }; film_strip(mut b, i, x, y, sw, h); x += sw; w -= sw }
+    let old = b.films[i].box
     b.films[i].box = (x, y, w, h)
     // How large the pages are.
     let widest = b.films[i].widest()
@@ -138,6 +140,14 @@ priv fn film(mut b: Body, t: atrium.app.Tab, p: str, x0: f32, y0: f32, w0: f32, 
         b.u.scrolls[si].at = vein.within32(to, 0.0, std.f32.max(all - h, 0.0))
         b.u.scrolls[si].goal = -1.0
         b.u.scrolls[si].v = 0.0
+    }
+    // The first touch after a mouse makes the bars taller. The page stays where the finger met it.
+    if b.films[i].touch != b.app.touch {
+        b.films[i].touch = b.app.touch
+        if lately && z == was {
+            b.u.scrolls[si].at = vein.within32(b.u.scrolls[si].at + y - old.1, 0.0, std.f32.max(all - h, 0.0))
+            b.films[i].sx += x - old.0
+        }
     }
     let at = b.u.open(key, x, y, w, h)
     let _ = b.u.zone(x, y, w - 12.0, h, .Film)
@@ -195,7 +205,7 @@ priv fn film_page(mut b: Body, i: u64, q: u64, px: f32, py: f32, pw: f32, ph: f3
         let s = band_src(b.films[i], q, g.to_u64(), kd)
         if !b.g.show(mut b.u, s, dx, dy + g * atrium.film.BAND) {
             let stale = b.films[i].plates.find_index({ v => v.page == q && v.band < 1_000_000 }) is .Some(_)
-            b.films[i].want.push(atrium.film.Ask { page: q, band: g.to_u64(), k: kd, at: if stale { b.films[i].zoomed + 140.0 } else { 0.0 }, src: s })
+            b.films[i].want.push(atrium.film.Ask { page: q, band: g.to_u64(), k: kd, at: if b.films[i].held || b.films[i].aim > 0.0 { if stale { LATER } else { b.films[i].zoomed + 110.0 } } else if stale { b.films[i].zoomed + 140.0 } else { 0.0 }, src: s })
         }
         g += 1
     }
@@ -240,8 +250,12 @@ priv fn film_page(mut b: Body, i: u64, q: u64, px: f32, py: f32, pw: f32, ph: f3
     }
 }
 
+/// Not before something changes.
+const LATER: f64 = 1.0e250
+
 /// Asks for the band just below the view.
 priv fn film_ahead(mut b: Body, i: u64, low: f32) {
+    if b.films[i].held || b.films[i].aim > 0.0 { return }
     let kd = b.films[i].z * b.u.k
     let q = b.films[i].page_at(low)
     if q >= b.films[i].count() { return }
@@ -286,6 +300,8 @@ pub fn develop(mut b: Body) -> bool needs { std.sys.Fs } {
             b.dirty = true
             return true
         }
+        // Whatever else takes time waits until a zoom is over.
+        if b.films[i].held || b.films[i].aim > 0.0 || b.app.now - b.films[i].zoomed < 120.0 { continue }
         // Another program saved the file: what is on show stays until the new one is read.
         if b.films[i].book[0].moved() { let p = b.films[i].path.clone(); film_stale(mut b, p); return true }
         if b.films[i].fetch(mut b.u.f) { b.dirty = true; return true }
@@ -592,29 +608,90 @@ priv fn film_stain_at(mut b: Body, i: u64, x: f32, y: f32) -> Option<u64> {
 
 priv fn film_wheel(mut b: Body, x: f32, y: f32, dx: f32, dy: f32, mods: u8) -> bool {
     let .Some(i) = film_at(b, x, y) else { return false }
-    if mods & CTRL != 0 { film_zoom(mut b, std.f32.exp(-dy * 0.0016), x, y); return true }
+    if mods & CTRL != 0 { film_aim(mut b, i, std.f32.exp(-dy * (if mods & FINE != 0 { 0.0026f32 } else { 0.0016f32 })), x, y); return true }
     let side = if mods & SHIFT != 0 { dy } else { dx }
     if side != 0.0 && b.films[i].widest() * b.films[i].z + 28.0 > b.films[i].box.2 { b.films[i].sx += side; return mods & SHIFT != 0 || dy == 0.0 }
     false
 }
 
-/// Zooms so that the point under the pointer stays where it is.
-priv fn film_zoom(mut b: Body, by: f32, x: f32, y: f32) {
-    let .Some(i) = film_at(b, x, y) else { return }
+/// Makes the pages `by` times as large. The point of the paper that was at `x - dx, y - dy` comes to
+/// `x, y`: under the pointer it stays, between two fingers it goes with them. The view is put right
+/// at once and not when it is next drawn, because Windows can tell of many steps between two pictures
+/// and each has to start from where the last one led.
+priv fn film_zoom(mut b: Body, i: u64, by: f32, x: f32, y: f32, dx: f32, dy: f32) {
     let z = b.films[i].z
-    if z <= 0.0 { return }
+    let n = b.films[i].count()
+    if z <= 0.0 || n == 0 { return }
     let to = vein.within32(z * by, 0.15, 8.0)
-    if to == z { return }
-    let (q, px, py) = film_point(mut b, i, x, y)
-    b.films[i].fit = 0
+    if to == z && dx == 0.0 && dy == 0.0 { return }
+    let (q, px, py) = film_point(mut b, i, x - dx, y - dy)
+    let (bx, bt, bw, bh) = b.films[i].box
+    if to != z { b.films[i].fit = 0 }
     b.films[i].z = to
     b.films[i].zoomed = b.app.now
-    // Put the same point of the same page back under the pointer.
-    let (bx, bt, bw, _) = b.films[i].box
-    b.films[i].go = .Some((q, py - (y - bt) / to))
+    b.films[i].go = .None
+    b.films[i].want = []
+    let all = b.films[i].top(n)
+    let k = b.u.scroll_of("film:${b.films[i].id}")
+    b.u.scrolls[k].all = all
+    b.u.scrolls[k].at = vein.within32(b.films[i].top(q) + py * to - (y - bt), 0.0, std.f32.max(all - bh, 0.0))
+    b.u.scrolls[k].goal = -1.0
+    b.u.scrolls[k].v = 0.0
     let widest = b.films[i].widest()
     let (pw, _) = b.films[i].size(q)
-    if widest * to + 28.0 > bw { b.films[i].sx = std.f32.max(14.0 + (widest * to - pw) / 2.0 + px * to - (x - bx), 0.0) } else { b.films[i].sx = 0.0 }
+    b.films[i].sx = vein.within32(14.0 + (widest * to - pw) / 2.0 + px * to - (x - bx), 0.0, std.f32.max(widest * to + 28.0 - bw, 0.0))
+    b.dirty = true
+}
+
+/// Sets out for a size `by` times that where a zoom is already going; the way there is gone in steps
+/// too small to see.
+priv fn film_aim(mut b: Body, i: u64, by: f32, x: f32, y: f32) {
+    let from = if b.films[i].aim > 0.0 { b.films[i].aim } else { b.films[i].z }
+    if from <= 0.0 { return }
+    b.films[i].aim = vein.within32(from * by, 0.15, 8.0)
+    b.films[i].aim_at = (x, y)
+    b.films[i].want = []
+    b.films[i].zoomed = b.app.now
+    b.dirty = true
+}
+
+/// A page wider than the view is moved sideways by a finger too.
+priv fn film_shift(mut b: Body, scroll: u64, d: f32) {
+    let key = b.u.scrolls[scroll].key.clone()
+    let .Some(i) = b.films.find_index({ f => key == "film:${f.id}" }) else { return }
+    b.films[i].sx = vein.within32(b.films[i].sx + d, 0.0, std.f32.max(b.films[i].widest() * b.films[i].z + 28.0 - b.films[i].box.2, 0.0))
+}
+
+/// Goes on with every zoom that is under way. True while there is one.
+pub fn glide(mut b: Body, dt: f32) -> bool needs { std.sys.Fs } {
+    let more = false
+    let part = 1.0 - std.f32.exp(-dt * 17.0)
+    for i in 0..b.films.len() {
+        let aim = b.films[i].aim
+        if aim <= 0.0 { continue }
+        if b.films[i].seen + 1 < b.u.frame || b.films[i].z <= 0.0 { b.films[i].aim = 0.0; continue }
+        if dt < 0.0002 { more = true; continue }
+        let left = std.f32.ln(aim / b.films[i].z)
+        let (x, y) = b.films[i].aim_at
+        if std.f32.abs(left) < 0.004 { b.films[i].aim = 0.0; film_zoom(mut b, i, aim / b.films[i].z, x, y, 0.0, 0.0) } else { film_zoom(mut b, i, std.f32.exp(left * part), x, y, 0.0, 0.0); more = true }
+    }
+    if b.swell is .Some(s0) {
+        let s = s0
+        if dt < 0.0002 { return true }
+        let step = if std.f32.abs(s.left) < 0.004 { s.left } else { s.left * part }
+        b.swell = if step == s.left { .None } else { .Some(Swell { left: s.left - step, ..s }) }
+        let by = std.f32.exp(step)
+        if s.map == 0 { tell(mut b, "board", ["zoom", "${s.x}", "${s.y}", "$by"]) } else { tell(mut b, "graph", ["${s.map}", "zoom", "${s.x}", "${s.y}", "$by"]) }
+        b.dirty = true
+        more = more || b.swell is .Some(_)
+    }
+    more
+}
+
+/// Sets out to make a map or a dish larger or smaller around a point of it.
+priv fn swell(mut b: Body, map: u8, x: f32, y: f32, by: f32) {
+    let left = if b.swell is .Some(s) { if s.map == map { s.left } else { 0.0 } } else { 0.0 }
+    b.swell = .Some(Swell { map, x, y, left: vein.within32(left + by, -3.0, 3.0) })
     b.dirty = true
 }
 
@@ -717,8 +794,8 @@ priv fn film_do(mut b: Body, p: str, c: str, v: str) needs { std.sys.Fs } {
             if q > 0 { b.films[i].go = .Some((if n > 0 { std.num.min(q, n) - 1 } else { q - 1 }, if at < arg.len() { std.f32.max(y.to_f32() - 30.0, 0.0) } else { 0.0 })) }
             b.u.input = .None
         },
-        "in" => film_zoom(mut b, 1.2, bx + bw / 2.0, by + bh / 3.0),
-        "out" => film_zoom(mut b, 1.0 / 1.2, bx + bw / 2.0, by + bh / 3.0),
+        "in" => film_aim(mut b, i, 1.2, bx + bw / 2.0, by + bh / 3.0),
+        "out" => film_aim(mut b, i, 1.0 / 1.2, bx + bw / 2.0, by + bh / 3.0),
         "fit" => { b.films[i].fit = 1; b.films[i].sx = 0.0 },
         "whole" => { let q = b.films[i].page; b.films[i].fit = 2; b.films[i].sx = 0.0; b.films[i].go = .Some((q, -8.0)) },
         "next" | "prev" => { let q = b.films[i].page; let to = if cmd == "next" { std.num.min(q + 1, if n > 0 { n - 1 } else { 0 }) } else if q > 0 { q - 1 } else { 0 }; b.films[i].go = .Some((to, 0.0)) },

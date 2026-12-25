@@ -303,6 +303,22 @@ pub fn Ed.about(e: Ed, at: u64) -> f32 {
     y
 }
 
+/// The line at a height, and how far into it that is, as a part of it.
+pub fn Ed.line_near(e: Ed, y: f32) -> Option<(u64, f32)> {
+    if e.hs.len() == 0 || e.hs.len() != e.ls.len() { return .None }
+    let at: f32 = 0.0
+    let i: u64 = 0
+    while i + 1 < e.hs.len() && at + e.hs[i] <= y { at += e.hs[i]; i += 1 }
+    .Some((i, if e.hs[i] > 0.0 { vein.within32((y - at) / e.hs[i], 0.0, 1.0) } else { 0.0 }))
+}
+
+/// The height of a place inside a line, as far as the heights of lines are known.
+pub fn Ed.line_top(e: Ed, i: u64, part: f32) -> f32 {
+    let y: f32 = 0.0
+    for k in 0..std.num.min(i, e.hs.len()) { y += e.hs[k] }
+    if i < e.hs.len() { y + e.hs[i] * part } else { y }
+}
+
 /// The byte under a point, measured from the top of the text.
 pub fn Ed.hit(e: Ed, x: f32, y: f32) -> u64 {
     if !e.fresh() { return e.b }
@@ -424,11 +440,13 @@ pub fn Ed.layout(mut e: Ed, mut f: vein.Fonts, st: Style, w: f32, top: f32, low:
     let h: f32 = -back
     while i1 < n && h < low - top + into + 420.0 { h += e.hs[i1]; i1 += 1 }
     let (sa, sb) = e.span()
+    // A match can be in what is out of sight, such as where a link leads: it shows as if the caret were there.
+    let there = e.focused || e.on_find()
     let body = atrium.md.front_end(s)
     let tries: u64 = 0
     loop {
         tries += 1
-        let ask = atrium.live.Ask { sel: [atrium.txt.Span { a: sa, b: sb }], from: e.ls[i0].a, to: e.ls[i1 - 1].b, source: e.source, dark: st.skin.dark, focused: e.focused }
+        let ask = atrium.live.Ask { sel: [atrium.txt.Span { a: sa, b: sb }], from: e.ls[i0].a, to: e.ls[i1 - 1].b, source: e.source, dark: st.skin.dark, focused: there }
         let ds = atrium.live.view(e.text, ask, e.targets, e.embeds)
         e.rows.clear()
         let d: u64 = 0
@@ -436,7 +454,7 @@ pub fn Ed.layout(mut e: Ed, mut f: vein.Fonts, st: Style, w: f32, top: f32, low:
         while i < i1 {
             let l = e.ls[i]
             // Front matter folds into a small table until the caret enters it.
-            if i == 0 && body > 0 && !e.source && !(e.focused && sa < body) {
+            if i == 0 && body > 0 && !e.source && !(there && sa < body) {
                 let k: u64 = 0
                 while k < n && e.ls[k].a < body { k += 1 }
                 let r = props(mut f, e.text[0..body].clone(), st, w)
@@ -755,6 +773,15 @@ pub fn Ed.seek(mut e: Ed) {
     while k < hits.len() && hits[k] < a { k += 1 }
     if k >= hits.len() { k = 0 }
     e.find = .Some(Find { hits, at: k, ..f.clone() })
+}
+
+/// Whether the match that is meant is the one picked out. After a click elsewhere the search goes on
+/// from there.
+pub fn Ed.on_find(e: Ed) -> bool {
+    let .Some(f) = e.find else { return false }
+    if f.at >= f.hits.len() { return false }
+    let (a, z) = e.span()
+    a == f.hits[f.at] && z == std.num.min(a + f.q.len(), e.text.len())
 }
 
 pub fn Ed.seek_go(mut e: Ed, by: i64) {

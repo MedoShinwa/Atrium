@@ -45,6 +45,13 @@ pub struct Film {
     strip: u8
     hunt: Option<Hunt>
     zoomed: f64
+    /// The size a zoom is on its way to, 0 for none, and the point of the view that stays.
+    aim: f32 = 0.0
+    aim_at: (f32, f32)
+    /// Fingers hold the page: nothing slow is done until they let go.
+    held: bool = false
+    /// Whether it was last laid out for fingers.
+    touch: bool = false
     stains: Vec<atrium.app.Stain>
     stains_of: u64
     tone: (u32, u32)
@@ -55,7 +62,7 @@ pub struct Film {
 }
 
 pub fn Film.new(id: u64, path: str, page: u64) -> Film {
-    Film { id, path: path.clone(), book: [], asked: false, why: "", z: 0.0, fit: 1, sx: 0.0, box: (0.0, 0.0, 0.0, 0.0), seen: 0, plates: [], want: [], wish: [], words: Map.new(), links: Map.new(), spots: .None, a: .None, b: .None, whole: false, page: 0, go: .Some((std.num.max(page, 1) - 1, 0.0)), here: (0, 0.0), strip: 0, hunt: .None, zoomed: 0.0, stains: [], stains_of: 0, tone: (0, 0), resting: false, left: 0.0, back: 0.0 }
+    Film { aim_at: (0.0, 0.0), id, path: path.clone(), book: [], asked: false, why: "", z: 0.0, fit: 1, sx: 0.0, box: (0.0, 0.0, 0.0, 0.0), seen: 0, plates: [], want: [], wish: [], words: Map.new(), links: Map.new(), spots: .None, a: .None, b: .None, whole: false, page: 0, go: .Some((std.num.max(page, 1) - 1, 0.0)), here: (0, 0.0), strip: 0, hunt: .None, zoomed: 0.0, stains: [], stains_of: 0, tone: (0, 0), resting: false, left: 0.0, back: 0.0 }
 }
 
 pub fn Film.count(f: Film) -> u64 { if f.book.len() > 0 { f.book[0].count() } else { 0 } }

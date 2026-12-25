@@ -3,7 +3,7 @@ tags: [guide]
 ---
 - **Ctrl + P** finds a cell by name. It forgives typing errors and skipped letters.
 - **Ctrl + Shift + A** opens the *Assay*, which searches the text of every cell.
-- **Ctrl + F** finds and replaces inside the open cell or PDF.
+- **Ctrl + F** finds inside the open cell, in Write, Source and Read, and in a PDF or slides. **Enter** or **F3** goes to the next match, with **Shift** to the one before. The arrow beside the field opens *Replace*.
 
 ## Asking precisely
 

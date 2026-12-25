@@ -317,6 +317,8 @@ pub fn editor(mut u: atrium.ui.Ui, mut g: Gallery, e: atrium.ed.Ed, x: f32, y: f
     let (a, b) = e.span()
     let _ = u.zone(x - 60.0, y - 6.0, e.w + 120.0, std.f32.max(e.all + 6.0, low), .Edit(e.id))
     let boxes: Vec<(f32, f32, f32, f32)> = []
+    // The match that is meant has a mark of its own.
+    let met = e.on_find()
     for i in 0..e.rows.len() {
         let r = e.rows[i]
         let at = ry
@@ -339,11 +341,12 @@ pub fn editor(mut u: atrium.ui.Ui, mut g: Gallery, e: atrium.ed.Ed, x: f32, y: f
                 if r.laid is .Some(t) {
                     boxes.clear()
                     t.ranges(std.num.max(h, r.from) - r.from, std.num.min(h + f.q.len(), r.to) - r.from, mut boxes)
-                    for q in boxes { u.l.round(x + r.tx + q.0 - 1.0, yy + r.ty + q.1 + 2.0, q.2 + 2.0, q.3 - 4.0, 3.0, if h == a { vein.fade(u.s.warn, 150) } else { vein.fade(u.s.warn, 70) }) }
+                    // What is out of sight has no width.
+                    for q in boxes { if q.2 >= 0.5 { u.found(x + r.tx + q.0, yy + r.ty + q.1, q.2, q.3, h == a && met) } }
                 }
             }
         }
-        if a != b && b >= r.from && a <= r.to {
+        if a != b && !met && b >= r.from && a <= r.to {
             if r.laid is .Some(t) {
                 boxes.clear()
                 t.ranges(std.num.max(a, r.from) - r.from, std.num.min(b, r.to) - r.from, mut boxes)

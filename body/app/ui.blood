@@ -39,7 +39,7 @@ pub struct Slot { key: str, val: str, hint: str, input: atrium.app.Msg, enter: a
 /// The one single-line field that has the caret.
 pub struct Input { key: str, text: str, a: u64, b: u64, first: str, shift: f32, slot: Slot }
 
-pub struct Scroll { key: str, at: f32, v: f32, goal: f32, page: f32, all: f32, x: f32, y: f32, w: f32, h: f32, seen: u64, layer: u8 = 0 }
+pub struct Scroll { key: str, at: f32, v: f32, goal: f32, page: f32, all: f32, x: f32, y: f32, w: f32, h: f32, seen: u64, layer: u8 = 0, mark: u64 = 0 }
 
 /// A rendered page on screen, for its links.
 pub struct Live { act: atrium.doc.Act, path: str, tab: u64 }
@@ -322,6 +322,13 @@ pub fn slot(key: str, val: str, hint: str) -> Slot {
     Slot { key: key.clone(), val: val.clone(), hint: hint.clone(), input: .Nothing, enter: .Nothing, blur: .Nothing, escape: .Nothing, face: vein.SOFT, size: 13.5, x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
 }
 
+/// The mark behind a match. The one that is meant has a frame, so that even pale words stay readable.
+pub fn Ui.found(mut u: Ui, x: f32, y: f32, w: f32, h: f32, meant: bool) {
+    let c = u.s.warn
+    u.l.round(x - 1.0, y + 2.0, w + 2.0, h - 4.0, 3.0, vein.fade(c, if meant { 95 } else { 60 }))
+    if meant { u.l.ring(x - 2.0, y + 1.0, w + 4.0, h - 2.0, 4.0, 1.5, c) }
+}
+
 /// A single-line field without a frame. Whoever holds the caret shows its own text.
 pub fn Ui.field(mut u: Ui, move s: Slot, x: f32, y: f32, w: f32, h: f32) {
     s.x = x
@@ -448,6 +455,31 @@ pub fn Ui.close(mut u: Ui, key: str, all: f32) {
 
 pub fn Ui.scroll_to(mut u: Ui, key: str, at: f32) { let i = u.scroll_of(key); u.scrolls[i].at = std.f32.max(at, 0.0); u.scrolls[i].v = 0.0; u.scrolls[i].goal = -1.0 }
 
+/// What is in an area has moved by `d`, and the view goes with it: a scroll that is on its way
+/// goes on to the same place, not to the same number.
+pub fn Ui.along(mut u: Ui, i: u64, d: f32) {
+    if u.scrolls[i].goal >= 0.0 { u.scrolls[i].goal = std.f32.max(u.scrolls[i].goal + d, 0.0) }
+}
+
+/// Whether an area has just come up. It then starts at its top.
+pub fn Ui.fresh(mut u: Ui, key: str) -> bool {
+    let i = u.scroll_of(key)
+    let new = u.scrolls[i].seen + 1 < u.frame || u.scrolls[i].seen == 0
+    if new { u.scrolls[i].at = 0.0; u.scrolls[i].v = 0.0; u.scrolls[i].goal = -1.0; u.scrolls[i].mark = 0 }
+    new
+}
+
+/// Brings a row into sight, once for each `mark`: afterwards the view is the person's own again.
+pub fn Ui.reveal(mut u: Ui, key: str, mark: u64, from: f32, to: f32, h: f32, all: f32) {
+    let i = u.scroll_of(key)
+    if u.scrolls[i].mark == mark { return }
+    u.scrolls[i].mark = mark
+    let was = u.scrolls[i].at
+    if from < u.scrolls[i].at { u.scrolls[i].at = std.f32.max(from, 0.0) }
+    if to > u.scrolls[i].at + h { u.scrolls[i].at = to - h; u.scrolls[i].all = std.f32.max(u.scrolls[i].all, all) }
+    if u.scrolls[i].at != was { u.scrolls[i].v = 0.0; u.scrolls[i].goal = -1.0 }
+}
+
 /// Moves an area by `d`; answers whether it had room.
 pub fn Ui.scroll_by(mut u: Ui, i: u64, d: f32) -> bool {
     let most = std.f32.max(u.scrolls[i].all - u.scrolls[i].page, 0.0)
@@ -480,6 +512,8 @@ pub fn Ui.scroll_at(u: Ui, x: f32, y: f32) -> Option<u64> {
 /// Coasting after a flick. True while something still moves.
 pub fn Ui.coast(mut u: Ui, dt: f32) -> bool {
     let more = false
+    // Two looks at the same moment: nothing has moved yet, and nothing has come to rest.
+    if dt < 0.0002 { for s in u.scrolls { if s.goal >= 0.0 || s.v != 0.0 { more = true } }; return more }
     for i in 0..u.scrolls.len() {
         let goal = u.scrolls[i].goal
         if goal >= 0.0 {

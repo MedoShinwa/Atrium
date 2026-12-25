@@ -4,6 +4,8 @@ namespace atrium.body
 pub const CTRL: u8 = 1
 pub const SHIFT: u8 = 2
 pub const ALT: u8 = 4
+/// The wheel is a touchpad: many small steps, one for each little way two fingers spread.
+pub const FINE: u8 = 8
 
 pub enum Ev {
     Move { x: f32, y: f32 }
@@ -13,6 +15,8 @@ pub enum Ev {
     Cancel
     Wheel { x: f32, y: f32, dx: f32, dy: f32, mods: u8 }
     Pinch { x: f32, y: f32, by: f32, dx: f32, dy: f32 }
+    /// The fingers of a pinch have gone.
+    Pinched
     Leave
     Key { name: str, mods: u8 }
     Text(str)
@@ -47,6 +51,7 @@ pub fn hand(mut b: Body, move ev: Ev) needs { std.sys.Fs } {
         .Cancel => { b.press = .None; b.u.dragging = false; b.u.drag = ""; b.dirty = true; let a = b.app.active; let _ = a; tell(mut b, "board", ["cancel"]) },
         .Wheel { x, y, dx, dy, mods } => wheel(mut b, x, y, dx, dy, mods),
         .Pinch { x, y, by, dx, dy } => pinch(mut b, x, y, by, dx, dy),
+        .Pinched => { b.dirty = true; b.grow = 0.0; let_go(mut b) },
         .Leave => if b.press is .None { b.u.over = false; b.u.px = -1.0; b.u.py = -1.0; b.tip = .None; b.tip_at = 0.0; b.dirty = true },
         .Key { name, mods } => key(mut b, name, mods),
         .Text(t) => typed(mut b, t),
@@ -54,6 +59,9 @@ pub fn hand(mut b: Body, move ev: Ev) needs { std.sys.Fs } {
         .Active(on) => { b.active = on; b.dirty = true; if !on { b.press = .None; commit(mut b); if b.app.dirty.len() > 0 { tell(mut b, "flush", []) } } },
     }
 }
+
+/// No fingers hold a page any more: what waited for that is done now.
+priv fn let_go(mut b: Body) { for i in 0..b.films.len() { if b.films[i].held { b.films[i].held = false; b.films[i].zoomed = b.app.now; b.dirty = true } } }
 
 /// `a,b` for messages that hang a menu from where they were pressed.
 priv fn at_text(x: f32, y: f32) -> str { "${x.to_i64()},${y.to_i64()}" }
@@ -96,8 +104,12 @@ priv fn moved(mut b: Body, x: f32, y: f32) needs { std.sys.Fs } {
     }
     let p = p0.clone()
     let far = std.f32.abs(x - p.x0) + std.f32.abs(y - p.y0)
-    let dt = std.f64.max(b.app.now - p.last, 1.0).to_f32()
-    let q = Press { x, y, last: b.app.now, moved: p.moved || far > (if p.touch { 11.0 } else { 5.0 }), vx: p.vx * 0.6 + (x - p.x) / dt * 400.0, vy: p.vy * 0.6 + (y - p.y) / dt * 400.0, ..p.clone() }
+    // Where it was during the last tenth of a second: how fast it goes is read from that, because
+    // two reports in a row can be so close together that a tremble looks like a leap.
+    let trail: Vec<(f64, f32, f32)> = [v for v in p.trail if v.0 > b.app.now - 100.0]
+    if trail.len() > 24 { trail = [trail[i] for i in trail.len() - 24..trail.len()] }
+    trail.push((b.app.now, x, y))
+    let q = Press { x, y, last: b.app.now, trail, moved: p.moved || far > (if p.touch { 11.0 } else { 5.0 }), ..p.clone() }
     if q.moved && q.doing is .Wait {
         // A finger that moves scrolls; a mouse that moves carries.
         if q.touch && !q.z.drag.starts_with("tab:") {
@@ -108,7 +120,7 @@ priv fn moved(mut b: Body, x: f32, y: f32) needs { std.sys.Fs } {
     // A finger that rested, and got the menu, but then moves on wanted to carry this after all.
     if q.doing is .Held && far > 26.0 && !q.z.drag.is_empty() && !q.z.drag.starts_with("=") { b.app.menu = .None; q.doing = .Drag; b.u.drag = q.z.drag.clone(); b.u.dragging = true }
     match q.doing {
-        .Pan(i) => { let k = b.u.scrolls[i].key.starts_with("|"); let _ = b.u.scroll_by(i, if k { p.x - x } else { p.y - y }); b.dirty = true },
+        .Pan(i) => { let k = b.u.scrolls[i].key.starts_with("|"); let _ = b.u.scroll_by(i, if k { p.x - x } else { p.y - y }); if b.u.scrolls[i].key.starts_with("film:") { film_shift(mut b, i, p.x - x) }; b.dirty = true },
         .Field => { let at = b.u.field_hit(x); if b.u.input is .Some(n) { b.u.input = .Some(atrium.ui.Input { b: at, ..n.clone() }) }; b.dirty = true },
         .Slide => slide(mut b, q, x),
         .Grip(s) => { if s == 0 { b.u.lw = vein.within32(b.u.lw + x - p.x, 180.0, b.u.w * 0.5) } else { b.u.rw = vein.within32(b.u.rw - x + p.x, 200.0, b.u.w * 0.5) }; b.dirty = true },
@@ -129,6 +141,16 @@ priv fn moved(mut b: Body, x: f32, y: f32) needs { std.sys.Fs } {
         _ => (),
     }
     b.press = .Some(q)
+}
+
+/// How fast a finger goes, in units a second, over the last tenth of a second.
+priv fn pace(p: Press, now: f64) -> (f32, f32) {
+    let v: Vec<(f64, f32, f32)> = [q for q in p.trail if q.0 > now - 100.0]
+    if v.len() < 2 { return (0.0, 0.0) }
+    let (a, z) = (v[0], v[v.len() - 1])
+    let dt = (z.0 - a.0).to_f32() / 1000.0
+    if dt < 0.008 { return (0.0, 0.0) }
+    ((z.1 - a.1) / dt, (z.2 - a.2) / dt)
 }
 
 priv fn hover_of(b: Body, w: u8) -> i64 { if w == 1 { b.app.caps.hover } else { b.app.circ.hover } }
@@ -166,11 +188,14 @@ pub fn down(mut b: Body, x: f32, y: f32, btn: u8, clicks: u64, touch: bool, mods
     b.tip_at = 0.0
     b.menu_at = -1
     b.dirty = true
+    b.swell = .None
+    for i in 0..b.films.len() { b.films[i].aim = 0.0 }
+    let_go(mut b)
     if b.app.touch != touch { b.app.touch = touch }
     for i in 0..b.u.scrolls.len() { b.u.scrolls[i].v = 0.0; b.u.scrolls[i].goal = -1.0 }
     let .Some(k) = atrium.ui.at(b.u.zones, x, y) else { commit(mut b); return }
     let z = b.u.zones[k].clone()
-    let p = Press { z: z.clone(), x0: x, y0: y, x, y, t: b.app.now, btn, touch, moved: false, doing: .Wait, vx: 0.0, vy: 0.0, last: b.app.now, mods, clicks }
+    let p = Press { z: z.clone(), x0: x, y0: y, x, y, t: b.app.now, btn, touch, moved: false, doing: .Wait, trail: [(b.app.now, x, y)], last: b.app.now, mods, clicks }
     // Pressing anywhere else finishes what was being typed.
     let same = if z.hit is .Slot(i) { b.u.input is .Some(n) && i < b.u.slots.len() && n.key == b.u.slots[i].key } else { false }
     if !same && !(z.hit is .Tap(.Do(d)) && d.starts_with("find-")) { commit(mut b) }
@@ -237,7 +262,7 @@ pub fn up(mut b: Body, x: f32, y: f32, mods: u8) needs { std.sys.Fs } {
     b.dirty = true
     let inside = atrium.ui.inside(p.z, x, y)
     match p.doing {
-        .Pan(i) => if b.app.now - p.last < 60.0 { let v = if b.u.scrolls[i].key.starts_with("|") { -p.vx } else { -p.vy }; if std.f32.abs(v) > 60.0 { b.u.scrolls[i].v = vein.within32(v, -5000.0, 5000.0) } } else { swipe(mut b, p, x) },
+        .Pan(i) => if b.app.now - p.last < 60.0 { let (vx, vy) = pace(p, b.app.now); let v = if b.u.scrolls[i].key.starts_with("|") { -vx } else { -vy }; if std.f32.abs(v) > 60.0 { b.u.scrolls[i].v = vein.within32(v, -6000.0, 6000.0) } } else { swipe(mut b, p, x) },
         .Grip(s) => { send(mut b, .Set { key: if s == 0 { "lw" } else { "rw" }, val: "${(if s == 0 { b.u.lw } else { b.u.rw }).to_i64()}" }, "") },
         .Wall(_) => { atrium.app.remember(mut b.app); settle(mut b) },
         .Map(w) => { tell(mut b, "graph", ["$w", "up", "${x - p.z.x}", "${y - p.z.y}", "0", if mods & CTRL != 0 { "1" } else { "0" }]) },
@@ -601,9 +626,9 @@ priv fn wheel(mut b: Body, x: f32, y: f32, dx: f32, dy: f32, mods: u8) needs { s
     let k = atrium.ui.at(b.u.zones, x, y)
     if k is .Some(i) {
         let z = b.u.zones[i].clone()
-        if z.hit is .Graph(w) { tell(mut b, "graph", ["$w", "zoom", "${x - z.x}", "${y - z.y}", "${std.f64.exp((-dy).to_f64() * 0.0022)}"]); b.dirty = true; return }
+        if z.hit is .Graph(w) { swell(mut b, w, x - z.x, y - z.y, -dy * 0.0022); return }
         if z.hit is .Board {
-            if mods & CTRL != 0 { tell(mut b, "board", ["zoom", "${x - z.x}", "${y - z.y}", "${std.f64.exp((-dy).to_f64() * 0.0022)}"]) } else { let (px, py) = if mods & SHIFT != 0 { (dy, dx) } else { (dx, dy) }; tell(mut b, "board", ["pan", "$px", "$py"]) }
+            if mods & CTRL != 0 { swell(mut b, 0, x - z.x, y - z.y, -dy * (if mods & FINE != 0 { 0.0028f32 } else { 0.0022f32 })) } else { let (px, py) = if mods & SHIFT != 0 { (dy, dx) } else { (dx, dy) }; tell(mut b, "board", ["pan", "$px", "$py"]) }
             b.dirty = true
             return
         }
@@ -611,8 +636,7 @@ priv fn wheel(mut b: Body, x: f32, y: f32, dx: f32, dy: f32, mods: u8) needs { s
     }
     if mods & CTRL != 0 && b.app.stage is .Ready && b.app.modal is .None {
         // Ctrl and the wheel change the size of the text being read.
-        let s = vein.within64(pref_f(b.app, "size") + (if dy < 0.0 { 1.0 } else { -1.0 }), 13.0, 24.0)
-        send(mut b, .Set { key: "size", val: "${s.to_i64()}" }, "")
+        if mods & FINE != 0 { enlarge(mut b, -dy * 0.0028) } else { b.grow = 0.0; enlarge(mut b, if dy < 0.0 { STEP } else { -STEP }) }
         return
     }
     if b.u.scroll_at(x, y) is .Some(i) {
@@ -624,13 +648,36 @@ priv fn wheel(mut b: Body, x: f32, y: f32, dx: f32, dy: f32, mods: u8) needs { s
 priv fn pinch(mut b: Body, x: f32, y: f32, by: f32, dx: f32, dy: f32) needs { std.sys.Fs } {
     b.press = .None
     b.dirty = true
+    b.swell = .None
+    // What the fingers began on is theirs until they let go, wherever they wander.
+    if b.films.find_index({ f => f.held }) is .Some(f) { film_zoom(mut b, f, by, x, y, dx, dy); return }
     if atrium.ui.at(b.u.zones, x, y) is .Some(i) {
         let z = b.u.zones[i].clone()
-        if z.hit is .Graph(w) { tell(mut b, "graph", ["$w", "zoom", "${x - z.x}", "${y - z.y}", "$by"]); tell(mut b, "graph", ["$w", "pan", "${-dx}", "${-dy}"]); return }
-        if z.hit is .Board { tell(mut b, "board", ["cancel"]); tell(mut b, "board", ["zoom", "${x - z.x}", "${y - z.y}", "$by"]); tell(mut b, "board", ["pan", "${-dx}", "${-dy}"]); return }
-        if z.hit is .Film { film_zoom(mut b, by, x, y); return }
+        if z.hit is .Graph(w) { tell(mut b, "graph", ["$w", "zoom", "${x - dx - z.x}", "${y - dy - z.y}", "$by"]); tell(mut b, "graph", ["$w", "pan", "${-dx}", "${-dy}"]); return }
+        if z.hit is .Board { tell(mut b, "board", ["cancel"]); tell(mut b, "board", ["zoom", "${x - dx - z.x}", "${y - dy - z.y}", "$by"]); tell(mut b, "board", ["pan", "${-dx}", "${-dy}"]); return }
+        if z.hit is .Film { if film_at(b, x, y) is .Some(f) { b.films[f].aim = 0.0; b.films[f].held = true; film_zoom(mut b, f, by, x, y, dx, dy); return } }
     }
-    if b.u.scroll_at(x, y) is .Some(i) { let _ = b.u.scroll_by(i, -dy) }
+    if b.u.scroll_at(x, y) is .Some(i) {
+        let _ = b.u.scroll_by(i, -dy)
+        // Two fingers on a page of text make its letters larger.
+        if b.u.scrolls[i].key.starts_with("page:") { enlarge(mut b, std.f32.ln(std.f32.max(by, 0.01))) }
+    }
+}
+
+/// How much two fingers spread for the next size of letters.
+const STEP: f32 = 0.06
+
+/// Makes the letters of the text larger or smaller, a size at a time however small the steps are.
+priv fn enlarge(mut b: Body, by: f32) needs { std.sys.Fs } {
+    b.grow += by
+    // Half a step of a hand that trembles changes nothing.
+    let n = std.f32.trunc((b.grow + (if b.grow > 0.0 { 0.0005f32 } else { -0.0005f32 })) / STEP)
+    if n == 0.0 { return }
+    b.grow -= n * STEP
+    let was = pref_f(b.app, "size")
+    let s = vein.within64(was + n.to_f64(), 13.0, 24.0)
+    if s == 13.0 || s == 24.0 { b.grow = 0.0 }
+    if s != was { send(mut b, .Set { key: "size", val: "${s.to_i64()}" }, "") }
 }
 
 // ── Fields ──────────────────────────────────────────────────────────────────────────────────
@@ -779,6 +826,8 @@ pub fn key(mut b: Body, k: str, mods: u8) needs { std.sys.Fs } {
             _ => (),
         }
     }
+    // On to the next place, and with Shift back, also when the field for it has no caret.
+    if k == "F3" { if finding(b) { send(mut b, .Do(if shift { "find-prev" } else { "find-next" }), ""); return }; if film_here(b) is .Some(i) { if b.films[i].hunt is .Some(_) { let p = b.films[i].path.clone(); film_do(mut b, p, if shift { "find-prev" } else { "find-next" }, ""); return } } }
     let special = ctrl || mods & ALT != 0 || (k.starts_with("F") && k.len() > 1)
     if special && !(ctrl && mods & ALT != 0 && k.len() == 1 && b.u.input is .Some(_)) {
         let c = combo(k, mods)
@@ -853,7 +902,8 @@ priv fn menu_key(mut b: Body, k: str, n: u64) needs { std.sys.Fs } {
 priv fn escape(mut b: Body) needs { std.sys.Fs } {
     if b.card is .Some(_) { close_card(mut b); return }
     if b.app.modal is .None && b.app.menu is .None && b.app.pal is .None && chat_key(mut b, "Escape", 0) { return }
-    if ed_here(mut b) is .Some(i) { if b.eds[i].find is .Some(_) { b.eds[i].find = .None; b.eds[i].focused = true; return } }
+    if b.app.modal is .Some(_) || b.app.menu is .Some(_) || b.app.pal is .Some(_) { tell(mut b, "escape", []); return }
+    if ed_behind(mut b) is .Some(i) { if b.eds[i].find is .Some(_) { let f = !reading(b); b.eds[i].find = .None; if f { b.eds[i].focused = true }; return } }
     if film_escape(mut b) { return }
     b.pick = .None
     tell(mut b, "escape", [])
@@ -1016,14 +1066,28 @@ priv fn own(mut b: Body, id: str, val: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn find_do(mut b: Body, id: str, val: str) needs { std.sys.Fs } {
-    let .Some(i) = ed_here(mut b) else { return }
+    let .Some(i) = ed_behind(mut b) else { return }
     let .Some(f0) = b.eds[i].find else { return }
     let f = f0.clone()
     let now = b.app.now
+    if id == "find-type" { b.sought = val.clone() }
+    if reading(b) {
+        // The page looks for itself when it is drawn; here it is only told what, and which one.
+        let n = b.found.hits.len()
+        match id {
+            "find-type" => b.eds[i].find = .Some(atrium.ed.Find { q: val.clone(), ..f }),
+            "find-next" => if n > 0 { b.eds[i].find = .Some(atrium.ed.Find { at: if b.found.met { (f.at + 1) % n } else { std.num.min(f.at, n - 1) }, ..f }); b.found.go = true; b.found.met = true },
+            "find-prev" => if n > 0 { b.eds[i].find = .Some(atrium.ed.Find { at: (f.at + n - 1) % n, ..f }); b.found.go = true; b.found.met = true },
+            "find-case" => { let c = !f.cased; b.eds[i].find = .Some(atrium.ed.Find { cased: c, ..f }) },
+            "find-close" => { b.eds[i].find = .None; b.u.input = .None },
+            _ => (),
+        }
+        return
+    }
     match id {
         "find-type" => { b.eds[i].find = .Some(atrium.ed.Find { q: val.clone(), ..f }); b.eds[i].seek(); b.eds[i].seek_go(0) },
-        "find-next" => b.eds[i].seek_go(1),
-        "find-prev" => b.eds[i].seek_go(-1),
+        "find-next" => { let on = b.eds[i].on_find(); if !on { b.eds[i].seek() }; b.eds[i].seek_go(if on { 1 } else { 0 }) },
+        "find-prev" => { if !b.eds[i].on_find() { b.eds[i].seek() }; b.eds[i].seek_go(-1) },
         "find-case" => { let c = !f.cased; b.eds[i].find = .Some(atrium.ed.Find { cased: c, ..f }); b.eds[i].seek() },
         "find-rep" => { let c = !f.open_rep; b.eds[i].find = .Some(atrium.ed.Find { open_rep: c, ..f }) },
         "find-close" => { b.eds[i].find = .None; b.u.input = .None; b.eds[i].focused = true },
@@ -1141,6 +1205,8 @@ pub fn settle(mut b: Body) needs { std.sys.Fs } {
         let v = std.mem.replace(mut b.app.fx, Vec.new<atrium.app.Fx>())
         for f in v { one(mut b, f) }
     }
+    // Keys go to what is open on top, not to a search field beneath it.
+    if b.app.modal is .Some(_) { if b.u.input is .Some(n) { if n.key == "find" || n.key == "replace" || n.key == "filmfind" { b.u.input = .None } } }
 }
 
 priv fn a0(f: atrium.app.Fx, i: u64) -> str { f.args.get_cloned(i) ?? "" }
@@ -1201,9 +1267,20 @@ priv fn one(mut b: Body, f: atrium.app.Fx) needs { std.sys.Fs } {
             }
         },
         "look" => restyle(mut b),
-        "find" => if ed_here(mut b) is .Some(i) {
+        // In a cell that is read, the same bar looks through the page as it is shown.
+        "find" => if reading(b) && ed_behind(mut b) is .Some(_) {
+            let .Some(i) = ed_behind(mut b) else { return }
+            let w = picked(b)
+            let old = if b.eds[i].find is .Some(o) { o.clone() } else { atrium.ed.Find { q: b.sought.clone(), rep: "", at: 0, hits: [], cased: false, open_rep: false } }
+            if !w.is_empty() && w.len() < 200 && !w.contains("\n") { old.q = w.clone(); b.sought = w; if b.pick is .Some(p) { b.found.from = .Some(if p.t0 < p.t1 || p.t0 == p.t1 && p.a <= p.b { (p.t0, p.a) } else { (p.t1, p.b) }) }; b.pick = .None } else { b.found.from = .None }
+            b.found.key = ""
+            b.eds[i].find = .Some(old)
+            b.u.input = .None
+            b.u.want = "find"
+        } else if ed_here(mut b) is .Some(i) {
             let (a, z) = b.eds[i].span()
-            let q = if a != z && z - a < 200 && !b.eds[i].text[a..z].contains("\n") { b.eds[i].text[a..z].clone() } else if b.eds[i].find is .Some(o) { o.q.clone() } else { "" }
+            let q = if a != z && z - a < 200 && !b.eds[i].text[a..z].contains("\n") { b.eds[i].text[a..z].clone() } else if b.eds[i].find is .Some(o) { o.q.clone() } else { b.sought.clone() }
+            b.sought = q.clone()
             b.eds[i].find = .Some(atrium.ed.Find { q, rep: "", at: 0, hits: [], cased: false, open_rep: false })
             b.eds[i].seek()
             b.u.input = .None

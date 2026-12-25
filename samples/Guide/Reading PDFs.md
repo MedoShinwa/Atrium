@@ -3,7 +3,7 @@ tags: [guide]
 ---
 Open [[Circulation.pdf]] and try it there.
 
-- Turn the wheel to scroll, hold **Ctrl** and turn it to zoom, or pinch on a touch screen.
+- Turn the wheel to scroll, hold **Ctrl** and turn it to zoom, or use two fingers on the touchpad or the screen.
 - The first button above the page opens the side strip with small pages, the table of contents and your stains.
 - **Ctrl + F** searches the PDF.
 

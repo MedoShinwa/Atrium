@@ -8,7 +8,7 @@ struct Seat {
     h: u64
     k: f32
     cursor: [u64; 5]
-    fingers: Vec<(u64, f32, f32)>
+    fingers: atrium.body.Fingers
     clicks: u64
     click_at: f64
     click_x: f32
@@ -162,7 +162,7 @@ fn got(mut s: Seat, h: u64, m: u32, w: u64, l: i64) -> Option<i64> needs { glass
         0x0200 => {
             if !s.tracking { let k = glass.Track { size: 24, flags: 2, hwnd: h, hover: 0, pad: 0 }; let _ = glass.Win.track(mut k); s.tracking = true }
             let (x, y) = at_of(s, l)
-            if s.fingers.len() == 0 { hand(mut s, .Move { x, y }) }
+            if s.fingers.down.len() == 0 { hand(mut s, .Move { x, y }) }
             return .Some(0)
         },
         0x02A3 => { s.tracking = false; hand(mut s, .Leave); return .Some(0) },
@@ -178,8 +178,13 @@ fn got(mut s: Seat, h: u64, m: u32, w: u64, l: i64) -> Option<i64> needs { glass
         0x020B => { hand(mut s, .Key { name: if (w >> 16) & 1 != 0 { "ArrowLeft" } else { "ArrowRight" }, mods: 4 }); return .Some(1) },
         0x020A | 0x020E => {
             let (x, y) = from_screen(s, h, l)
-            let d = high((w & 0xFFFFFFFF).to_i64()).to_f32() * 0.9
-            hand(mut s, if m == 0x020E { .Wheel { x, y, dx: d, dy: 0.0, mods: mods() } } else if mods() & 2 != 0 { .Wheel { x, y, dx: -d, dy: 0.0, mods: 0 } } else { .Wheel { x, y, dx: 0.0, dy: -d, mods: mods() } })
+            let raw = high((w & 0xFFFFFFFF).to_i64())
+            let d = raw.to_f32() * 0.9
+            // Fingers that spread on a touchpad come as Ctrl and the wheel. Some touchpads tell of Ctrl
+            // only here, not as a key; and their steps are smaller than the notch of a wheel.
+            let q = mods() | (if w & 0x0008 != 0 { 1u8 } else { 0u8 })
+            if raw % 120 != 0 || (q & 1 != 0 && glass.Win.key_state(0x11) >= 0) { q |= atrium.body.FINE }
+            hand(mut s, if m == 0x020E { .Wheel { x, y, dx: d, dy: 0.0, mods: q } } else if q & 2 != 0 { .Wheel { x, y, dx: -d, dy: 0.0, mods: 0 } } else { .Wheel { x, y, dx: 0.0, dy: -d, mods: q } })
             return .Some(0)
         },
         0x0245 | 0x0246 | 0x0247 | 0x024C => if finger(mut s, h, m, w, l, t) { return .Some(0) },
@@ -239,8 +244,7 @@ fn got(mut s: Seat, h: u64, m: u32, w: u64, l: i64) -> Option<i64> needs { glass
 /// middle of anything while it tells. Of a pointer on the move only the latest place counts.
 fn hand(mut s: Seat, move e: atrium.body.Ev) needs { glass.Win } {
     let t = glass.now()
-    if e is .Move { .. } { let n = s.inbox.len(); if n > 0 { if s.inbox[n - 1].1 is .Move { .. } { s.inbox[n - 1] = (t, e); return } } }
-    s.inbox.push((t, e))
+    atrium.body.line_up(mut s.inbox, t, e)
 }
 
 fn is_ours(s: Seat, k: str) -> bool { for c in atrium.app.commands() { if atrium.app.key_for(s.o.b.app, c) == k { return true } }; !s.o.b.app.binding.is_empty() }
@@ -254,36 +258,16 @@ fn count(mut s: Seat, x: f32, y: f32, t: f64) -> u64 needs { glass.Win } {
     s.clicks
 }
 
-/// Fingers: one points, two pinch and pan.
+/// Whether a message was about a finger. A pen and a mouse go on as the mouse.
 fn finger(mut s: Seat, h: u64, m: u32, w: u64, l: i64, t: f64) -> bool needs { glass.Win } {
     let id = w & 0xFFFF
     let kind: u32 = 0
     let _ = glass.Win.pointer_type(id.to_u32(), mut kind)
-    let known = s.fingers.find_index { f => f.0 == id }
-    if kind != 2 && known is .None { return false }
+    if kind != 2 && !s.fingers.knows(id) { return false }
     let (x, y) = from_screen(s, h, l)
-    if m == 0x0246 {
-        s.fingers.push((id, x, y))
-        if s.fingers.len() == 1 { let n = count(mut s, x, y, t); hand(mut s, .Down { x, y, btn: 0, clicks: n, touch: true, mods: 0 }) } else { hand(mut s, .Cancel) }
-        return true
-    }
-    let .Some(i) = known else { return kind == 2 }
-    if m == 0x0247 || m == 0x024C {
-        let lone = s.fingers.len() == 1
-        s.fingers.retain { f => f.0 != id }
-        if lone { hand(mut s, if m == 0x0247 { .Up { x, y, mods: 0 } } else { .Cancel }) }
-        return true
-    }
-    if s.fingers.len() == 1 { s.fingers[0] = (id, x, y); hand(mut s, .Move { x, y }); return true }
-    if i > 1 { return true }
-    let (a, b) = (s.fingers[0], s.fingers[1])
-    let far = std.f32.max(std.f32.sqrt((a.1 - b.1) * (a.1 - b.1) + (a.2 - b.2) * (a.2 - b.2)), 20.0)
-    let (mx, my) = ((a.1 + b.1) / 2.0, (a.2 + b.2) / 2.0)
-    s.fingers[i] = (id, x, y)
-    let (c, d) = (s.fingers[0], s.fingers[1])
-    let far2 = std.f32.max(std.f32.sqrt((c.1 - d.1) * (c.1 - d.1) + (c.2 - d.2) * (c.2 - d.2)), 20.0)
-    let (nx, ny) = ((c.1 + d.1) / 2.0, (c.2 + d.2) / 2.0)
-    hand(mut s, .Pinch { x: nx, y: ny, by: far2 / far, dx: nx - mx, dy: ny - my })
+    let what: atrium.body.Touch = match m { 0x0246 => .Down, 0x0247 => .Up, 0x024C => .Lost, _ => .Move }
+    let n = if m == 0x0246 && s.fingers.down.len() == 0 { count(mut s, x, y, t) } else { 1 }
+    if s.fingers.tell(id, what, x, y, n) is .Some(e) { hand(mut s, e) }
     true
 }
 
@@ -735,7 +719,7 @@ fn live() -> u8 needs { glass.Win, glass.Net, Com, std.sys.Fs, std.sys.Clock, st
     }
     let k = glass.Win.system_dpi().to_f32() / 96.0
     let s = Seat {
-        o: atrium.run.World.new(), h: 0, k, cursor: [glass.Win.cursor(0, CURSORS[0]), glass.Win.cursor(0, CURSORS[1]), glass.Win.cursor(0, CURSORS[2]), glass.Win.cursor(0, CURSORS[3]), glass.Win.cursor(0, CURSORS[4])], fingers: [], clicks: 0, click_at: 0.0, click_x: 0.0, click_y: 0.0,
+        o: atrium.run.World.new(), h: 0, k, cursor: [glass.Win.cursor(0, CURSORS[0]), glass.Win.cursor(0, CURSORS[1]), glass.Win.cursor(0, CURSORS[2]), glass.Win.cursor(0, CURSORS[3]), glass.Win.cursor(0, CURSORS[4])], fingers: atrium.body.Fingers.new(), clicks: 0, click_at: 0.0, click_x: 0.0, click_y: 0.0,
         tracking: false, fonts: [], spot: ([], 0), blind: false, hot_max: false, high: 0, inner: false, files: [], handed: "", look_at: 0.0, watch: 0, closing: false, beat: 0, small: false, inbox: [], rest_at: 0.0, net: Net.new(), calls: [], ear: Ear.new(),
     }
     s.o.b.app.now = glass.now()

@@ -83,11 +83,11 @@ The right panel lists the links in both directions, and places that mention the 
 
 `"exact words"`, `-not`, `one OR other`, `tag:#name`, `path:folder`, `file:name`, `todo:`, `done:`, `[property:value]`, `/regular expression/`
 
-**Ctrl + F** finds and replaces in the open cell, and finds in the open PDF or in open slides.
+**Ctrl + F** finds in the open cell, whether you look at it in Write, Source or Read, and in an open PDF or open slides. Every match is marked and counted. **Enter** or **F3** goes to the next one, **Shift + Enter** or **Shift + F3** to the one before, **Escape** closes the search. Words you have selected are looked for right away. The arrow at the left of the field opens *Replace*, in Write and Source.
 
 ## The map
 
-**Ctrl + G**. Drag to move, turn the wheel or pinch to zoom, drag a cell to pull it about, click it to open it. The blood keeps its pace however far you pull. The button at the top right filters what is shown.
+**Ctrl + G**. Drag to move, turn the wheel or use two fingers to zoom, drag a cell to pull it about, click it to open it. The blood keeps its pace however far you pull. The button at the top right filters what is shown.
 
 ## Petri dishes
 
@@ -95,7 +95,7 @@ Double-click an empty place for a new card and drag files in from the tree. Clic
 
 ## PDFs
 
-- Scroll with the wheel, zoom with **Ctrl** and the wheel or by pinching.
+- Scroll with the wheel, zoom with **Ctrl** and the wheel, or with two fingers on the touchpad or the screen.
 - The first button opens the side strip: small pages, the table of contents, your stains.
 - Type a page number in the field and press Enter to go there.
 - Pick words and choose a colour to **stain** them. The words are saved as a quote with a link in a cell beside the PDF, called *name stains*. The PDF is never changed. Write what you like under the quote; delete the quote and the stain is gone.
@@ -234,7 +234,7 @@ What can be in it: headings, which also stand in the contents beside the documen
 
 ## Touch
 
-Everything grows when you use a finger or a pen. Press and hold for the menu, swipe from the edges for the panels, pinch to zoom. In text, press and hold to pick a word, then pull the handles. The bar at the bottom has the writing tools and a button for the on-screen keyboard.
+Everything grows when you use a finger or a pen. Press and hold for the menu, swipe from the edges for the panels. Two fingers zoom a PDF, slides, a dish or the map, and make the text of a cell larger or smaller; on a touchpad too. In text, press and hold to pick a word, then pull the handles. The bar at the bottom has the writing tools and a button for the on-screen keyboard.
 
 ## Keeping things safe
 

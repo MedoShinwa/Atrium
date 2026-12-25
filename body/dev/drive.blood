@@ -26,6 +26,13 @@ fn fonts(mut q: Seat) needs { std.sys.Fs } {
     }
 }
 
+/// One finger's news, in whole pixels of the screen as Windows tells it.
+fn finger(mut v: Vec<(f64, atrium.body.Ev)>, k: f32, mut f: atrium.body.Fingers, id: u64, what: atrium.body.Touch, x: f32, y: f32) {
+    if f.tell(id, what, std.f32.floor(x * k + 0.5) / k, std.f32.floor(y * k + 0.5) / k, 1) is .Some(e) { atrium.body.line_up(mut v, 0.0, e) }
+}
+
+fn told(mut q: Seat, mut v: Vec<(f64, atrium.body.Ev)>) needs { std.sys.Fs } { for e in std.mem.replace(mut v, Vec.new<(f64, atrium.body.Ev)>()) { atrium.body.hand(mut q.o.b, e.1.clone()) } }
+
 fn pump(mut q: Seat, ms: f64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, atrium.disk.Walk } {
     let end = q.now + ms
     let guard: u64 = 0
@@ -86,6 +93,33 @@ fn shot(q: Seat, path: str) needs { std.sys.Fs } fails { std.sys.IoError, image.
 
 fn n(v: Vec<str>, i: u64) -> f32 { (std.num.parse_f64(v.get_cloned(i) ?? "") ?? 0.0).to_f32() }
 
+/// The area that scrolls under a point: its name, where it is and where it is going.
+fn under(q: Seat, x: f32, y: f32) -> (str, f32, f32) { if q.o.b.u.scroll_at(x, y) is .Some(i) { (q.o.b.u.scrolls[i].key.clone(), q.o.b.u.scrolls[i].at, q.o.b.u.scrolls[i].goal) } else { ("nothing", 0.0, 0.0) } }
+
+/// Which point of the document is under a point of the window: page, and points from its corner.
+fn paper(q: Seat, i: u64, x: f32, y: f32) -> (u64, f32, f32) {
+    let f: view atrium.film.Film = q.o.b.films[i]
+    let at = under(q, x, y).1
+    let p = f.page_at(y - f.box.1 + at)
+    let o = corner(q, i, p, at)
+    (p, (x - o.0) / f.z, (y - o.1) / f.z)
+}
+
+fn corner(q: Seat, i: u64, p: u64, at: f32) -> (f32, f32) {
+    let f: view atrium.film.Film = q.o.b.films[i]
+    let (pw, _) = f.size(p)
+    let wide = f.widest() * f.z
+    let px = if wide + 28.0 > f.box.2 { f.box.0 + 14.0 + (wide - pw) / 2.0 - f.sx } else { f.box.0 + (f.box.2 - pw) / 2.0 }
+    (px, f.box.1 - at + f.top(p))
+}
+
+fn screen(q: Seat, i: u64, a: (u64, f32, f32)) -> (f32, f32) {
+    let f: view atrium.film.Film = q.o.b.films[i]
+    let at = q.o.b.u.scrolls[q.o.b.u.scrolls.find_index({ s => s.key == "film:${f.id}" }) ?? 0].at
+    let o = corner(q, i, a.0, at)
+    (o.0 + a.1 * f.z, o.1 + a.2 * f.z)
+}
+
 fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? () }
 
 fn mods(s: str) -> u8 { let m: u8 = 0; if s.contains("c") { m = m | 1 }; if s.contains("s") { m = m | 2 }; if s.contains("a") { m = m | 4 }; m }
@@ -140,6 +174,97 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.En
                 "move" => atrium.body.hand(mut q.o.b, .Move { x: n(v, 1), y: n(v, 2) }),
                 "up" => atrium.body.hand(mut q.o.b, .Up { x: n(v, 1), y: n(v, 2), mods: 0 }),
                 "wheel" => atrium.body.hand(mut q.o.b, .Wheel { x: n(v, 1), y: n(v, 2), dx: 0.0, dy: n(v, 3), mods: mods(v.get_cloned(4) ?? "") }),
+                // Many turns of the wheel at once, as a touchpad sends them, watching that nothing goes back:
+                // x y, how far each, how many, how many between two pictures.
+                "sweep" => {
+                    let (x, y, d, many, each) = (n(v, 1), n(v, 2), n(v, 3), n(v, 4).to_u64(), std.num.max(n(v, 5).to_u64(), 1))
+                    atrium.body.hand(mut q.o.b, .Move { x, y })
+                    pump(mut q, 20.0)
+                    let a = under(q, x, y)
+                    let was = a.1
+                    let back: f32 = 0.0
+                    let i: u64 = 0
+                    let still: u64 = 0
+                    while still < 12 {
+                        for _ in 0..each { if i < many { atrium.body.hand(mut q.o.b, .Wheel { x, y, dx: 0.0, dy: d, mods: mods(v.get_cloned(6) ?? "") }) }; i += 1 }
+                        pump(mut q, 16.0)
+                        let c = under(q, x, y)
+                        let went = if d > 0.0 { c.1 - was } else { was - c.1 }
+                        if went < -0.6 { back = std.f32.max(back, -went); say("  back by ${-went} at ${was.to_i64()}, wanted ${c.2.to_i64()}\n") }
+                        if i >= many && std.f32.abs(went) < 0.05 { still += 1 } else { still = 0 }
+                        was = c.1
+                        if i > many + 2000 { break }
+                    }
+                    say("sweep ${a.0}: from ${a.1.to_i64()} to ${was.to_i64()}, asked ${(d * many.to_f32()).to_i64()}, ${if back > 0.0 { "BOUNCED $back" } else { "steady" }}\n")
+                    continue
+                },
+                // Two fingers on a document that is open: middle x y, how much larger in the end, over how many
+                // milliseconds, and how far the middle wanders. Says how far the paper slipped away under them.
+                "pinch" | "spread" => {
+                    let (x, y, by, ms) = (n(v, 1), n(v, 2), n(v, 3), std.f32.max(n(v, 4), 16.0))
+                    let (wx, wy) = (n(v, 5), n(v, 6))
+                    let start = q.o.b.films.find_index({ f => f.seen == q.o.b.u.frame }) ?? 0
+                    let a = paper(q, start, x, y)
+                    let z0 = q.o.b.films[start].z
+                    let (slip, jerk, step): (f32, f32, f32) = (0.0, 0.0, 0.0)
+                    let t: f32 = 0.0
+                    let (px, py, was): (f32, f32, f32) = (x, y, 1.0)
+                    let shots: u64 = 0
+                    let hand = atrium.body.Fingers.new()
+                    let k = q.o.b.u.k
+                    let post: Vec<(f64, atrium.body.Ev)> = []
+                    let half: f32 = if by > 1.0 { 60.0 } else { 160.0 }
+                    if v[0] == "pinch" { finger(mut post, k, mut hand, 1, .Down, x - half, y); finger(mut post, k, mut hand, 2, .Down, x + half, y) }
+                    while t < ms {
+                        // Windows tells of each finger by itself, several times between two pictures.
+                        for _ in 0..4u8 {
+                            t += 4.0
+                            let u = std.f32.min(t / ms, 1.0)
+                            let s = std.f32.exp(std.f32.ln(by) * u)
+                            let (nx, ny) = (x + wx * u, y + wy * u)
+                            if v[0] == "pinch" { finger(mut post, k, mut hand, 1, .Move, nx - half * s, ny); finger(mut post, k, mut hand, 2, .Move, nx + half * s, ny) } else { atrium.body.hand(mut q.o.b, .Wheel { x: nx, y: ny, dx: 0.0, dy: -std.f32.ln(s / was) / 0.0026, mods: 9 }) }
+                            px = nx
+                            py = ny
+                            was = s
+                        }
+                        told(mut q, mut post)
+                        let worst = q.worst
+                        q.worst = 0
+                        pump(mut q, 16.0)
+                        let took = q.worst.to_f32() / 1000000.0
+                        q.worst = std.num.max(q.worst, worst)
+                        if took > jerk { jerk = took }
+                        let f = screen(q, start, a)
+                        let e = std.f32.abs(f.0 - px) + std.f32.abs(f.1 - py)
+                        if e > slip { slip = e }
+                        shots += 1
+                        if v.len() > 7 && shots % 6 == 1 { shot(q, "${v[7]}$shots.png") catch { _ => () } }
+                    }
+                    if v[0] == "pinch" { finger(mut post, k, mut hand, 2, .Up, px, py); finger(mut post, k, mut hand, 1, .Move, px + 40.0, py + 90.0); finger(mut post, k, mut hand, 1, .Up, px + 40.0, py + 90.0) }
+                    told(mut q, mut post)
+                    let _ = step
+                    pump(mut q, 900.0)
+                    let f = screen(q, start, a)
+                    say("${v[0]}: ${z0} to ${q.o.b.films[start].z}, slipped at most $slip, in the end ${f.0 - px} across and ${f.1 - py} down, slowest picture $jerk ms\n")
+                    continue
+                },
+                // A finger that flicks: x, from y, to y, over how many milliseconds; it trembles as it leaves.
+                "flick" => {
+                    let (x, y0, y1, ms) = (n(v, 1), n(v, 2), n(v, 3), std.f32.max(n(v, 4), 16.0))
+                    atrium.body.hand(mut q.o.b, .Down { x, y: y0, btn: 0, clicks: 1, touch: true, mods: 0 })
+                    let a = under(q, x, y1)
+                    let t: f32 = 0.0
+                    while t < ms { t = std.f32.min(t + 8.0, ms); q.now += 8.0; q.o.b.app.now = q.now; atrium.body.hand(mut q.o.b, .Move { x, y: y0 + (y1 - y0) * t / ms }); if (t / 8.0).to_u64() % 2 == 0 { q.o.step(q.now); land(mut q) } }
+                    // The last reports of a finger come close together, and it rolls back a little.
+                    for k in 1..4u64 { q.now += 0.2; q.o.b.app.now = q.now; atrium.body.hand(mut q.o.b, .Move { x, y: y1 + (if y1 > y0 { -0.9f32 } else { 0.9f32 }) * k.to_f32() }) }
+                    atrium.body.hand(mut q.o.b, .Up { x, y: y1, mods: 0 })
+                    let was = under(q, x, y1).1
+                    let from = was
+                    let back: f32 = 0.0
+                    for _ in 0..90u64 { pump(mut q, 16.0); let c = under(q, x, y1).1; let went = if y1 < y0 { c - was } else { was - c }; if went < -0.6 { back += -went }; was = c }
+                    say("flick ${a.0}: ${a.1.to_i64()}, let go at ${from.to_i64()}, came to ${was.to_i64()}, ${if back > 0.0 { "BOUNCED $back" } else { "steady" }}\n")
+                    continue
+                },
                 "type" => { let i: u64 = 0; while i < rest.len() { let e = atrium.ed.step_from(rest, i, true); atrium.body.hand(mut q.o.b, .Text(rest[i..e].clone())); pump(mut q, 20.0); i = e } },
                 "key" => atrium.body.hand(mut q.o.b, .Key { name: v[1].clone(), mods: mods(v.get_cloned(2) ?? "") }),
                 "do" => atrium.body.send(mut q.o.b, .Do(rest), ""),

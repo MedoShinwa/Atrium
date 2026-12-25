@@ -116,6 +116,7 @@ There are two sets. Choose one in *Vitals* under *Keys*, where you can also chan
 | Enter | Continues a list, a quote or a table |
 | Ctrl + Z, Ctrl + Y | Undo, redo |
 | Ctrl + click | Opens a link in a new tab |
+| F3, Shift + F3 | Next or previous match, after Ctrl + F |
 | Ctrl + wheel | Larger or smaller text |
 | Escape | Closes what is open on top |
 """ % "\n".join(rows)

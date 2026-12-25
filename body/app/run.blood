@@ -3,12 +3,12 @@ namespace atrium.run
 
 /// `parts` are the pieces of the window that were just painted. There is no copy of the whole
 /// window: Windows keeps one of its own, and a second would be the largest thing in memory.
-pub struct World { b: atrium.body.Body, d: atrium.disk.Disk, parts: Vec<vein.Surface>, room: Vec<u64>, n: u64, big: f64, tidy: f64, w: u64, h: u64, last: f64, painted: bool, busy: bool, smooth: bool }
+pub struct World { b: atrium.body.Body, d: atrium.disk.Disk, parts: Vec<vein.Surface>, room: Vec<u64>, n: u64, big: f64, tidy: f64, w: u64, h: u64, last: f64, painted: bool, busy: bool, smooth: bool, glides: bool }
 
 /// How long the pieces of a large change are kept for the next one.
 const KEEP: f64 = 1200.0
 
-pub fn World.new() -> World { World { b: atrium.body.Body.new(), d: atrium.disk.Disk.new(), parts: [], room: [], n: 0, big: 0.0, tidy: 0.0, w: 1, h: 1, last: 0.0, painted: false, busy: false, smooth: false } }
+pub fn World.new() -> World { World { b: atrium.body.Body.new(), d: atrium.disk.Disk.new(), parts: [], room: [], n: 0, big: 0.0, tidy: 0.0, w: 1, h: 1, last: 0.0, painted: false, busy: false, smooth: false, glides: false } }
 
 /// A window of `w` by `h` device pixels at `k` pixels to the unit.
 pub fn World.resize(mut o: World, w: u64, h: u64, k: f32) {
@@ -28,6 +28,7 @@ priv fn Ed_fresh(e: atrium.ed.Ed) -> atrium.ed.Ed { let x = e.clone(); x.look = 
 pub fn World.step(mut o: World, now: f64) needs { std.sys.Fs, std.sys.Clock, atrium.disk.Walk } {
     if o.feed() { if o.b.u.f.deep { o.b.u.f.deep = false; o.refont() } else { o.b.u.l.forget(); o.b.dirty = true } }
     atrium.body.tide(mut o.b, now)
+    if atrium.body.glide(mut o.b, vein.within64(now - o.last, 0.0, 50.0).to_f32() / 1000.0) { o.b.dirty = true; o.glides = true }
     atrium.disk.chores(mut o.d, mut o.b)
     let was = o.busy
     o.busy = atrium.disk.load(mut o.d, mut o.b, 12)
@@ -97,7 +98,8 @@ pub fn World.glance(mut o: World, now: f64) {
     o.b.u.l.dirty.clear()
     let dt = vein.within64(now - o.last, 0.0, 50.0).to_f32() / 1000.0
     o.last = now
-    o.smooth = false
+    o.smooth = o.glides
+    o.glides = false
     if o.b.u.coast(dt) { o.b.dirty = true; o.smooth = true }
     let live = atrium.body.moving(o.b)
     let beat = live && o.b.movers.len() > 0 && now >= o.b.tick

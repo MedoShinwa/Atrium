@@ -6,7 +6,7 @@ pub struct Leaf { key: str, sig: u64, doc: atrium.doc.Doc, seen: u64 }
 /// A held pointer and what it is doing.
 pub enum Doing { Wait, Pan(u64), Field, Slide, Grip(u8), Bar { i: u64, grab: f32 }, Wall(u64), Write, Words, Handle(u8), Map(u8), Dish, Drag, Film, Read, Held, Dead }
 
-pub struct Press { z: atrium.ui.Zone, x0: f32, y0: f32, x: f32, y: f32, t: f64, btn: u8, touch: bool, moved: bool, doing: Doing, vx: f32, vy: f32, last: f64, mods: u8, clicks: u64 }
+pub struct Press { z: atrium.ui.Zone, x0: f32, y0: f32, x: f32, y: f32, t: f64, btn: u8, touch: bool, moved: bool, doing: Doing, trail: Vec<(f64, f32, f32)>, last: f64, mods: u8, clicks: u64 }
 
 /// What completes the word being typed: a cell after `[[`, a marker after `#`.
 pub struct Comp { from: u64, to: u64, at: u64, list: Vec<(str, str, str)>, tag: bool }
@@ -14,10 +14,29 @@ pub struct Comp { from: u64, to: u64, at: u64, list: Vec<(str, str, str)>, tag: 
 /// Things that move on their own, drawn last so that nothing else has to be drawn again.
 pub enum Mover { Heart { x: f32, y: f32, h: f32 }, Trace { x: f32, y: f32, w: f32, h: f32, wide: bool }, Drift { x: f32, y: f32, w: f32, h: f32, i: u64 }, Caret { x: f32, y: f32, h: f32 } }
 
+/// What was found in a page that is being read. `go`: the view has yet to go to the one that is meant;
+/// `met`: it has been there; `from`: words that were picked out when the search began.
+pub struct Found { key: str, sig: u64, q: str, cased: bool, hits: Vec<(u64, u64, u64)>, go: bool, met: bool, from: Option<(u64, u64)> }
+
 /// Words picked out of a page that is being read.
 pub struct Pick { key: str, t0: u64, a: u64, t1: u64, b: u64 }
 
+/// A map or a dish on its way to another size: which (0 the dish), around which point of it, and how
+/// far there is to go, as a logarithm.
+@derive(Copy)
+pub struct Swell { map: u8, x: f32, y: f32, left: f32 }
+
 pub struct Body {
+    swell: Option<Swell>
+    /// Turns of the wheel and spreads of two fingers over text that were too small to count yet.
+    grow: f32
+    /// Lines and their heights of a page as it was before it was laid out anew.
+    was: Vec<(u64, f32)>
+    /// What was found in a page that is being read: where, in which state of it, and each place as
+    /// a text, its first and its last byte.
+    found: Found
+    /// What was last looked for in a cell; it stands ready the next time.
+    sought: str
     app: atrium.app.App
     u: atrium.ui.Ui
     g: atrium.leaf.Gallery
@@ -89,6 +108,7 @@ pub enum Aim { Nowhere, Among { pane: u64, at: u64 }, Beside { pane: u64, side: 
 
 pub fn Body.new() -> Body {
     Body {
+        swell: .None, grow: 0.0, was: [], found: Found { key: "", sig: 0, q: "", cased: false, hits: [], go: false, met: false, from: .None }, sought: "",
         app: atrium.app.App.new(), u: atrium.ui.Ui.new(), g: atrium.leaf.Gallery.new(), eds: [], card: .None, leaves: [], folds: Map.new(), timers: [], fs: [], asks: [], scene: atrium.graph.Scene.new(),
         small: atrium.flow.Stream.new(), wide: atrium.flow.Stream.new(), drifts: [], movers: [], press: .None, comp: .None, pick: .None, active: true, dirty: true, tip_at: 0.0, tip: .None, tick: 0.0, marks: [], films: [], show: .None, guests_at: (0, 0.0), kept: [],
         base: "", seen: Map.new(), banked: Map.new(), menu_at: -1, last_key: 0.0, quit: false, goto: .None, top_line: 0, looked: "", win: (0, 0), panes: [], walls: [], knobs: [], mapped: 0, wire: atrium.wire.Wire.new(), shelf: [], ai: atrium.ai.Ai.new(), pens: [], lays: [], tall: Map.new(),
@@ -585,7 +605,7 @@ priv fn note(mut b: Body, g: u64, k: u64, t: atrium.app.Tab, p: str, x: f32, y: 
     let sx = x + (w - sheet) / 2.0
     let key = page_key(t, p)
     let find = b.app.active == g && finding(b)
-    let fh: f32 = if find { find_bar(mut b, x, y, w) } else { 0.0 }
+    let fh: f32 = if find { find_bar(mut b, x, y, w, t.mode is .Read) } else { 0.0 }
     let (py, ph) = (y + fh, h - fh)
     // Cells drift only where there is no text.
     let margin = (w - sheet) / 2.0 - 34.0
@@ -597,12 +617,25 @@ priv fn note(mut b: Body, g: u64, k: u64, t: atrium.app.Tab, p: str, x: f32, y: 
     let head = size * 1.15 + size * 1.9 * 1.45
     let reading = t.mode is .Read
     if reading {
+        b.was = []
         let d = leaf(mut b, key, fi, sheet, st)
+        // Laid out anew, because its letters are another size or a picture has come: what was at the
+        // top of the view stays there.
+        if b.was.len() > 0 && at > head && b.goto is .None {
+            let to = same_place(b.was, b.leaves[d].doc.lines, at - head) + head
+            let si = b.u.scroll_of(key)
+            b.u.along(si, to - at)
+            b.u.scrolls[si].at = to
+            at = to
+        }
+        b.was = []
+        if find { at = found(mut b, t, key, d, at, head, ph) }
         if b.goto is .Some(q) { if q.0 == p { let to = line_y(b.leaves[d].doc, q.1) + head; b.u.scroll_to(key, std.f32.max(to - 60.0, 0.0)); at = b.u.scrolls[b.u.scroll_of(key)].at; b.goto = .None } }
         let top = py - at
         title(mut b, p, sx, top + size * 1.15, sheet, size)
         let _ = b.u.zone(x, py, w - 14.0, ph, .Read(key.clone()))
         selection(mut b, key, d, sx, top + head)
+        if find { found_marks(mut b, t, d, sx, top + head, py, py + ph) }
         let doc = std.mem.replace(mut b.leaves[d].doc, atrium.doc.blank(1.0))
         atrium.leaf.page(mut b.u, mut b.g, doc, sx, top + head, p, t.id)
         let line: u64 = 0
@@ -626,6 +659,15 @@ priv fn note(mut b: Body, g: u64, k: u64, t: atrium.app.Tab, p: str, x: f32, y: 
     b.eds[i].lines = atrium.app.pref(b.app, "lines") == "on" && margin > 0.0
     if b.goto is .Some(q) { if q.0 == p { let l = std.num.min(q.1, b.eds[i].ls.len() - 1); let to = b.eds[i].ls[l].a; b.eds[i].go(to, false); b.goto = .None; let near = b.eds[i].about(to) + head - 80.0; b.u.scroll_to(key, near); at = std.f32.max(near, 0.0) } }
     let si = b.u.scroll_of(key)
+    // Letters of another size, or a sheet of another width: the line at the top stays at the top.
+    if at > head && b.goto is .None && !b.eds[i].show && b.eds[i].size > 0.0 && (b.eds[i].size != st.size || b.eds[i].w != sheet) {
+        if b.eds[i].line_near(at - head) is .Some(q) {
+            for _ in 0..3u8 { let _ = b.eds[i].layout(mut b.u.f, st, sheet, at - head, at - head + ph); at = std.f32.max(b.eds[i].line_top(q.0, q.1) + head, 0.0) }
+            b.u.scrolls[si].goal = -1.0
+        }
+    }
+    let came = at
+    let led = false
     for round in 0..5u64 {
         let shift = b.eds[i].layout(mut b.u.f, st, sheet, at - head, at - head + ph)
         if std.f32.abs(shift) > 0.5 && at > 0.0 { at = std.f32.max(at + shift, 0.0) }
@@ -637,10 +679,13 @@ priv fn note(mut b: Body, g: u64, k: u64, t: atrium.app.Tab, p: str, x: f32, y: 
             b.eds[i].show = false
             if to == at { break }
             at = to
-        } else { at = std.f32.max(b.eds[i].about(b.eds[i].b) + head - ph / 2.0, 0.0) }
+            led = true
+        } else { at = std.f32.max(b.eds[i].about(b.eds[i].b) + head - ph / 2.0, 0.0); led = true }
         if round == 4 { b.eds[i].show = false }
     }
     let all = head + b.eds[i].all + ph * 0.5
+    // The caret leads the view, or the text above turned out to be taller than was thought.
+    if led { b.u.scrolls[si].goal = -1.0; b.u.scrolls[si].v = 0.0 } else { b.u.along(si, at - came) }
     b.u.scrolls[si].at = vein.within32(at, 0.0, std.f32.max(all - ph, 0.0))
     at = b.u.scrolls[si].at
     b.u.scrolls[si].all = all
@@ -687,7 +732,20 @@ priv fn title(mut b: Body, p: str, x: f32, y: f32, w: f32, size: f32) {
     b.u.field(move s, x, y, w, size * 1.9 * 1.45)
 }
 
-priv fn drop_leaf(mut b: Body, i: u64) { let k = b.leaves[i].key.clone(); b.leaves.retain { l => l.key != k } }
+priv fn drop_leaf(mut b: Body, i: u64) { let k = b.leaves[i].key.clone(); b.was = b.leaves[i].doc.lines.clone(); b.leaves.retain { l => l.key != k } }
+
+/// Where the line that was at `y` in the page as it was is in the page as it is.
+priv fn same_place(was: Vec<(u64, f32)>, now: Vec<(u64, f32)>, y: f32) -> f32 {
+    let k: u64 = 0
+    while k + 1 < was.len() && was[k + 1].1 <= y { k += 1 }
+    let l = was[k].0
+    let .Some(j) = now.find_index({ q => q.0 == l }) else { return y }
+    // How far into it, as a part of the way to the next.
+    let (a, z) = (was[k].1, if k + 1 < was.len() { was[k + 1].1 } else { was[k].1 })
+    let (a2, z2) = (now[j].1, if j + 1 < now.len() { now[j + 1].1 } else { now[j].1 })
+    if y <= a || z - a < 1.0 { return a2 + (y - a) }
+    a2 + (y - a) / (z - a) * (z2 - a2)
+}
 
 /// The rendered page for reading, from the cache when nothing changed.
 priv fn leaf(mut b: Body, key: str, fi: u64, w: f32, st: atrium.ed.Style) -> u64 {
@@ -732,20 +790,108 @@ priv fn selection(mut b: Body, key: str, d: u64, x: f32, y: f32) {
 
 pub fn ordered(p: Pick) -> (u64, u64, u64, u64) { if p.t0 < p.t1 || (p.t0 == p.t1 && p.a <= p.b) { (p.t0, p.a, p.t1, p.b) } else { (p.t1, p.b, p.t0, p.a) } }
 
+/// The editor behind the open cell, also while it is only read: it keeps what is being looked for, so
+/// that a search goes on when the mode is changed.
+pub fn ed_behind(mut b: Body) -> Option<u64> {
+    let g = b.app.groups[b.app.active].at
+    if g >= b.app.groups[b.app.active].tabs.len() { return .None }
+    let t = b.app.groups[b.app.active].tabs[g].clone()
+    let .File(p) = t.at else { return .None }
+    if atrium.app.ext_of(p) != "md" { return .None }
+    ed_of(mut b, t.id, p)
+}
+
+/// Whether the open cell is being read rather than written.
+pub fn reading(b: Body) -> bool { if atrium.app.tab_of(b.app) is .Some(t) { t.mode is .Read && t.at is .File(_) } else { false } }
+
+/// Looks through a page that is being read when it or the search has changed, and brings the place
+/// that was asked for into sight. Answers how far down the page is then.
+priv fn found(mut b: Body, t: atrium.app.Tab, key: str, d: u64, at0: f32, head: f32, ph: f32) -> f32 {
+    let .Some(e) = b.eds.find_index({ e => e.id == t.id }) else { return at0 }
+    let .Some(f0) = b.eds[e].find else { return at0 }
+    let f = f0.clone()
+    let at = at0
+    if b.found.key != key || b.found.sig != b.leaves[d].sig || b.found.q != f.q || b.found.cased != f.cased {
+        let asked = b.found.key != key || b.found.q != f.q || b.found.cased != f.cased
+        // Opened with a word from the last time, the search waits to be told before it moves the page.
+        let waits = b.found.key.is_empty()
+        let hits: Vec<(u64, u64, u64)> = []
+        if !f.q.is_empty() {
+            for i in 0..b.leaves[d].doc.texts.len() {
+                let s: view str = b.leaves[d].doc.texts[i].s
+                let from: u64 = 0
+                while from < s.len() && hits.len() < 5000 {
+                    let p: u64 = if f.cased { std.text.find_from(s, f.q, from) ?? s.len() } else { std.text.find_fold_from(s, f.q, from) ?? s.len() }
+                    if p >= s.len() { break }
+                    hits.push((i, p, std.num.min(p + f.q.len(), s.len())))
+                    from = p + f.q.len()
+                }
+            }
+        }
+        let k = std.num.min(f.at, if hits.len() > 0 { hits.len() - 1 } else { 0 })
+        // The first one from the top of the view onwards.
+        if asked { k = 0; while k < hits.len() { let t0: u64 = hits[k].0; if text_foot(b, d, t0) >= at - head { break }; k += 1 }; if k >= hits.len() { k = 0 } }
+        let met = if asked { !waits } else { b.found.met }
+        if waits && b.found.from is .Some(o) { if hits.find_index({ h => h.0 == o.0 && h.1 == o.1 }) is .Some(j) { k = j; met = true } }
+        b.found = Found { key: key.clone(), sig: b.leaves[d].sig, q: f.q.clone(), cased: f.cased, hits, go: asked && !waits && !f.q.is_empty(), met, from: .None }
+        b.eds[e].find = .Some(atrium.ed.Find { at: k, ..f })
+        // How many there are is said above the page, which has been drawn already.
+        b.dirty = true
+    }
+    if !b.found.go { return at }
+    b.found.go = false
+    let k = if b.eds[e].find is .Some(q) { q.at } else { 0 }
+    if k >= b.found.hits.len() { return at }
+    let h = b.found.hits[k]
+    let v: Vec<(f32, f32, f32, f32)> = []
+    b.leaves[d].doc.texts[h.0].laid.ranges(h.1, h.2, mut v)
+    let y = head + b.leaves[d].doc.texts[h.0].y + (if v.len() > 0 { v[0].1 } else { 0.0 })
+    if y < at + 40.0 || y > at + ph - 70.0 {
+        b.u.scroll_to(key, std.f32.max(y - ph * 0.35, 0.0))
+        // The page was as long as it is now when it was last closed, unless this is the first time.
+        let si = b.u.scroll_of(key)
+        b.u.scrolls[si].all = head + b.leaves[d].doc.h + ph * 0.4
+        b.u.scrolls[si].at = vein.within32(b.u.scrolls[si].at, 0.0, std.f32.max(b.u.scrolls[si].all - ph, 0.0))
+        at = b.u.scrolls[si].at
+    }
+    at
+}
+
+fn text_foot(b: Body, d: u64, i: u64) -> f32 { let t: view atrium.doc.Text = b.leaves[d].doc.texts[i]; t.y + t.laid.h }
+
+/// Marks everything that was found and can be seen; the place that is meant stands out.
+priv fn found_marks(mut b: Body, t: atrium.app.Tab, d: u64, x: f32, y: f32, top: f32, low: f32) {
+    let .Some(e) = b.eds.find_index({ e => e.id == t.id }) else { return }
+    let at = if b.eds[e].find is .Some(f) { f.at } else { return }
+    let v: Vec<(f32, f32, f32, f32)> = []
+    for k in 0..b.found.hits.len() {
+        let h = b.found.hits[k]
+        if h.0 >= b.leaves[d].doc.texts.len() { return }
+        let q: view atrium.doc.Text = b.leaves[d].doc.texts[h.0]
+        if y + q.y + q.laid.h < top || y + q.y > low { continue }
+        v.clear()
+        q.laid.ranges(h.1, h.2, mut v)
+        for r in v { b.u.found(x + q.x + r.0, y + q.y + r.1, r.2, r.3, k == at) }
+    }
+}
+
 priv fn finding(b: Body) -> bool { for e in b.eds { if e.find is .Some(_) && is_here(b, e.id) { return true } }; false }
 pub fn is_here(b: Body, id: u64) -> bool { if atrium.app.tab_of(b.app) is .Some(t) { t.id == id } else { false } }
 
-priv fn find_bar(mut b: Body, x: f32, y: f32, w: f32) -> f32 {
+priv fn find_bar(mut b: Body, x: f32, y: f32, w: f32, reading: bool) -> f32 {
     let .Some(i) = b.eds.find_index({ e => e.find is .Some(_) && is_here(b, e.id) }) else { return 0.0 }
     let .Some(f0) = b.eds[i].find else { return 0.0 }
     let f = f0.clone()
     let s = b.u.unit()
-    let h: f32 = (s + 8.0) * (if f.open_rep { 2.0 } else { 1.0 }) + 2.0
+    // There is nothing to replace in a page that is only read.
+    let rep = f.open_rep && !reading
+    let n = if reading { b.found.hits.len() } else { f.hits.len() }
+    let h: f32 = (s + 8.0) * (if rep { 2.0 } else { 1.0 }) + 2.0
     let sk = b.u.s
     b.u.l.rect(x, y, w, h, sk.side)
     b.u.l.rect(x, y + h - 1.0, w, 1.0, sk.line)
     let fw = std.f32.min(w - 5.0 * s - 100.0, 340.0)
-    b.u.button(if f.open_rep { "down" } else { "chev" }, "Replace", x + 6.0, y + 4.0, s, false, .Do("find-rep"))
+    if reading { b.u.icon("search", x + 6.0 + s / 2.0 - 8.0, y + 4.0 + s / 2.0 - 8.0, 16.0, sk.soft) } else { b.u.button(if rep { "down" } else { "chev" }, "Replace", x + 6.0, y + 4.0, s, false, .Do("find-rep")) }
     let q = atrium.ui.slot("find", f.q, "Find in this cell")
     q.input = .Do("find-type")
     q.enter = .Do("find-next")
@@ -753,14 +899,14 @@ priv fn find_bar(mut b: Body, x: f32, y: f32, w: f32) -> f32 {
     b.u.l.round(x + 8.0 + s, y + 4.0, fw, s, 6.0, sk.bg)
     b.u.field(move q, x + 18.0 + s, y + 4.0, fw - 20.0, s)
     let cx = x + s + fw + 14.0
-    let say = if f.q.is_empty() { "" } else if f.hits.len() == 0 { "None" } else { "${f.at + 1} of ${f.hits.len()}" }
+    let say = if f.q.is_empty() { "" } else if n == 0 { "None" } else { "${std.num.min(f.at, n - 1) + 1} of $n" }
     let _ = b.u.word(vein.SOFT, 12.0, say, cx, y + 4.0 + s / 2.0, 70.0, sk.soft)
     cx += 72.0
     b.u.button("up", "Previous match", cx, y + 4.0, s, false, .Do("find-prev"))
     b.u.button("down", "Next match", cx + s, y + 4.0, s, false, .Do("find-next"))
     b.u.button("text", "Match capitals", cx + 2.0 * s, y + 4.0, s, f.cased, .Do("find-case"))
     b.u.button("x", "Close", cx + 3.0 * s, y + 4.0, s, false, .Do("find-close"))
-    if f.open_rep {
+    if rep {
         let y2 = y + s + 12.0
         let r = atrium.ui.slot("replace", f.rep, "Replace with")
         r.input = .Do("rep-type")

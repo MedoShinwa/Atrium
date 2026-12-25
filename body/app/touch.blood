@@ -1,0 +1,110 @@
+/// Fingers on the glass, turned into what the app understands: one points, two pinch and pan.
+/// Windows tells of every finger by itself and in no order, so what belongs together is put
+/// together here.
+namespace atrium.body
+
+pub enum Touch { Down, Move, Up, Lost }
+
+pub struct Fingers {
+    /// Name, x and y, in the order they came.
+    down: Vec<(u64, f32, f32)>
+    /// Two were down, and not all have left yet.
+    pair: bool
+}
+
+pub fn Fingers.new() -> Fingers { Fingers { down: [], pair: false } }
+
+pub fn Fingers.knows(f: Fingers, id: u64) -> bool { f.down.find_index({ q => q.0 == id }) is .Some(_) }
+
+/// What a finger's news means. `clicks` counts for a finger that comes down alone.
+pub fn Fingers.tell(mut f: Fingers, id: u64, what: Touch, x: f32, y: f32, clicks: u64) -> Option<Ev> {
+    let known = f.down.find_index { q => q.0 == id }
+    if what is .Down {
+        if known is .Some(i) { f.down[i] = (id, x, y); return .None }
+        f.down.push((id, x, y))
+        if f.down.len() == 1 { f.pair = false; return .Some(.Down { x, y, btn: 0, clicks, touch: true, mods: 0 }) }
+        if f.pair { return .None }
+        // What the first finger was about to do is off.
+        f.pair = true
+        return .Some(.Cancel)
+    }
+    let .Some(i) = known else { return .None }
+    if what is .Up || what is .Lost {
+        // The order of the others stays, so that a third finger can't take a place in the middle.
+        f.down.retain { q => q.0 != id }
+        if !f.pair { return .Some(if what is .Up { .Up { x, y, mods: 0 } } else { .Cancel }) }
+        // Fingers never leave together: what the last one does on its way up is no scroll and no tap.
+        if f.down.len() == 1 { return .Some(.Pinched) }
+        if f.down.len() == 0 { f.pair = false }
+        return .None
+    }
+    if f.down.len() == 1 { f.down[0] = (id, x, y); return if f.pair { .None } else { .Some(.Move { x, y }) } }
+    // Only the first two count.
+    if i > 1 { f.down[i] = (id, x, y); return .None }
+    let (a, b) = (f.down[0], f.down[1])
+    f.down[i] = (id, x, y)
+    let (c, d) = (f.down[0], f.down[1])
+    let (mx, my) = ((a.1 + b.1) / 2.0, (a.2 + b.2) / 2.0)
+    let (nx, ny) = ((c.1 + d.1) / 2.0, (c.2 + d.2) / 2.0)
+    .Some(.Pinch { x: nx, y: ny, by: apart(c, d) / apart(a, b), dx: nx - mx, dy: ny - my })
+}
+
+/// Puts news behind what waits already. Several steps of one movement come between two pictures; they
+/// count as one, so that nothing is done twice and a page at its edge doesn't creep while one finger
+/// is told of before the other.
+pub fn line_up(mut v: Vec<(f64, Ev)>, t: f64, move e: Ev) {
+    let n = v.len()
+    if n > 0 {
+        if e is .Move { .. } { if v[n - 1].1 is .Move { .. } { v[n - 1] = (t, e); return } }
+        if e is .Pinch { x, y, by, dx, dy } { if v[n - 1].1 is .Pinch { by: b0, dx: x0, dy: y0, .. } { v[n - 1] = (t, .Pinch { x, y, by: by * b0, dx: dx + x0, dy: dy + y0 }); return } }
+    }
+    v.push((t, e))
+}
+
+/// Two fingers that nearly touch would count for far too much.
+priv fn apart(a: (u64, f32, f32), b: (u64, f32, f32)) -> f32 { std.f32.max(std.f32.sqrt((a.1 - b.1) * (a.1 - b.1) + (a.2 - b.2) * (a.2 - b.2)), 20.0) }
+
+test "one finger points and two pinch, whoever leaves first" {
+    let f = Fingers.new()
+    assert f.tell(7, .Down, 100.0, 100.0, 1) is .Some(.Down { .. })
+    assert f.tell(7, .Move, 104.0, 100.0, 0) is .Some(.Move { .. })
+    assert f.tell(9, .Down, 200.0, 100.0, 1) is .Some(.Cancel)
+    let by: f32 = 1.0
+    let (sx, sy): (f32, f32) = (0.0, 0.0)
+    for k in 1..11u64 {
+        let g = k.to_f32() * 5.0
+        if f.tell(9, .Move, 200.0 + g, 100.0, 0) is .Some(.Pinch { by: q, dx, dy, .. }) { by *= q; sx += dx; sy += dy } else { assert false }
+        if f.tell(7, .Move, 104.0 - g, 100.0, 0) is .Some(.Pinch { by: q, dx, dy, .. }) { by *= q; sx += dx; sy += dy } else { assert false }
+    }
+    // From 96 apart to 196, with the middle where it was.
+    assert std.f32.abs(by - 196.0 / 96.0) < 0.001
+    assert std.f32.abs(sx) < 0.001 && std.f32.abs(sy) < 0.001
+    // A palm that comes down as well changes nothing.
+    assert f.tell(11, .Down, 500.0, 500.0, 1) is .None
+    assert f.tell(11, .Move, 510.0, 500.0, 0) is .None
+    assert f.tell(11, .Up, 510.0, 500.0, 0) is .None
+    assert f.tell(7, .Up, 54.0, 100.0, 0) is .Some(.Pinched)
+    assert f.tell(9, .Move, 300.0, 180.0, 0) is .None
+    // The other finger may come back and go on.
+    assert f.tell(12, .Down, 100.0, 180.0, 1) is .None
+    if f.tell(12, .Move, 80.0, 180.0, 0) is .Some(.Pinch { by: q, .. }) { assert q > 1.0 } else { assert false }
+    assert f.tell(12, .Lost, 80.0, 180.0, 0) is .Some(.Pinched)
+    assert f.tell(9, .Up, 300.0, 180.0, 0) is .None
+    assert f.tell(13, .Down, 50.0, 50.0, 1) is .Some(.Down { .. })
+    assert f.tell(13, .Up, 50.0, 50.0, 0) is .Some(.Up { .. })
+    assert f.down.len() == 0
+}
+
+test "steps between two pictures become one" {
+    let v: Vec<(f64, Ev)> = []
+    line_up(mut v, 1.0, .Down { x: 1.0, y: 1.0, btn: 0, clicks: 1, touch: true, mods: 0 })
+    line_up(mut v, 2.0, .Move { x: 2.0, y: 1.0 })
+    line_up(mut v, 3.0, .Move { x: 3.0, y: 1.0 })
+    line_up(mut v, 4.0, .Cancel)
+    line_up(mut v, 5.0, .Pinch { x: 10.0, y: 5.0, by: 1.5, dx: 2.0, dy: 0.0 })
+    line_up(mut v, 6.0, .Pinch { x: 8.0, y: 6.0, by: 2.0, dx: -2.0, dy: 1.0 })
+    line_up(mut v, 7.0, .Pinched)
+    assert v.len() == 5
+    if v[1].1 is .Move { x, .. } { assert x == 3.0 } else { assert false }
+    if v[3].1 is .Pinch { x, y, by, dx, dy } { assert x == 8.0 && y == 6.0 && by == 3.0 && dx == 0.0 && dy == 1.0 } else { assert false }
+}

@@ -166,22 +166,70 @@ pub fn Surface.image(mut s: Surface, clip: Box, x: i64, y: i64, w: u64, h: u64, 
     }
 }
 
-/// Nearest-pixel stretch into `b`; only for the moment before a picture of the right size exists.
+/// Stretches a picture into `b`, each point mixed from the four around it, so that letters keep their
+/// shape while a page grows or shrinks under two fingers. A row of the picture is widened once and
+/// used for every line of the window that needs it.
+@overflow(wrap)
 pub fn Surface.stretch(mut s: Surface, clip: Box, b: Box, w: u64, h: u64, m: [u32]) {
     let r = b.cut(clip).cut(s.bounds())
     if r.empty() || w == 0 || h == 0 || m.len() < w * h { return }
+    let n = r.w.to_u64()
+    // For each column the point to its left, and how much of the next one belongs in it, of 256.
+    let at: Vec<u32> = Vec.with_capacity(n)
+    let part: Vec<u32> = Vec.with_capacity(n)
+    let step = (w * 65536) / b.w.to_u64()
+    for i in 0..n {
+        let q = ((r.x - b.x).to_u64() + i) * step + step / 2
+        let q2 = if q > 32768 { q - 32768 } else { 0 }
+        let x = std.num.min(q2 >> 16, w - 1)
+        at.push(x.to_u32())
+        part.push(if x + 1 < w { ((q2 >> 8) & 255).to_u32() } else { 0 })
+    }
+    let up: Vec<u32> = Vec.filled(n, 0u32)
+    let low: Vec<u32> = Vec.filled(n, 0u32)
+    let (have_up, have_low): (u64, u64) = (0xFFFFFFFF, 0xFFFFFFFF)
+    let tall = (h * 65536) / b.h.to_u64()
     for yy in r.y..r.bottom() {
-        let sy = std.num.min(((yy - b.y).to_u64() * h) / b.h.to_u64(), h - 1) * w
-        let dst = (yy - s.y).to_u64() * s.w
-        for xx in r.x..r.right() {
-            let p = m[sy + std.num.min(((xx - b.x).to_u64() * w) / b.w.to_u64(), w - 1)]
-            let a = p >> 24
-            let i = dst + (xx - s.x).to_u64()
-            if a == 255 { s.px[i] = p } else if a != 0 {
-                let q = 256 - (a + (a >> 7))
-                let d = s.px[i]
-                s.px[i] = 0xFF000000 | ((((d & 0xFF00FF) * q) >> 8 & 0xFF00FF) + (p & 0xFF00FF)) | ((((d & 0xFF00) * q) >> 8 & 0xFF00) + (p & 0xFF00))
-            }
+        let q = (yy - b.y).to_u64() * tall + tall / 2
+        let q2 = if q > 32768 { q - 32768 } else { 0 }
+        let y0 = std.num.min(q2 >> 16, h - 1)
+        let y1 = std.num.min(y0 + 1, h - 1)
+        let k = ((q2 >> 8) & 255).to_u32()
+        if have_up != y0 {
+            if have_low == y0 { std.mem.swap(mut up, mut low); have_low = have_up; have_up = y0 } else { widen(m[y0 * w..y0 * w + w], at, part, mut up); have_up = y0 }
+        }
+        if have_low != y1 { widen(m[y1 * w..y1 * w + w], at, part, mut low); have_low = y1 }
+        let dst = (yy - s.y).to_u64() * s.w + (r.x - s.x).to_u64()
+        blend_rows(up, low, k, mut s.px[dst..dst + n])
+    }
+}
+
+@overflow(wrap)
+fn widen(m: [u32], at: [u32], part: [u32], mut out: [u32]) {
+    let n = out.len()
+    let last = m.len() - 1
+    for i in 0..n {
+        let x = at[i].to_u64()
+        let k = part[i]
+        let a = m[x]
+        if k == 0 { out[i] = a; continue }
+        let b = m[std.num.min(x + 1, last)]
+        let j = 256 - k
+        out[i] = ((((a & 0xFF00FF) * j + (b & 0xFF00FF) * k) >> 8) & 0xFF00FF) | ((((a >> 8) & 0xFF00FF) * j + ((b >> 8) & 0xFF00FF) * k) & 0xFF00FF00)
+    }
+}
+
+@overflow(wrap)
+fn blend_rows(up: [u32], low: [u32], k: u32, mut out: [u32]) {
+    let j = 256 - k
+    for i in 0..out.len() {
+        let (a, b) = (up[i], low[i])
+        let p = ((((a & 0xFF00FF) * j + (b & 0xFF00FF) * k) >> 8) & 0xFF00FF) | ((((a >> 8) & 0xFF00FF) * j + ((b >> 8) & 0xFF00FF) * k) & 0xFF00FF00)
+        let q = p >> 24
+        if q >= 254 { out[i] = p | 0xFF000000 } else if q != 0 {
+            let r = 256 - (q + (q >> 7))
+            let d = out[i]
+            out[i] = 0xFF000000 | ((((d & 0xFF00FF) * r) >> 8 & 0xFF00FF) + (p & 0xFF00FF)) | ((((d & 0xFF00) * r) >> 8 & 0xFF00) + (p & 0xFF00))
         }
     }
 }

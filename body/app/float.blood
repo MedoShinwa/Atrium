@@ -126,8 +126,10 @@ priv fn menu(mut u: atrium.ui.Ui, m: atrium.app.Menu) {
     for i in m.items { h += rh; if i.line { h += 9.0 } }
     let x = vein.within32(m.x.to_f32(), 8.0, std.f32.max(u.w - w - 8.0, 8.0))
     let y = vein.within32(m.y.to_f32(), 8.0, std.f32.max(u.h - h - 8.0, 8.0))
+    let all = h
     if h > u.h - 16.0 { h = u.h - 16.0 }
     sheet(mut u, x, y, w, h, 10.0)
+    let _ = u.fresh("menu")
     let at = u.open("menu", x, y, w, h)
     let cy = y + 6.0 - at
     let (ink, soft, art, line) = (u.s.ink, u.s.soft, u.s.art, u.s.line)
@@ -141,7 +143,7 @@ priv fn menu(mut u: atrium.ui.Ui, m: atrium.app.Menu) {
         let _ = u.word(if i.on { vein.SOFT_BOLD } else { vein.SOFT }, 13.5, u.say(i.label), x + 38.0, cy + rh / 2.0, w - 50.0, c)
         cy += rh
     }
-    u.close("menu", h)
+    u.close("menu", all)
 }
 
 priv fn palette(mut u: atrium.ui.Ui, p: atrium.app.Palette) {
@@ -174,11 +176,11 @@ priv fn palette(mut u: atrium.ui.Ui, p: atrium.app.Palette) {
     s.escape = .Dismiss
     u.field(move s, x + 48.0, y + 4.0, w - 64.0, fh - 8.0)
     u.l.rect(x + 1.0, y + fh, w - 2.0, 1.0, u.s.line)
-    // Keep the chosen row in sight.
-    let i = u.scroll_of("palette")
+    // The chosen row is brought into sight when it changes, and then left alone: a list that did so
+    // all the time could not be scrolled.
+    let _ = u.fresh("palette")
     let want = p.at.to_f32() * rh
-    if want < u.scrolls[i].at { u.scrolls[i].at = want }
-    if want + rh + 10.0 > u.scrolls[i].at + lh { u.scrolls[i].at = want + rh + 10.0 - lh; u.scrolls[i].all = std.f32.max(u.scrolls[i].all, n.to_f32() * rh + 10.0) }
+    u.reveal("palette", std.hash.wyhash(std.bytes.of_str(p.q), p.at * 65536 + n) | 1, want, want + rh + 10.0, lh, n.to_f32() * rh + 10.0)
     let at = u.open("palette", x, y + fh + 1.0, w, lh - 2.0)
     if n == 0 { let _ = u.word(vein.SOFT, 14.0, u.say(match p.kind { .Stem => "No stem cells yet. Any cell in the Stem cells vessel becomes a template.", _ => "Nothing matches." }), x + 18.0, y + fh + 23.0, w - 30.0, soft) }
     for k in 0..n {

@@ -460,7 +460,7 @@ pub fn show_hand(mut b: Body, ev: Ev) -> bool needs { std.sys.Fs } {
         .Key { name, mods } => { b.show = .Some(s); show_key(mut b, name, mods); true },
         .Text(t) => { b.show = .Some(s); show_text(mut b, t); true },
         .Paste(_) => { b.show = .Some(s); true },
-        .Active(_) => { b.show = .Some(s); false },
+        .Active(_) | .Pinched => { b.show = .Some(s); false },
     }
 }
 
