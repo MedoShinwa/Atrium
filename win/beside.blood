@@ -1,0 +1,55 @@
+/// Autopsy, the search engine beside the app, as a program of its own. It lies next to Atrium.exe, has
+/// no window, and can't outlive the app: both the process and the job it is put in are let go together.
+namespace atrium.win
+
+/// The process that runs and its job; 0 for none.
+@derive(Copy)
+struct Beside { proc: u64, job: u64 }
+
+const ALONE: Beside = Beside { proc: 0, job: 0 }
+
+/// Starts it in the folder with its settings. Answers what went wrong, or "".
+fn Beside.start(mut b: Beside, folder: str, word: str, brave: str, marginalia: str) -> str needs { glass.Win } {
+    b.stop()
+    let exe = "${atrium.txt.dir(glass.exe_path().replace("\\", "/"))}/Autopsy.exe".replace("/", "\\")
+    // What only it may know goes by the environment, which nobody else can read, not by the arguments.
+    let said = [("AUTOPSY_TOKEN", word.clone()), ("AUTOPSY_BRAVE_KEY", brave.clone()), ("AUTOPSY_MARGINALIA_KEY", marginalia.clone())]
+    for (k, v) in said { let _ = glass.Win.env(glass.wide(k), glass.wide(v)) }
+    let line = glass.wide("\"$exe\" .")
+    let begin: Vec<u8> = Vec.filled(104, 0u8)
+    glass.set(mut begin, 0, 4, 104)
+    let got: Vec<u8> = Vec.filled(24, 0u8)
+    // Without a console of its own; below the app when both want the processor.
+    let ok = glass.Win.spawn(glass.wide(exe), mut line, 0, 0, 0, 0x08004000, 0, glass.wide(folder.replace("/", "\\")), begin, mut got)
+    let why = if ok == 0 { glass.Win.error() } else { 0 }
+    for (k, _) in said { let _ = glass.Win.env(glass.wide(k), glass.wide("")) }
+    if ok == 0 {
+        return if why == 2 || why == 3 { "Autopsy.exe isn't beside Atrium.exe. Run the setup of Atrium again, or unpack the whole portable folder." } else if why == 5 || why == 225 || why == 1260 { "Windows or a virus scanner didn't let Autopsy.exe start (error $why)." } else { "Windows couldn't start Autopsy.exe (error $why)." }
+    }
+    b.proc = glass.le(got, 0, 8)
+    let _ = glass.Win.close(glass.le(got, 8, 8))
+    // When the last hold on the job goes, which is at the latest when the app ends, so does the process.
+    b.job = glass.Win.job(0, 0)
+    if b.job != 0 {
+        let rule: Vec<u8> = Vec.filled(144, 0u8)
+        glass.set(mut rule, 16, 4, 0x2400)
+        let _ = glass.Win.job_rule(b.job, 9, rule, 144)
+        let _ = glass.Win.job_add(b.job, b.proc)
+    }
+    ""
+}
+
+fn Beside.stop(mut b: Beside) needs { glass.Win } {
+    if b.proc != 0 { let _ = glass.Win.end_process(b.proc, 0); let _ = glass.Win.poll(b.proc, 500); let _ = glass.Win.close(b.proc) }
+    if b.job != 0 { let _ = glass.Win.close(b.job) }
+    b = ALONE
+}
+
+/// The code it ended with, once it did without being told to.
+fn Beside.over(mut b: Beside) -> Option<i64> needs { glass.Win } {
+    if b.proc == 0 || glass.Win.poll(b.proc, 0) != 0 { return .None }
+    let code: u32 = 0
+    let _ = glass.Win.exit_code(b.proc, mut code)
+    b.stop()
+    .Some(code.to_i64())
+}

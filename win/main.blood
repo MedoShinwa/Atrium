@@ -45,6 +45,8 @@ struct Seat {
     /// What Windows told about the network since the last turn.
     calls: Vec<(u32, u64, i64)>
     ear: Ear
+    /// The search engine, while it runs.
+    side: Beside
 }
 
 /// Windows lists a folder with sizes and times in one sweep.
@@ -363,6 +365,12 @@ fn ask(raw: u64, h: u64, f: atrium.app.Fx) needs { glass.Win, glass.Net, Com, st
         "trash" => { let root = with_root(raw); if !glass.recycle(h, "$root/$x") { with(raw, { mut s => atrium.body.tell(mut s.o.b, "say", ["Windows couldn't put ${atrium.txt.base(x)} in the Recycle Bin.", "bad"]); s.look_at = 1.0 }) } },
         "keyboard" => if x == "flip" || (glass.Win.metric(0x2003) == 0 && !keyboard_up()) { keyboard(h) },
         "secret" => { let base = with_base(raw); hide(base, x, f.args.get_cloned(1) ?? "") },
+        "autopsy" => {
+            let q = f.args.clone()
+            with(raw, { mut s =>
+                if x == "start" && q.len() > 4 { let why = s.side.start(q[1], q[2], q[3], q[4]); if !why.is_empty() { atrium.ai.web_ended(mut s.o.b, -1, why) } } else { s.side.stop() }
+            })
+        },
         "new-key" => {
             let k = glass.secret(28)
             if !k.is_empty() { let base = with_base(raw); hide(base, x, k); with(raw, { mut s => s.o.b.ai.keys.insert(x.clone(), k.clone()); s.o.b.dirty = true }) }
@@ -737,7 +745,7 @@ fn live() -> u8 needs { glass.Win, glass.Net, Com, std.sys.Fs, std.sys.Clock, st
     let k = glass.Win.system_dpi().to_f32() / 96.0
     let s = Seat {
         o: atrium.run.World.new(), h: 0, k, cursor: [glass.Win.cursor(0, CURSORS[0]), glass.Win.cursor(0, CURSORS[1]), glass.Win.cursor(0, CURSORS[2]), glass.Win.cursor(0, CURSORS[3]), glass.Win.cursor(0, CURSORS[4])], fingers: atrium.body.Fingers.new(), clicks: 0, click_at: 0.0, click_x: 0.0, click_y: 0.0,
-        tracking: false, fonts: [], spot: ([], 0), blind: false, hot_max: false, high: 0, inner: false, files: [], handed: "", look_at: 0.0, watch: 0, closing: false, beat: 0, small: false, inbox: [], rate: 0.0, shown: 0.0, ran: false, boost: 1, fine_at: 0.0, rest_at: 0.0, net: Net.new(), calls: [], ear: Ear.new(),
+        tracking: false, fonts: [], spot: ([], 0), blind: false, hot_max: false, high: 0, inner: false, files: [], handed: "", look_at: 0.0, watch: 0, closing: false, beat: 0, small: false, inbox: [], rate: 0.0, shown: 0.0, ran: false, boost: 1, fine_at: 0.0, rest_at: 0.0, net: Net.new(), calls: [], ear: Ear.new(), side: ALONE,
     }
     s.o.b.app.now = glass.now()
     atrium.disk.boot(mut s.o.d, mut s.o.b, base, glass.known(5), glass.zone())
@@ -759,8 +767,15 @@ fn live() -> u8 needs { glass.Win, glass.Net, Com, std.sys.Fs, std.sys.Clock, st
     glass.Win.drops(h, 1)
     let first = if wanted.is_empty() { last } else { wanted.replace("\\", "/") }
     if !first.is_empty() { enter(raw, first) }
+    // The window begins as large as the screen. It stays hidden from sight until its first picture at
+    // that size is painted; making it smaller leads back to the size it was made with.
+    let _ = glass.Win.dwm(h, 13, yes, 4)
+    let _ = glass.Win.show(h, 3)
+    // A shortcut may ask for something else the first time a window is shown.
+    if glass.Win.zoomed(h) == 0 { let _ = glass.Win.show(h, 3) }
     turn(raw, h)
-    let _ = glass.Win.show(h, 5)
+    let no: [u32; 1] = [0u32]
+    let _ = glass.Win.dwm(h, 13, no, 4)
     let m = glass.WinMsg { hwnd: 0, message: 0, pad: 0, wparam: 0, lparam: 0, time: 0, x: 0, y: 0, private_: 0 }
     loop {
         while glass.Win.next(mut m, 0, 0, 0, 1) != 0 {
@@ -770,11 +785,12 @@ fn live() -> u8 needs { glass.Win, glass.Net, Com, std.sys.Fs, std.sys.Clock, st
         }
         let wait = turn(raw, h)
         if wait < 0.0 { let _ = glass.Win.destroy(h); continue }
-        let watch = std.hot.with_box<Seat, u64>(raw, { q => q.watch })
-        let hs: Vec<u64> = if watch != 0 { [watch] } else { [] }
+        let (watch, side) = std.hot.with_box<Seat, (u64, u64)>(raw, { q => (q.watch, q.side.proc) })
+        let hs: Vec<u64> = [q for q in [watch, side] if q != 0]
         if wait >= 1.0 {
             let ms = if wait > 1.0e8 { 0xFFFFFFFFu32 } else { std.f64.ceil(wait).to_u32() }
             let r = glass.Win.wait(hs.len().to_u32(), hs, ms, 0x1CFF, 4)
+            if side != 0 && r == hs.len().to_u32() - 1 { with(raw, { mut q => if q.side.over() is .Some(c) { atrium.ai.web_ended(mut q.o.b, c, "") } }) }
             if watch != 0 && r == 0 { if glass.Win.rewatch(watch) == 0 { let _ = glass.Win.unwatch(watch); with(raw, { mut q => q.watch = 0 }) }; let t = glass.now(); with(raw, { mut q => if q.look_at < t { q.look_at = t + 350.0 } }) }
         }
     }

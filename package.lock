@@ -19,6 +19,25 @@ Lock {
       path: "pkg/fuzzy"
     }
     LockedDep {
+      name: "html"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
+      hash: "blake3:c923c8d8fe4500e20c7ab678733633a1784e84b34169d542c1b66d4313fafcbf"
+      path: "pkg/html"
+    }
+    LockedDep {
+      name: "http"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.29"
+      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
+      hash: "blake3:5b107830bbc0b97d96ddcebf7ebe692a9e31ed70d28d3b88a320bdb50f7ab366"
+      path: "pkg/http"
+      deps: ["html", "schedule", "tls", "tls.io"]
+      caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    }
+    LockedDep {
       name: "image"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -47,6 +66,15 @@ Lock {
       path: "pkg/regex"
     }
     LockedDep {
+      name: "schedule"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
+      hash: "blake3:31fc3f5d5375206b5f348e54aa52891b1c5b9d6995e16429f0b773590a720351"
+      path: "pkg/schedule"
+      caps: [.Clock]
+    }
+    LockedDep {
       name: "syntax"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -54,6 +82,27 @@ Lock {
       commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
       hash: "blake3:f5f94c345e9f548f8c70aa8db73efaa0bb5e1e73b325fb2caafeb405cf139fde"
       path: "pkg/syntax"
+    }
+    LockedDep {
+      name: "tls"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.29"
+      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
+      hash: "blake3:c13f4fcedee3fb697a130c0b7a02a5f3550895fb3d218006c265e3d5d39fece2"
+      path: "pkg/tls"
+      caps: [.Fs]
+    }
+    LockedDep {
+      name: "tls.io"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.29"
+      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
+      hash: "blake3:17013d8e5ee9376895bd42ffa3ba16ac0db2ae929e3d25e241ecf2b9fae6ba5e"
+      path: "pkg/tls/io"
+      deps: ["tls"]
+      caps: [.Fs, .Net]
     }
     LockedDep {
       name: "xml"

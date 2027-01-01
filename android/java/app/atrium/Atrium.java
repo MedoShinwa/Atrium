@@ -34,6 +34,8 @@ import android.widget.TextView;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.PrintWriter;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.security.SecureRandom;
@@ -64,6 +66,7 @@ public final class Atrium extends Activity implements Life.Face {
   @Override protected void onCreate(Bundle old) {
     super.onCreate(old);
     String fell = Life.alive() ? "" : report();
+    watch();
     safe = new Safe(this);
     Mail first = null;
     if (!Life.alive()) { first = new Mail(); safe.all(first); Place.clear(new File(getCacheDir(), "in")); }
@@ -113,6 +116,23 @@ public final class Atrium extends Activity implements Life.Face {
   @Override public void leave() { moveTaskToBack(true); }
 
   @Override public boolean onKeyShortcut(int code, KeyEvent e) { return page.onKeyDown(code, e) || super.onKeyShortcut(code, e); }
+
+  private static boolean watched;
+
+  /** If this half of the app ever fails, the notes are written first, and what went wrong is told at the next start. */
+  private void watch() {
+    if (watched) return;
+    watched = true;
+    final File f = new File(Life.home(this), "running.txt");
+    final Thread.UncaughtExceptionHandler next = Thread.getDefaultUncaughtExceptionHandler();
+    Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+      @Override public void uncaughtException(Thread t, Throwable e) {
+        try (PrintWriter w = new PrintWriter(new FileOutputStream(f, true))) { w.println("In the thread " + t.getName() + ", Android " + Build.VERSION.RELEASE + ", " + Build.MANUFACTURER + " " + Build.MODEL); e.printStackTrace(w); } catch (Throwable x) { /* Nothing more can be done. */ }
+        try { Life.rescue(t); } catch (Throwable x) { /* Nothing more can be done. */ }
+        if (next != null) next.uncaughtException(t, e); else Runtime.getRuntime().exit(2);
+      }
+    });
+  }
 
   /** What the last run left behind if it ended by itself. */
   private String report() {

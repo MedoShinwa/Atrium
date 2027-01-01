@@ -154,6 +154,8 @@ fn kin_page(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f
         let (ix, iw) = (x + 16.0, w - 16.0)
         cy += 8.0
         if k.ok == 2 { cy += u.para(vein.SOFT, 12.5, k.say, ix, cy, iw, u.s.warn) + 10.0 }
+        // Autopsy is set up where the plugins are.
+        if k.id == atrium.ai.AUTOPSY { cy += tool_rows(mut u, ix, cy, iw, k.id, k.tools); let _ = u.words("Set it up", ix, cy + 4.0, false, .Plug("autopsy!")); cy += bh + 26.0; continue }
         cy += line_for(mut u, ix, cy, iw, "kin:name:${k.id}", "Name", "", k.name, k.title, .Ai { cmd: "kin-set", arg: "${k.id}|name" })
         cy += line_for(mut u, ix, cy, iw, "kin:link:${k.id}", "Address", "", k.url, "http://192.168.1.20:3000/mcp", .Ai { cmd: "kin-set", arg: "${k.id}|url" })
         cy += line_for(mut u, ix, cy, iw, "kin:key:${k.id}", "Key or headers", "A key alone, or lines such as X-Api-Key: abc; more of them after a semicolon. It is kept encrypted.", "", if k.keyed { "A key is set" } else { "None" }, .Ai { cmd: "secret", arg: if k.id == "pdf" { "pdf" } else { "srv-${k.id}" } })
@@ -206,7 +208,7 @@ priv fn tool_rows(mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, of: str, v: Vec<(
         u.l.round(right - 36.0, mid - 9.0, 36.0, 18.0, 9.0, if t.2 { u.s.art } else { u.s.line })
         u.l.cell(if t.2 { right - 9.0 } else { right - 27.0 }, mid, 7.0, 0.0, if t.2 { u.s.on_art } else { soft })
         right -= 48.0
-        if !of.is_empty() && t.2 { let sw = u.small(if t.3 { "Runs at once" } else { "Asks first" }, right, mid - (if u.touch { 17.0 } else { 12.0 }), .Ai { cmd: "tool-free", arg: "$of/${t.0}" }); right -= sw + 8.0 }
+        if !of.is_empty() && of != atrium.ai.AUTOPSY && t.2 { let sw = u.small(if t.3 { "Runs at once" } else { "Asks first" }, right, mid - (if u.touch { 17.0 } else { 12.0 }), .Ai { cmd: "tool-free", arg: "$of/${t.0}" }); right -= sw + 8.0 }
         let _ = u.word(vein.SOFT_BOLD, 13.0, t.0, x + 8.0, mid - 8.0, right - x - 16.0, if t.2 { ink } else { faint })
         let about = if atrium.http.spot(t.1, "\n") is .Some(i) { t.1[0..i].clone() } else { t.1.clone() }
         let _ = u.word(vein.SOFT, 11.5, about, x + 8.0, mid + 8.0, right - x - 16.0, faint)

@@ -1,0 +1,179 @@
+/// Autopsy beside another app, which starts it and talks to it over this computer's own network:
+///
+///     autopsy FOLDER [--with-parent]
+///
+/// FOLDER holds `autopsy.conf`. As soon as it listens, the port is written to `port.txt` there, and on
+/// the lines after it what was wrong with the settings. Whoever starts it removes that file first. It
+/// answers nobody but 127.0.0.1, and only those who know the word in AUTOPSY_TOKEN. With
+/// `--with-parent` it ends as soon as its standard input does, which is when the app that started it
+/// is gone, however that came about.
+///
+/// It has no pages to look at, only what an AI needs: MCP, and a way to try the engines.
+namespace autopsy.beside
+
+priv const MCP: u32 = 1
+priv const MCP_OTHER: u32 = 2
+priv const TRY: u32 = 3
+priv const HEALTH: u32 = 4
+
+/// Ports that are tried after the one in the settings, when other programs have it.
+priv const MORE: u64 = 20
+
+priv layer Door: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Post, "/mcp", MCP, .Worker { max_bytes: .Some(1_000_000) })?
+        b.add_with_plan(.Get, "/mcp", MCP_OTHER, .Discard)?
+        b.add_with_plan(.Post, "/try", TRY, .Worker { max_bytes: .Some(4096) })?
+        b.add_with_plan(.Get, "/healthz", HEALTH, .Discard)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(if meta.route_id == HEALTH { plain(200, "OK") } else if meta.route_id == MCP_OTHER { plain(405, "Ask with POST.\n") } else { plain(if meta.match_status == 405 { 405 } else { 404 }, "There is no page here.\n") })
+    }
+}
+
+priv fn plain(status: u16, body: str) -> http.Response { http.Response.text(status, body.clone()).with_header("X-Content-Type-Options", "nosniff").with_header("Cache-Control", "no-store") }
+
+priv fn json(body: str) -> http.Response { http.Response.text(200, body.clone()).with_content_type("application/json; charset=utf-8").with_header("X-Content-Type-Options", "nosniff").with_header("Cache-Control", "no-store") }
+
+priv layer Desk(cfg: autopsy.Settings, token: str): http.WorkerHandler
+    needs { autopsy.net.Wire, autopsy.Jar, autopsy.Heart, std.sys.Clock, std.tasks.Tasks }
+{
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        // No web page ever talks to this, so one that tries is turned away, whatever it knows.
+        if !(req.header("Origin") ?? "").is_empty() || !same(req.header("Authorization") ?? "", "Bearer $token") { return .Reply(plain(401, "This server belongs to the app that started it.\n")) }
+        .Reply(match meta.route_id {
+            1 => match autopsy.mcp.handle(req.body_bytes(), cfg) { .Some(answer) => json(answer), .None => http.Response.empty(202) }
+            3 => json(tried(std.text.from_utf8_lossy(req.body_bytes()), cfg))
+            _ => plain(404, "There is no page here.\n")
+        })
+    }
+}
+
+/// Compares without telling by the time it takes how much was right.
+priv fn same(a: str, b: str) -> bool {
+    let x: [u8] = a
+    let y: [u8] = b
+    if x.len() != y.len() { return false }
+    let d: u8 = 0
+    for i in 0..x.len() { d |= x[i] ^ y[i] }
+    d == 0
+}
+
+/// Asks each of the named engines once, and says how it went: `[{"name":…,"state":…,"note":…}]`.
+/// The state is `ok`, `no`, or `key` for one that needs an API key first.
+priv fn tried(body: str, cfg: autopsy.Settings) -> str needs { autopsy.net.Wire, autopsy.Jar, std.sys.Clock, std.tasks.Tasks } {
+    let rows: Vec<u64> = []
+    for name in body.split(",") { if autopsy.donor_at(name.trim()) is .Some(i) { if rows.len() < 8 { rows.push(i) } } }
+    let limits = cfg.limits()
+    limits.timeout_ms = std.num.max(limits.timeout_ms, 8000)
+    let route = cfg.routes()[0].clone()
+    let lines = std.tasks.par_map(rows, { row => one(row, route, limits) })
+    "[${std.text.join(lines, ",")}]"
+}
+
+priv fn one(row: u64, route: autopsy.net.Route, limits: autopsy.Limits) -> str needs { autopsy.net.Wire, autopsy.Jar, std.sys.Clock } {
+    let d: view autopsy.Donor = autopsy.DONORS[row]
+    let (state, note): (str, str) = if !d.key.is_empty() && limits.key(d.key).is_empty() { ("key", "needs an API key") } else {
+        let q: str = match d.category { .Map => "cairo", .Music => "daft punk", .It => "json", _ => "blood" }
+        let from = std.sys.Clock.now()
+        let got = try autopsy.draw(row, autopsy.Ask { q, category: d.category }, route, limits)
+        let ms = (std.sys.Clock.now() - from) / 1_000_000
+        match got {
+            .Ok(r) => if r.hits.is_empty() { ("no", "answered without results") } else { ("ok", "${r.hits.len()} results in $ms ms") }
+            .Err(f) => ("no", f.why.words())
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for (k, v) in [("{\"name\":", d.name.clone()), (",\"state\":", state), (",\"note\":", note)] { out.push_str(k); autopsy.js(mut out, v) }
+    out.push_byte('}')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Listens on the port of the settings, or on one of those after it.
+priv fn settle(mut cfg: autopsy.Settings) -> Option<(http.BoundServer, http.ServerHandle)> needs { std.sys.Net } {
+    let first = cfg.port.to_u64()
+    for i in 0..MORE {
+        if first + i > 65535 { break }
+        cfg.port = (first + i).to_u16()
+        let got = try autopsy.server.bind(cfg)
+        match move got { .Ok(pair) => return .Some(move pair), .Err(_) => () }
+    }
+    .None
+}
+
+priv fn work(move srv: http.BoundServer, cfg: autopsy.Settings, token: str) -> bool
+    needs { autopsy.net.Wire, autopsy.Jar, autopsy.Heart, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+{
+    let made = try http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 32 }, workers: std.num.clamp(cfg.workers, 1, 4) })
+    let pool: http.WorkerPool = match move made { .Ok(p) => move p, .Err(_) => { srv.close(); return false } }
+    let fine = provide { http.SseHub.None, Desk(cfg, token) } {
+        scope {
+            let workers = fork { pool.run() }
+            let fine = provide { http.WorkerLane.FromPool(pool), Door, http.Ticker.None, http.PipeLane.None } { let ended: Option<()> = try srv.run(); ended is .Some(_) }
+            pool.close()
+            workers.join_ok()
+            fine
+        }
+    }
+    pool.release()
+    fine
+}
+
+/// Returns when nobody holds the other end of the standard input any more.
+priv fn alone() needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    loop { b.clear(); let n = std.sys.Stdio.read_in(mut b) catch { _ => return }; if n == 0 { return } }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks } {
+        let folder: str = ""
+        let bound_up = false
+        for a in std.os.args() { if a == "--with-parent" { bound_up = true } else if folder.is_empty() { folder = a.clone() } }
+        if folder.is_empty() {
+            std.sys.Stdio.eprintln("Autopsy ${autopsy.VERSION}, the search engine that Atrium starts when its AI may search the web.\nIt does nothing by itself: switch it on in Atrium, Settings, Plugins.")
+            return 2
+        }
+        std.sys.Process.ignore_sigpipe()
+        let told = "$folder/port.txt"
+        std.sys.Fs.remove(told) ?? ()
+        let read = autopsy.config.load("$folder/autopsy.conf", false)
+        let wrong = std.text.join([plain_words(p) for p in read.problems], "\n")
+        let cfg = read.settings.clone()
+        // Nobody but this computer, whatever the file says.
+        cfg.listen = "127.0.0.1"
+        for (name, variable) in [("brave", "AUTOPSY_BRAVE_KEY"), ("marginalia", "AUTOPSY_MARGINALIA_KEY")] { let k = autopsy.config.header_safe(std.sys.Env.var(variable) ?? ""); if !k.is_empty() { cfg.keys.push((name.clone(), k)) } }
+        let token = std.sys.Env.var("AUTOPSY_TOKEN") ?? ""
+        if token.len() < 16 { std.sys.Stdio.eprintln("AUTOPSY_TOKEN is missing or too short."); return 2 }
+        let none: Vec<Vec<u8>> = []
+        provide {
+            http.DnsLookup, http.HostLookup.Cached(600_000_000_000), tls.Unaudited,
+            autopsy.net.Wire.Live(none), autopsy.Jar.Memory, autopsy.Heart.Beating(cfg.cache_mb * 1_000_000),
+        } { serve(cfg, token, told, wrong, bound_up) }
+    }
+}
+
+/// What is wrong, without the number of the line: the file was written by the app.
+priv fn plain_words(p: str) -> str {
+    let at = if p.starts_with("line ") { (p.find(": ") ?? 0) + 2 } else { 0 }
+    std.text.from_utf8_lossy(std.bytes.of_str(p)[at..p.len()])
+}
+
+priv fn serve(cfg0: autopsy.Settings, token: str, told: str, wrong: str, bound_up: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, autopsy.net.Wire, autopsy.Jar, autopsy.Heart } {
+    let cfg = cfg0.clone()
+    let .Some(pair) = settle(mut cfg) else { std.sys.Stdio.eprintln("No free port from ${cfg0.port} on."); return 3 }
+    let (srv, handle) = move pair
+    handle.release()
+    let note: Option<()> = try std.sys.Fs.write_atomic(told, std.bytes.of_str("${cfg.port}\n$wrong"))
+    if note is .None { std.sys.Stdio.eprintln("Can't write $told."); srv.close(); return 4 }
+    if !bound_up { return if work(move srv, cfg, token) { 0 } else { 1 } }
+    scope {
+        let watch = fork { alone(); std.sys.Process.exit(0) }
+        let fine = work(move srv, cfg, token)
+        // The other one still waits for the app, and nothing would end that wait.
+        std.sys.Process.exit(if fine { 0 } else { 1 })
+        watch.join_ok()
+    }
+    0
+}

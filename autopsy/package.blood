@@ -1,0 +1,12 @@
+/// Autopsy, the search engine, as the program that Atrium starts beside itself. See README.md.
+Package {
+    name: "autopsy"
+    version: "1.2.0"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+    windows: Windows { icon: "autopsy.ico", product: "Autopsy", description: "Autopsy, the search engine of Atrium", copyright: "AGPL-3.0-or-later" }
+}

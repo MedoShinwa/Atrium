@@ -30,7 +30,9 @@ priv fn branch(root: str, at: str, depth: u64, mut out: Vec<Entry>) needs { std.
         if !(e.kind is .File) { continue }
         let s = std.sys.Fs.stat("$root/$p") catch { std.sys.IoError { .. } => continue }
         let m = s.modified.ns.to_f64() / 1000000.0
-        out.push(Entry { path: p, dir: false, size: s.len, mtime: m, ctime: std.f64.min(m, s.changed.ns.to_f64() / 1000000.0) })
+        // When it came here. The system doesn't tell when a file was made, but it does tell when it was
+        // put in its place, which for a copy is later than its last change.
+        out.push(Entry { path: p, dir: false, size: s.len, mtime: m, ctime: std.f64.max(m, s.changed.ns.to_f64() / 1000000.0) })
     }
 }
 

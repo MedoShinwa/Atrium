@@ -20,9 +20,9 @@ Atrium does in one program what otherwise takes a note app and a browser with th
 | Processor time to start, open a note and chat | 9.0 s | **1.2 s** |
 | Processor use at rest | 3.5% of a core | **1.4%** |
 | Processes | 18 | **1** |
-| Installer | 250 MB (Obsidian alone) | **4 MB** |
+| Installer | 250 MB (Obsidian alone) | **5 MB** |
 
-Obsidian 1.16.2 and Chrome 159 ran on Linux, Atrium's Windows program ran on the same machine under Wine. Version 1.2 was measured again and needs the same. The model itself runs in `llama-server` either way and is not counted. [How it was measured](docs/measurements.md).
+Obsidian 1.16.2 and Chrome 159 ran on Linux, Atrium's Windows program ran on the same machine under Wine. Version 1.2 was measured again and needs the same. Searching the web with Autopsy is switched off there; it is a second process with about 10 MB, and only runs while a talk is open. The model itself runs in `llama-server` either way and is not counted. [How it was measured](docs/measurements.md).
 
 ## What it does
 
@@ -30,7 +30,7 @@ Obsidian 1.16.2 and Chrome 159 ran on Linux, Atrium's Windows program ran on the
 
 **Reading.** PDFs with highlights that are saved as Markdown, search and thumbnails. PowerPoint files can be read, searched and presented on the whole screen with laser, pen and overview. Handwritten notes on PDFs go through the PDF app of your choice.
 
-**Asking.** A chat that can look things up in your notes and PDFs, file them, and write new notes and PDFs. It works with `llama.cpp` the way its own page does, with Gemini, Claude, and other servers. Any number of MCP servers can be added as tools, and Atrium is an MCP server itself, so a model elsewhere can use your notes. One switch turns all of it off.
+**Asking.** A chat that can look things up in your notes and PDFs, file them, and write new notes and PDFs. It works with `llama.cpp` the way its own page does, with Gemini, Claude, and other servers. [Autopsy](autopsy/README.md), a search engine that runs beside it on your own device, lets a model look things up on the web. Any number of MCP servers can be added as tools, and Atrium is an MCP server itself, so a model elsewhere can use your notes. One switch turns all of it off.
 
 **Looking.** Nine themes, two of them in pink, and a new one arrives in its own way: poured, as petals, with a heartbeat, or plainly, as you like. Names can be everyday ones or those of the body, where a note is a cell and a folder a vessel.
 
@@ -44,6 +44,7 @@ Obsidian 1.16.2 and Chrome 159 ran on Linux, Atrium's Windows program ran on the
 | ![PDF viewer](docs/pdf.png) | ![Canvas](docs/canvas.png) |
 | ![The cards at the first start](docs/welcome.png) | ![Themes on their way in](docs/turns.png) |
 | ![Themes](docs/looks.png) | ![On a phone](docs/phone.png) |
+| ![Web search for the AI](docs/plugin.png) | ![A link while it is typed](docs/links.png) |
 
 These are the sample notes that come with Atrium; the answer in the chat is an example. The [manual](MANUAL.md) explains everything.
 
@@ -89,6 +90,7 @@ A push to `main` runs [the release workflow](.github/workflows/release.yml): it 
 | `body` | The app: state, screens, hands and keys, disk. It knows no system |
 | `glass`, `win` | Functions of Windows, and the window there |
 | `droid`, `android` | The same for Android: a library in Blood, and a thin shell in Java for what only Java may ask of the system |
+| `autopsy` | The search engine for the AI, a program of its own that comes along |
 | `bench` | The app without a window, driven by scripts, for tests and pictures |
 | `samples` | The sample notes, packed into the program by `tools/sample.py` |
 | `tools`, `installer` | Build scripts |
@@ -97,4 +99,4 @@ There is no browser inside and no graphics card needed. Every frame is first des
 
 ## Thanks
 
-Fonts, icons and formats made by others are listed in [THIRD-PARTY.md](THIRD-PARTY.md). Atrium is not affiliated with Obsidian, Microsoft, Google, Anthropic or the llama.cpp project.
+Fonts, icons and formats made by others are listed in [THIRD-PARTY.md](THIRD-PARTY.md). Autopsy has a licence of its own, the AGPL, in [its folder](autopsy/LICENSE). Atrium is not affiliated with Obsidian, Microsoft, Google, Anthropic or the llama.cpp project.

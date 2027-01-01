@@ -65,6 +65,7 @@ const LOOK: u8 = 23
 const LOW: u8 = 24
 const GLYPH: u8 = 25
 const GIVEN: u8 = 26
+const WEB: u8 = 27
 
 // What Java is told.
 const ASK: u8 = 1
@@ -222,6 +223,7 @@ fn hear(mut s: Seat, mut p: Post, now: f64) needs { std.sys.Fs, std.sys.Clock, a
             LOW => { s.o.ease(); let _ = std.mem.trim_heap() },
             GLYPH => borrow(mut s, mut p),
             GIVEN => { let f = p.text(); s.drain(); atrium.disk.given(mut s.o.d, mut s.o.b, f) },
+            WEB => { let code = p.int(); let why = p.text(); atrium.ai.web_ended(mut s.o.b, code, why) },
             // Nothing that is known: what follows can't be read either.
             _ => p.at = p.v.len(),
         }

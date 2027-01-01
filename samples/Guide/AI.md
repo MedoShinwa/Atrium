@@ -13,6 +13,8 @@ Earlier talks stand at the left. Under the writing you choose the model, load it
 
 Files that an answer names are links: click one and it opens.
 
+**Search the web.** In *Settings*, *Plugins*, switch on **Autopsy**. It is a search engine that runs on this device, and the model uses it when it needs to, or when you say *Look it up*. Words it searches for go to engines such as Google and Bing; the arrow beside it lets you choose which.
+
 **More tools.** *Settings*, *Tools and MCP* connects other MCP servers, with whatever they can do.
 
 **Let a model in.** In *Settings*, *MCP server*, switch the server on and paste its address into llama.cpp or another program. The model there gets the same tools.
@@ -24,7 +26,7 @@ Files that an answer names are links: click one and it opens.
 - Make a PDF, save it where it belongs, and link it under a heading: *Make a PDF about heart failure for L1*
 - Write notes, if you allow it
 
-It can't delete anything, and can't leave the vault.
+It can't delete anything, and it can't read files outside the vault.
 
 ## Off
 

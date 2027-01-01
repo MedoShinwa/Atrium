@@ -31,6 +31,21 @@ fn finger(mut v: Vec<(f64, atrium.body.Ev)>, k: f32, mut f: atrium.body.Fingers,
     if f.tell(id, what, std.f32.floor(x * k + 0.5) / k, std.f32.floor(y * k + 0.5) / k, 1) is .Some(e) { atrium.body.line_up(mut v, 0.0, e) }
 }
 
+fn made_key(name: str) -> str { if name == "mcp" { "testkey" } else { "only-for-this-test-1234" } }
+
+/// What the app wants of Autopsy, in a file: tools/beside.py starts and ends it as the windows do, and
+/// says in another file when it ended by itself.
+fn beside(base: str, a: atrium.app.Fx) needs { std.sys.Fs } { std.sys.Fs.write_atomic("$base/autopsy.ask", std.bytes.of_str(std.text.join(a.args, "\n"))) catch { std.sys.IoError { .. } => () } }
+
+fn ended(mut q: Seat) needs { std.sys.Fs } {
+    let f = "${q.o.d.base}/autopsy.end"
+    let t: str = std.sys.Fs.read_text(f) ?? ""
+    if t.is_empty() { return }
+    std.sys.Fs.remove(f) ?? ()
+    let l = t.split("\n")
+    atrium.ai.web_ended(mut q.o.b, std.num.parse_i64(l[0]) ?? 1, if l.len() > 1 { l[1].clone() } else { "" })
+}
+
 fn told(mut q: Seat, mut v: Vec<(f64, atrium.body.Ev)>) needs { std.sys.Fs } { for e in std.mem.replace(mut v, Vec.new<(f64, atrium.body.Ev)>()) { atrium.body.hand(mut q.o.b, e.1.clone()) } }
 
 fn pump(mut q: Seat, ms: f64) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, std.sys.Stdio, atrium.disk.Walk } {
@@ -47,7 +62,8 @@ fn pump(mut q: Seat, ms: f64) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads
         let asks = std.mem.replace(mut q.o.b.asks, Vec.new<atrium.app.Fx>())
         for a in asks {
             if a.name == "copy" { q.clip = a.args[0].clone() }
-            if a.name == "new-key" { q.o.b.ai.keys.insert(a.args[0].clone(), "testkey"); q.o.b.dirty = true }
+            if a.name == "new-key" { q.o.b.ai.keys.insert(a.args[0].clone(), made_key(a.args[0])); q.o.b.dirty = true }
+            if a.name == "autopsy" { beside(q.o.d.base, a) }
             if a.name == "paste" { atrium.body.hand(mut q.o.b, .Paste(q.clip.clone())) }
         }
         fonts(mut q)
@@ -303,7 +319,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Th
                         wired.turn(mut q.o.b)
                         q.o.step(q.now)
                         land(mut q)
-                        for a in std.mem.replace(mut q.o.b.asks, Vec.new<atrium.app.Fx>()) { if a.name == "copy" { q.clip = a.args[0].clone() }; if a.name == "new-key" { q.o.b.ai.keys.insert(a.args[0].clone(), "testkey") } }
+                        for a in std.mem.replace(mut q.o.b.asks, Vec.new<atrium.app.Fx>()) { if a.name == "copy" { q.clip = a.args[0].clone() }; if a.name == "new-key" { q.o.b.ai.keys.insert(a.args[0].clone(), made_key(a.args[0])) }; if a.name == "autopsy" { beside(q.o.d.base, a) } }
+                        ended(mut q)
                         fonts(mut q)
                         let idle = !q.o.busy && q.o.b.wire.wants.len() == 0
                         for c in q.o.b.ai.chats { if !(c.busy is .No) { idle = false } }
@@ -314,6 +331,23 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Th
                 },
                 "key-of" => { q.o.b.ai.keys.insert(v[1].clone(), v[2].clone()); continue },
                 "vitals" => atrium.body.send(mut q.o.b, .Vitals(v[1].clone()), ""),
+                "plug" => atrium.body.send(mut q.o.b, .Plug(v[1].clone()), ""),
+                // How often the app wakes by itself while nobody touches it, in so many milliseconds.
+                "naps" => {
+                    let end = q.now + n(v, 1).to_f64()
+                    let c: u64 = 0
+                    while q.now < end {
+                        ended(mut q)
+                        q.o.step(q.now)
+                        land(mut q)
+                        for a in std.mem.replace(mut q.o.b.asks, Vec.new<atrium.app.Fx>()) { if a.name == "autopsy" { beside(q.o.d.base, a) } }
+                        let w = if q.o.busy || q.o.b.dirty { 1.0 } else { atrium.body.patience(q.o.b) }
+                        c += 1
+                        q.now = if w < 0.0 { end } else { std.f64.min(q.now + std.f64.max(w, 1.0), end) }
+                    }
+                    say("naps: $c in ${v[1]} ms\n")
+                    continue
+                },
                 // The same for the talk that is open: `chat pin-file Path to a.pdf#3`.
                 "chat" => {
                     let c = v[1].clone()

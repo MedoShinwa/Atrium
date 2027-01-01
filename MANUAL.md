@@ -4,7 +4,7 @@ Atrium is a note app for Windows, and for phones and tablets with Android. Your 
 
 ## First steps
 
-The first time, a few cards ask what you want: which folder holds your notes, what things are called, how it should look and move, and whether you want AI. *Settings*, *About*, **Show the welcome cards** brings them back.
+The first time, a few cards ask what you want: which folder holds your notes, what things are called, how it should look and move, and whether you want AI. *Settings*, *About*, **Show the welcome cards** brings them back. They end with **Skip** or the last card, and with nothing else.
 
 1. Press **Choose a folder**. A *vault* is an ordinary folder with notes in it; choose the folder itself, not a file in it. An Obsidian vault opens as it is. **Look around in a sample** makes a small one in your Documents folder, with a guide inside.
 2. Click a note in the list of files, or press **Ctrl + P** and type part of its name.
@@ -77,7 +77,7 @@ What is understood: headings, bold, italic, strikethrough, `==highlights==`, lis
 
 ## Linking
 
-Type `[[` and pick a note. `[[Note|other words]]` shows other words, `[[Note#Heading]]` goes to a heading, `![[Note]]` shows the other note in place. A link to a note that does not exist is dashed; clicking it makes the note.
+Type `[[` and pick a note, a PDF or a picture; what you changed or added last is at the top, and typing part of a name narrows the list. `[[Note|other words]]` shows other words, `[[Note#Heading]]` goes to a heading, `![[Note]]` shows the other note in place. A link to a note that does not exist is dashed; clicking it makes the note.
 
 When you rename or move something, every link to it is changed, also inside canvases.
 
@@ -119,6 +119,8 @@ A page of a PDF can stand in a note: `![[lecture.pdf#page=3]]`.
 - The button beside it adds a page at the end: blank, lined, squared, or a template of your own.
 - *Pen: new handwritten note* among the commands makes a PDF to write on, by itself or placed in the open note. The *quick* ones ask nothing and use the template with the star.
 - Any PDF you put into the templates folder becomes a template. Templates and settings of the plugin are taken over from the vault.
+
+On the page of plugins the arrow beside each one opens its settings, and closes them again.
 
 PDFs that need a password can't be opened. Pictures stored as JPEG 2000 or JBIG2, which some scanners use, show as a pale area.
 
@@ -187,6 +189,29 @@ With llama.cpp the talk works like llama.cpp's own page, but it is drawn by Atri
 
 What you write, and the pages that are attached or read, go to the server you chose. A tool of another MCP server gets what the model gives it.
 
+### Searching the web: Autopsy
+
+A model knows nothing of what happened after it was made. With **Autopsy** it can look things up. Switch it on in *Settings*, *Plugins*; it is off until you do.
+
+Autopsy is a search engine that runs on your own device, as a small program beside Atrium, and is used as an MCP server. It asks several engines at once, puts together what they find, and reads the pages. The model decides when to use it, or you say so: *Look it up*, *What is new about …*, *Read this page: …*. An answer names the pages it used as links.
+
+The arrow beside *Autopsy* opens its settings:
+
+| Setting | What it does |
+| --- | --- |
+| Results for each search | 3 to 30. More take more room in the model's memory |
+| Engines asked at once | 1 to 8. One that refuses is replaced in the same search |
+| Safe search, Language of results | For every search, unless the model asks for another language |
+| Engines | 50 of them, for the web, pictures, videos, news, code, science and more. Tap one to switch it off. **Try the engines** asks each one and shows which answer from your connection |
+| Keys | Brave Search and Marginalia answer only with a key of yours. They are kept encrypted |
+| Proxies | For when engines have had enough of your connection: `socks5://127.0.0.1:9050` is Tor, most VPN apps offer one too |
+| Port | 8867. If another program has it, the next free one is taken |
+| An Autopsy of your own elsewhere | The address of an Autopsy on another computer, such as `http://192.168.1.20:8866`. Then that one searches, as it is set up there |
+
+**What leaves your device:** the words the model searches for go to the engines, and pages are fetched from where they are. Nothing goes to anybody else. Atrium asks you before a page is read at an address that neither you nor a search has named, because such an address could carry something out of your notes. *Never ask* under the writing switches that off.
+
+It starts when a talk is open, needs about 10 MB, and ends ten minutes after the last talk, or with Atrium. Only Atrium can use it.
+
 ### More tools: other MCP servers
 
 *Settings*, *Tools and MCP*, or *Tools and MCP* beside the talk. Press *Add a server* and enter its address, such as `http://192.168.1.20:3000/mcp`. Any number of servers can be added, also ones that speak the older way (an address that ends in `/sse`). For each you can
@@ -249,7 +274,7 @@ Everything grows when you use a finger or a pen. Press and hold for the menu, sw
 - **Trash:** deleted files go to the `.trash` folder of the vault, and can be brought back. In the settings you can choose the Windows Recycle Bin instead.
 - **Changed elsewhere:** if another program changes a file you are editing, both texts are kept, the other one as "name (other copy)".
 
-Atrium has no account and collects nothing. It only makes a connection when you use the AI, and then only to the servers you set up. To have the same notes on two devices, put the folder into OneDrive, Dropbox, Syncthing or Git; on Android, Syncthing does it best, because it keeps real files.
+Atrium has no account and collects nothing. It only makes a connection when you use the AI, and then only to the servers you set up, and to search engines and web pages if you switched on Autopsy. To have the same notes on two devices, put the folder into OneDrive, Dropbox, Syncthing or Git; on Android, Syncthing does it best, because it keeps real files.
 
 ## Settings
 
@@ -298,4 +323,6 @@ Atrium can also speak the language of the body, as its first versions did. *Sett
 - **It closed by itself.** The next start tells you where the report is: `crash report.txt`, beside your settings. Your text up to a second or two before is saved.
 - **A file does not show up.** Only folders and files that do not start with a dot are listed.
 - **A model can't be loaded.** The talk says what the server answered. Often another program is using the model that is in memory, or the graphics card has no room.
+- **Autopsy doesn't start.** Its settings say why. In the portable version `Autopsy.exe` has to lie beside `Atrium.exe`. Some virus scanners stop programs they don't know; allow it there.
+- **Searches find nothing.** Press *Try the engines* in the settings of Autopsy. Engines sometimes refuse a connection for a while; those that answer are enough.
 - **It feels heavy on an old computer.** *Settings*, *Animation*, *Movement*: **Still**.

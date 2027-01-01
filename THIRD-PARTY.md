@@ -15,6 +15,10 @@ Only in the Android app, to stand in for fonts that Windows brings along. They a
 - **Carlito**, as *Atrium Office Sans*. Copyright 2013 The Carlito Project Authors (https://github.com/googlefonts/carlito)
 - **Noto Emoji**, as *Atrium Signs*. Copyright 2013 Google LLC (https://github.com/googlefonts/noto-emoji)
 
+## Autopsy
+
+The search engine beside Atrium, `Autopsy.exe` on Windows and `libautopsy.so` on Android, is a program of its own under the GNU Affero General Public License, version 3 or later. Its source is in the folder `autopsy`, with the licence and a list of what it uses of others; the programs carry both in this text, further below.
+
 ## Chat
 
 How the chat with `llama-server` behaves follows the web interface of llama.cpp (`ui/apps/chat` in https://github.com/ggml-org/llama.cpp): the layout, loading and unloading models, the kinds of requests, asking before a tool is used, and above all the way a long conversation is summarized when the context is full. It was written anew in Blood; the words that ask a model for a summary are modelled on theirs.

@@ -1,0 +1,350 @@
+/// Autopsy beside Atrium: the search engine with which a model looks things up on the web. It is a
+/// program of its own (the folder `autopsy`), started when a talk is in sight, spoken with over MCP like
+/// any other server, and gone when nobody needs it. The host starts and ends it; everything else about
+/// it is decided here.
+namespace atrium.ai
+
+/// How things stand with the program that searches.
+pub enum Side { Off, Starting(f64), On(u64), Bad(str) }
+
+pub struct Web {
+    side: Side
+    /// The settings it runs with, and those it will run with once they have been left alone for a moment.
+    runs: str
+    next: str
+    next_at: f64
+    /// When somebody last had a use for it, when it was last begun, and how often it ended by itself.
+    used: f64
+    begun: f64
+    fails: u64
+    /// Whether a word was asked for that only it and Atrium know.
+    asked: bool
+    /// What it made of its settings, where something was wrong with them.
+    note: str
+    /// Engines that wait to be tried, those being tried, and what came of it: 1 fine, 2 not, 3 wants a key.
+    left: Vec<str>
+    batch: Vec<str>
+    fetch: u64
+    got: Vec<u8>
+    told: Map<str, (u8, str)>
+}
+
+pub fn Web.new() -> Web { Web { side: .Off, runs: "", next: "", next_at: 0.0, used: 0.0, begun: 0.0, fails: 0, asked: false, note: "", left: [], batch: [], fetch: 0, got: [], told: Map.new() } }
+
+/// By this name it goes among the servers of tools.
+pub const AUTOPSY: str = "autopsy"
+
+/// Ten minutes after the last talk it goes.
+const REST: f64 = 600000.0
+
+/// Its engines: the name, what people call it, and what it is for. The same as in autopsy/src/donors.blood.
+pub const ENGINES: [(str, str, str); 50] = [
+    ("google", "Google", "The web"), ("brave", "Brave", "The web"), ("duckduckgo", "DuckDuckGo", "The web"), ("bing", "Bing", "The web"),
+    ("yahoo", "Yahoo", "The web"), ("gmx", "GMX", "The web"), ("findborg", "FindBorg", "The web"), ("privacywall", "PrivacyWall", "The web"),
+    ("keenable", "Keenable", "The web"), ("yep", "Yep", "The web"), ("searchrockit", "SearchRockit", "The web"), ("purili", "Purili", "The web"),
+    ("readerfunded", "ReaderFunded", "The web"), ("marginalia", "Marginalia", "The web"), ("mwmbl", "Mwmbl", "The web"), ("wiby", "Wiby", "The web"),
+    ("wikipedia", "Wikipedia", "The web"), ("google images", "Google Images", "Pictures"), ("bing images", "Bing Images", "Pictures"), ("findborg images", "FindBorg", "Pictures"),
+    ("searchrockit images", "SearchRockit", "Pictures"), ("openverse", "Openverse", "Pictures"), ("wikicommons", "Wikimedia Commons", "Pictures"), ("youtube", "YouTube", "Videos"),
+    ("dailymotion", "Dailymotion", "Videos"), ("findborg videos", "FindBorg", "Videos"), ("sepiasearch", "PeerTube", "Videos"), ("bing news", "Bing News", "News"),
+    ("findborg news", "FindBorg", "News"), ("purili news", "Purili", "News"), ("searchrockit news", "SearchRockit", "News"), ("github", "GitHub", "Code"),
+    ("stackoverflow", "Stack Overflow", "Code"), ("hackernews", "Hacker News", "Code"), ("mdn", "MDN", "Code"), ("npm", "npm", "Code"),
+    ("docker hub", "Docker Hub", "Code"), ("packagist", "Packagist", "Code"), ("openalex", "OpenAlex", "Science"), ("arxiv", "arXiv", "Science"),
+    ("europepmc", "Europe PMC", "Science"), ("crossref", "Crossref", "Science"), ("deezer", "Deezer", "Music"), ("itunes", "Apple Music", "Music"),
+    ("bandcamp", "Bandcamp", "Music"), ("openstreetmap", "OpenStreetMap", "Maps"), ("internet archive", "Internet Archive", "Books and files"), ("openlibrary", "Open Library", "Books and files"),
+    ("lemmy", "Lemmy", "Social"), ("mastodon", "Mastodon", "Social"),
+]
+
+/// Engines that answer only with a key.
+pub fn needs_key(name: str) -> bool { name == "brave" || name == "marginalia" }
+
+pub fn web_on(a: atrium.app.App) -> bool { atrium.app.pref(a, "ai_web") == "on" }
+
+/// The address of an Autopsy that runs somewhere else, when the person has one.
+fn web_far(a: atrium.app.App) -> str {
+    let s = atrium.app.pref(a, "ai_web_far").trim().clone()
+    if s.is_empty() || s.contains("://") { s } else { "http://$s" }
+}
+
+/// Autopsy as one of the servers, while it can be reached.
+fn web_kin(b: atrium.body.Body) -> Option<Kin> {
+    if !web_on(b.app) { return .None }
+    let far = web_far(b.app)
+    let url = if !far.is_empty() { far } else if b.ai.web.side is .On(p) { "http://127.0.0.1:$p/mcp" } else { "" }
+    .Some(Kin { id: AUTOPSY, name: "Autopsy", url, on: true, proxy: false })
+}
+
+/// The servers of the person's own, and Autopsy.
+fn all_kin(b: atrium.body.Body) -> Vec<Kin> {
+    let o: Vec<Kin> = []
+    if web_kin(b) is .Some(k) { o.push(k) }
+    for k in kins(b.app) { o.push(k.clone()) }
+    o
+}
+
+pub fn engine_on(a: atrium.app.App, name: str) -> bool { [p.trim().clone() for p in atrium.app.pref(a, "ai_web_off").split(",")].find_index({ p => p == name }) is .None }
+
+/// Switches an engine off or on. One for the web stays.
+fn flip_engine(mut b: atrium.body.Body, name: str) {
+    let off = [p.trim().clone() for p in atrium.app.pref(b.app, "ai_web_off").split(",") if !p.trim().is_empty()]
+    if off.contains(name) { off.retain { p => p != name } } else { off.push(name.clone()) }
+    if ENGINES.find_index({ e => e.2 == ENGINES[0].2 && e.0 != "wikipedia" && !needs_key(e.0) && !off.contains(e.0) }) is .None { atrium.app.drip(mut b.app, "One engine for the web has to stay on.", true); return }
+    atrium.app.set_pref(mut b.app, "ai_web_off", std.text.join(off, ", "))
+}
+
+/// A setting on one line.
+fn one(a: atrium.app.App, k: str) -> str { atrium.app.pref(a, k).replace("\n", " ").replace("\r", " ").trim().clone() }
+
+/// The file it reads its settings from.
+fn web_conf(a: atrium.app.App) -> str {
+    let o: str = "# Atrium writes this file each time it starts Autopsy. Change it in Atrium: Settings, Plugins, Autopsy.\n"
+    for (k, v) in [
+        ("listen", "127.0.0.1"), ("port", one(a, "ai_web_port")), ("engines_per_search", one(a, "ai_web_fan")), ("results", one(a, "ai_web_count")),
+        ("safe_search", one(a, "ai_web_safe")), ("language", one(a, "ai_web_lang")), ("engines_off", one(a, "ai_web_off")),
+        ("proxies", one(a, "ai_web_ways").replace(";", ",").replace(" ", ",")), ("use_own_connection", if one(a, "ai_web_own") == "off" { "no" } else { "yes" }),
+    ] { o.push("$k = $v\n") }
+    o
+}
+
+/// Whether somebody may want to search soon: a talk is in sight or at work, or its settings are open.
+fn web_wanted(b: atrium.body.Body) -> bool {
+    if b.app.modal is .Some(.Vitals(t)) { if t == "pros" && b.app.plug == AUTOPSY { return true } }
+    atrium.app.pref(b.app, "ai_tools") == "on" && (in_sight(b) || b.ai.chats.find_index({ c => !(c.busy is .No) }) is .Some(_))
+}
+
+/// Whether a question should wait a moment for it.
+fn web_due(b: atrium.body.Body) -> bool {
+    if !web_on(b.app) || !web_far(b.app).is_empty() || atrium.app.pref(b.app, "ai_tools") != "on" { return false }
+    match b.ai.web.side { .Off => true, .Starting(t) => b.app.now - t < 8000.0, _ => false }
+}
+
+/// When it has to be looked after next.
+pub fn web_due_at(b: atrium.body.Body) -> f64 {
+    match b.ai.web.side {
+        .Starting(_) => b.app.now + 60.0,
+        // Other settings wait for the end of a search at times, so never at once again.
+        .On(_) | .Bad(_) => if b.ai.web.next != b.ai.web.runs { std.f64.max(b.ai.web.next_at + 700.0, b.app.now + 100.0) } else { std.f64.max(b.ai.web.used + REST, b.app.now) + 1000.0 },
+        .Off => if b.ai.web.fails > 0 && web_on(b.app) && b.ai.web.begun + 1000.0 > b.app.now { b.ai.web.begun + 1000.0 } else { 1.0e300 },
+    }
+}
+
+fn web_stop(mut b: atrium.body.Body) {
+    if b.ai.web.side is .Off { return }
+    if !(b.ai.web.side is .Bad(_)) { b.asks.push(atrium.app.Fx { name: "autopsy", args: ["stop"] }) }
+    b.ai.web.side = .Off
+    part(mut b, AUTOPSY)
+    web_untry(mut b)
+    b.dirty = true
+}
+
+fn web_untry(mut b: atrium.body.Body) {
+    let f = b.ai.web.fetch
+    if f != 0 { b.wire.drop(f) }
+    b.ai.web.fetch = 0
+    b.ai.web.batch = []
+    b.ai.web.got = []
+}
+
+/// One look after the program: starts it, hears where it listens, starts it anew with other settings,
+/// and lets it go.
+fn web_work(d: atrium.disk.Disk, mut b: atrium.body.Body) needs { std.sys.Fs } {
+    if b.ai.web.side is .Off && !web_on(b.app) { return }
+    let now = b.app.now
+    if !on(b.app) || !web_on(b.app) || !web_far(b.app).is_empty() { web_stop(mut b); return }
+    let wanted = web_wanted(b)
+    if wanted { b.ai.web.used = now }
+    if !wanted && now - b.ai.web.used > REST { b.ai.web.fails = 0; web_stop(mut b); return }
+    let word = key(b, "web-word")
+    if word.is_empty() {
+        if wanted && !b.ai.web.asked { b.ai.web.asked = true; b.asks.push(atrium.app.Fx { name: "new-key", args: ["web-word"] }) }
+        return
+    }
+    let conf = web_conf(b.app)
+    let all = "$conf|${key(b, "brave")}|${key(b, "marginalia")}"
+    if all != b.ai.web.next { b.ai.web.next = all.clone(); b.ai.web.next_at = now; b.ai.web.fails = 0 }
+    let dir = "${d.base}/autopsy"
+    if b.ai.web.side is .Starting(t) {
+        let said: str = std.sys.Fs.read_text("$dir/port.txt") ?? ""
+        let lines = said.split("\n")
+        let p = std.num.parse_u64(lines[0].trim()) ?? 0
+        if p > 0 && p < 65536 {
+            b.ai.web.side = .On(p)
+            b.ai.web.note = if lines.len() > 1 { lines[1].trim().clone() } else { "" }
+            b.dirty = true
+            befriend(mut b, true)
+        } else if now - t > 12000.0 { web_stop(mut b); web_bad(mut b, "Autopsy was started but didn't answer.") } else { return }
+    }
+    // Other settings count from the next start on. What it is in the middle of comes first.
+    let fresh = all != b.ai.web.runs
+    if fresh && !(b.ai.web.side is .Off) {
+        if now - b.ai.web.next_at < 700.0 || b.ai.chats.find_index({ c => c.waits.find_index({ w => w.of == AUTOPSY && w.fetch != 0 }) is .Some(_) }) is .Some(_) { return }
+        web_stop(mut b)
+    }
+    if b.ai.web.side is .Off && wanted && (b.ai.web.fails == 0 || now - b.ai.web.begun >= 1000.0) {
+        let p = std.num.parse_u64(atrium.app.pref(b.app, "ai_web_port").trim()) ?? 0
+        b.ai.web.runs = all
+        b.ai.web.begun = now
+        b.ai.web.note = ""
+        b.dirty = true
+        if p == 0 || p > 65535 { b.ai.web.side = .Bad("The port must be a number from 1 to 65535."); return }
+        std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => () }
+        std.sys.Fs.remove("$dir/port.txt") catch { std.sys.IoError { .. } => () }
+        let ok = true
+        std.sys.Fs.write_atomic("$dir/autopsy.conf", std.bytes.of_str(conf)) catch { std.sys.IoError { .. } => ok = false }
+        if !ok { b.ai.web.side = .Bad("The settings of Autopsy couldn't be written to this device."); return }
+        b.ai.web.side = .Starting(now)
+        b.asks.push(atrium.app.Fx { name: "autopsy", args: ["start", dir, word, key(b, "brave"), key(b, "marginalia")] })
+        return
+    }
+    web_try(mut b, word)
+}
+
+/// The host says that the program ended without having been told to, or couldn't be started.
+pub fn web_ended(mut b: atrium.body.Body, code: i64, why: str) {
+    if b.ai.web.side is .Off { return }
+    let p = std.num.parse_u64(atrium.app.pref(b.app, "ai_web_port").trim()) ?? 0
+    let say = match code { 3 => "Other programs use port $p and the twenty after it. Choose another one below.", _ => if why.trim().is_empty() { "Autopsy ended by itself (code $code)." } else { why.trim().clone() } }
+    // One that ran for a while is simply started again.
+    if b.app.now - b.ai.web.begun > 60000.0 { b.ai.web.fails = 0 }
+    b.ai.web.fails += 1
+    part(mut b, AUTOPSY)
+    web_untry(mut b)
+    b.ai.web.side = .Off
+    if code == 3 || code < 0 || b.ai.web.fails > 2 { web_bad(mut b, say) }
+    b.dirty = true
+}
+
+/// It doesn't work, and whoever isn't looking at its settings is told as well.
+fn web_bad(mut b: atrium.body.Body, why: str) {
+    b.ai.web.side = .Bad(why.clone())
+    b.dirty = true
+    if b.app.modal is .Some(_) { return }
+    atrium.app.drip_act(mut b.app, "The AI can't search the web now. $why", true, "Settings", .Plug("autopsy!"))
+}
+
+/// Lets it be started once more after it failed.
+pub fn web_again(mut b: atrium.body.Body) {
+    if b.ai.web.side is .Bad(_) { b.ai.web.side = .Off }
+    b.ai.web.fails = 0
+    if !web_far(b.app).is_empty() { part(mut b, AUTOPSY); befriend(mut b, true) }
+    b.dirty = true
+}
+
+// ── Trying the engines ──────────────────────────────────────────────────────────────────────
+
+/// Asks every engine that is switched on for something, a few at a time.
+pub fn web_try_all(mut b: atrium.body.Body) {
+    web_untry(mut b)
+    b.ai.web.told = Map.new()
+    b.ai.web.left = [e.0.clone() for e in ENGINES if engine_on(b.app, e.0)]
+    if b.ai.web.side is .Bad(_) { web_again(mut b) }
+    b.dirty = true
+}
+
+fn web_try(mut b: atrium.body.Body, word: str) {
+    let .On(p) = b.ai.web.side else { return }
+    if b.ai.web.fetch != 0 || b.ai.web.left.len() == 0 { return }
+    let .Some(u) = atrium.http.url("http://127.0.0.1:$p/try") else { return }
+    let n = std.num.min(b.ai.web.left.len(), 8)
+    b.ai.web.batch = b.ai.web.left[0..n].to_vec()
+    b.ai.web.left = b.ai.web.left[n..b.ai.web.left.len()].to_vec()
+    let now = b.app.now
+    b.ai.web.fetch = b.wire.fetch(now, "POST", u, [("Authorization", "Bearer $word"), ("Content-Type", "text/plain")], std.slice.to_vec(std.bytes.of_str(std.text.join(b.ai.web.batch, ","))), 1_000_000)
+    b.ai.web.got = []
+}
+
+fn web_news(mut b: atrium.body.Body, n: atrium.wire.News) {
+    match n {
+        .Head(_) => (),
+        .Bytes(x) => b.ai.web.got.push_bytes(x),
+        .Failed(_) | .Done => {
+            let v = atrium.mcp.read(b.ai.web.got) ?? std.json.Value.Null
+            let named: Vec<str> = []
+            for r in atrium.mcp.items(v) {
+                let who = atrium.mcp.text(r, "name")
+                named.push(who.clone())
+                b.ai.web.told.insert(who, (match atrium.mcp.text(r, "state") { "ok" => 1, "key" => 3, _ => 2 }, atrium.mcp.text(r, "note")))
+            }
+            for w in b.ai.web.batch { if !named.contains(w) { b.ai.web.told.insert(w.clone(), (2, "no answer")) } }
+            b.ai.web.batch = []
+            b.ai.web.got = []
+            b.ai.web.fetch = 0
+            b.dirty = true
+        },
+    }
+}
+
+/// How it is, for the page of plugins.
+fn web_face(b: atrium.body.Body) -> atrium.app.WebFace {
+    let f = atrium.app.WebFace { on: web_on(b.app), far: !web_far(b.app).is_empty(), trying: b.ai.web.fetch != 0 || b.ai.web.left.len() > 0, bad: b.ai.web.side is .Bad(_) }
+    if !f.on { return f }
+    for e in ENGINES { if b.ai.web.told.get_cloned_str(e.0) is .Some(v) { f.told.push((e.0.clone(), v.0, v.1.clone())) } }
+    if !on(b.app) { f.ok = 2; f.say = "AI is switched off, so nothing searches."; return f }
+    if atrium.app.pref(b.app, "ai_tools") != "on" { f.ok = 2; f.say = "Tools in talks are switched off, so nothing searches."; return f }
+    let friend = b.ai.friends.find_index { q => q.id == AUTOPSY }
+    if friend is .Some(z) {
+        for q in b.ai.friends[z].far.tools { f.tools.push((q.name.clone(), q.about.clone(), tool_on(b.app, AUTOPSY, q.name), true)) }
+        match b.ai.friends[z].far.stage {
+            .Ready => { f.ok = 1; f.say = if f.far { "Connected to ${b.ai.friends[z].far.url}." } else if b.ai.web.side is .On(p) { "Running on port $p. Only Atrium can use it." } else { "Running." } },
+            .Lost(why) => { f.ok = 2; f.say = why.clone(); f.bad = true },
+            _ => f.say = "Getting to know each other…",
+        }
+        if !b.ai.web.note.is_empty() && f.ok == 1 { f.ok = 2; f.say = "Running, but ${b.ai.web.note}." }
+        return f
+    }
+    match b.ai.web.side {
+        .Bad(why) => { f.ok = 2; f.say = why.clone() },
+        .Off => f.say = if f.far { "Connects when a talk is open." } else { "Starts when a talk is open, and ends ten minutes after the last one is closed." },
+        _ => f.say = "Starting…",
+    }
+    f
+}
+
+// ── Where a page may be read from ───────────────────────────────────────────────────────────
+
+/// An address without what makes no difference.
+fn plain_link(s: str) -> str {
+    let t = s.trim().clone()
+    if atrium.http.spot(t, "#") is .Some(i) { t = t[0..i].clone() }
+    while t.ends_with("/") { t = t[0..t.len() - 1].clone() }
+    t
+}
+
+/// Whether an address came up in this talk before the model used it: the person wrote it, or a tool
+/// brought it. One the model made up itself could carry something out of the notes to a stranger.
+fn came_up(c: Chat, link: str) -> bool {
+    let want = plain_link(link)
+    if want.len() < 8 { return false }
+    for t in c.turns {
+        for x in t.bits {
+            match x {
+                .Text(s) => if t.mine && names(s, want) { return true },
+                .Result { pieces, .. } | .Sheet { pieces, .. } => for p in pieces { if p is .Text(s) { if names(s, want) { return true } } },
+                _ => (),
+            }
+        }
+    }
+    false
+}
+
+/// Whether a text holds this address, and not only a longer one that begins like it.
+fn names(s: str, want: str) -> bool {
+    let (t, w) = (std.bytes.of_str(s), std.bytes.of_str(want))
+    let from: u64 = 0
+    while from + w.len() <= t.len() {
+        let i = std.bytes.find(t, from, t.len(), w)
+        if i + w.len() > t.len() { return false }
+        let z = i + w.len()
+        if z < t.len() && t[z] == '/' { z += 1 }
+        if z >= t.len() || !(t[z] > 0x20 && t[z] != '"' && t[z] != '#' && t[z] != ')' && t[z] != ']' && t[z] != '>' && t[z] != '<' && t[z] != ',' && t[z] != '\\' && t[z] != '*' && t[z] != '|' && t[z] != '\'' && t[z] != '`' && !(t[z] == '.' && (z + 1 >= t.len() || t[z + 1] <= 0x20))) { return true }
+        from = i + 1
+    }
+    false
+}
+
+test "an address counts only when it came up as a whole" {
+    let w = plain_link("https://a.org/x/")
+    assert w == "https://a.org/x" && names("see https://a.org/x.", w) && names("{\"url\":\"https://a.org/x/\"}", w) && names("(https://a.org/x)", w)
+    assert !names("https://a.org/xy", w) && !names("https://a.org/x?d=secret", w) && !names("https://a.org/x/y", w) && !names("nothing", w)
+    assert names("https://a.org/x?q=1 and https://a.org/x", w)
+    assert plain_link("https://a.org/x#part") == w
+}

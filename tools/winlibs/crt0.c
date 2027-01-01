@@ -30,6 +30,7 @@ int __cdecl printf(const char *format, ...) {
     va_end(args);
     return n;
 }
+size_t __cdecl strnlen(const char *s, size_t most) { size_t n = 0; while (n < most && s[n]) n++; return n; }
 #pragma section(".CRT$XCA", long, read)
 #pragma section(".CRT$XCZ", long, read)
 #pragma section(".CRT$XIA", long, read)

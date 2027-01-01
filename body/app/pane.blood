@@ -172,7 +172,7 @@ pub fn frame(mut b: Body, w: u64, h: u64) {
     b.u.droid = b.app.droid
     b.u.bare = b.app.droid && !(b.app.stage is .Ready)
     atrium.app.prepare(mut b.app)
-    if b.app.modal is .Some(.Vitals(t)) && t.starts_with("ai") || b.app.pal is .Some(_) { atrium.ai.face(mut b) }
+    if b.app.modal is .Some(.Vitals(t)) && (t.starts_with("ai") || t == "pros") || b.app.pal is .Some(_) { atrium.ai.face(mut b) }
     b.lays.clear()
     chat_scrolled(mut b)
     b.u.begin(w, h)
@@ -943,23 +943,34 @@ priv fn completions(mut b: Body) {
     for m in b.movers { if m is .Caret { x, y, h } { at = .Some((x, y, h)) } }
     let .Some(p) = at else { return }
     let rh: f32 = if b.app.touch { 42.0 } else { 30.0 }
-    let n = std.num.min(c.list.len(), 8)
+    let n = c.list.len()
     if n == 0 { return }
     let w = std.f32.min(360.0, b.u.w - 20.0)
-    let h = n.to_f32() * rh + 10.0
+    // Below the line if eight rows fit there, else on the side with more room: above a keyboard on the
+    // glass there may be little.
+    let most = std.f32.min(n.to_f32(), 8.0) * rh + 10.0
+    let (under, over) = (b.u.h - p.1 - p.2 - 12.0, p.1 - 12.0)
+    let below = under >= most || under >= over
+    let h = std.f32.min(most, std.f32.max(if below { under } else { over }, rh * 1.5 + 10.0))
     let x = vein.within32(p.0 - 20.0, 8.0, std.f32.max(b.u.w - w - 8.0, 8.0))
-    let y = if p.1 + p.2 + h + 10.0 < b.u.h { p.1 + p.2 + 5.0 } else { p.1 - h - 5.0 }
+    let y = if below { p.1 + p.2 + 5.0 } else { std.f32.max(p.1 - h - 5.0, 2.0) }
     atrium.view.sheet(mut b.u, x, y, w, h, 9.0)
-    let first = if c.at >= n { c.at + 1 - n } else { 0 }
     let s = b.u.s
-    for i in first..std.num.min(first + n, c.list.len()) {
-        let ry = y + 5.0 + (i - first).to_f32() * rh
+    let all = n.to_f32() * rh + 10.0
+    let _ = b.u.fresh("comp")
+    b.u.reveal("comp", std.hash.wyhash(std.bytes.of_str(c.list[0].2), c.at * 65536 + n) | 1, c.at.to_f32() * rh, c.at.to_f32() * rh + rh + 10.0, h, all)
+    let at = b.u.open("comp", x, y, w, h)
+    for i in 0..n {
+        let ry = y + 5.0 + i.to_f32() * rh - at
+        if ry + rh < y || ry > y + h { continue }
         let hot = b.u.tap(x + 5.0, ry, w - 10.0, rh, .Do("comp:$i"))
         if i == c.at || hot { b.u.l.round(x + 5.0, ry, w - 10.0, rh, 6.0, b.u.lit(i == c.at, hot)) }
-        b.u.icon(if c.tag { "marker" } else { "cell" }, x + 14.0, ry + rh / 2.0 - 7.5, 15.0, if i == c.at { s.art } else { s.faint })
+        let kind = if c.tag { "marker" } else if c.list[i].2.contains("#") { "spine" } else { match atrium.md.media_of(atrium.app.ext_of(c.list[i].2)) { .Note | .Other => "cell", _ => atrium.app.icon_of(c.list[i].2) } }
+        b.u.icon(kind, x + 14.0, ry + rh / 2.0 - 7.5, 15.0, if i == c.at { s.art } else { s.faint })
         let tw = b.u.word(vein.SOFT, 13.5, c.list[i].0, x + 38.0, ry + rh / 2.0, w - 60.0, s.ink)
         if w - 60.0 - tw > 60.0 { let _ = b.u.word(vein.SOFT, 12.0, c.list[i].1, x + 48.0 + tw, ry + rh / 2.0, w - 66.0 - tw, s.faint) }
     }
+    b.u.close("comp", all)
 }
 
 // ── The map ─────────────────────────────────────────────────────────────────────────────────

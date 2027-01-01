@@ -387,7 +387,9 @@ priv fn asks_card(mut b: Body, id: str, k: u64, w0: atrium.ai.Wait, x: f32, y: f
     let sk = b.u.s
     let of = atrium.ai.kin_name(b, w0.of)
     let args = if w0.args.len() > 700 { "${w0.args[0..std.text.floor_char_boundary(w0.args, 700)]}…" } else { w0.args.clone() }
-    let title = if w0.of.is_empty() && w0.real.starts_with("fetch_") { "Fetch a picture from this address?" } else { "Use ${w0.real} of $of?" }
+    // Searches and addresses are shown as they are, not as the model packs them.
+    if w0.of == atrium.ai.AUTOPSY { let j = atrium.mcp.read(std.bytes.of_str(w0.args)) ?? std.json.Value.Null; let v = atrium.mcp.text(j, if w0.real == "read_page" { "url" } else { "query" }); if !v.is_empty() && v.len() < 700 { args = v } }
+    let title = if w0.of.is_empty() && w0.real.starts_with("fetch_") { "Fetch a picture from this address?" } else if w0.of == atrium.ai.AUTOPSY && w0.real == "read_page" { "Read the page at this address?" } else if w0.of == atrium.ai.AUTOPSY { "Search the web for this?" } else { "Use ${w0.real} of $of?" }
     let bh: f32 = if b.app.touch { 42.0 } else { 34.0 }
     let ah = if args.trim() == "{}" || args.is_empty() { 0.0 } else { b.u.para(vein.MONO, 11.5, args, -9000.0, 0.0, w - 40.0, sk.soft) + 8.0 }
     let opts: Vec<(str, str, bool)> = if w0.of.is_empty() { [("Allow once", "once", true), ("Always allow", "always", false), ("Don't allow", "no", false)] } else { [("Allow once", "once", true), ("Always allow", "always", false), ("Allow all of $of", "all", false), ("Don't allow", "no", false)] }
@@ -395,14 +397,18 @@ priv fn asks_card(mut b: Body, id: str, k: u64, w0: atrium.ai.Wait, x: f32, y: f
     let bx = x + 16.0
     let rows: f32 = 1.0
     for o in opts { let bw = b.u.measure(vein.SOFT_BOLD, 13.5, o.0) + 30.0; if bx + bw > x + w - 10.0 && bx > x + 16.0 { bx = x + 16.0; rows += 1.0 }; bx += bw + 8.0 }
-    let h = 40.0 + ah + rows * (bh + 8.0) + 6.0
+    // Why an address is asked about at all.
+    let why: str = if w0.of == atrium.ai.AUTOPSY && w0.real == "read_page" { "Neither you nor a search named it; the AI came up with it. An address like that can carry something out of your notes, so look at it first." } else { "" }
+    let yh = if why.is_empty() { 0.0 } else { b.u.para(vein.SOFT, 12.5, why, -9000.0, 0.0, w - 40.0, sk.soft) + 8.0 }
+    let h = 40.0 + ah + yh + rows * (bh + 8.0) + 6.0
     b.u.l.round(x, y, w, h, 12.0, sk.side)
     b.u.l.ring(x, y, w, h, 12.0, 1.0, sk.art)
     b.u.icon("shield", x + 14.0, y + 12.0, 16.0, sk.art)
     let _ = b.u.word(vein.SOFT_BOLD, 14.0, title, x + 38.0, y + 20.0, w - 50.0, sk.ink)
     if ah > 0.0 { let _ = b.u.para(vein.MONO, 11.5, args, x + 16.0, y + 38.0, w - 40.0, sk.soft) }
     bx = x + 16.0
-    let by = y + 38.0 + ah
+    if yh > 0.0 { let _ = b.u.para(vein.SOFT, 12.5, why, x + 16.0, y + 38.0 + ah, w - 40.0, sk.soft) }
+    let by = y + 38.0 + ah + yh
     for o in opts {
         let bw = b.u.measure(vein.SOFT_BOLD, 13.5, o.0) + 30.0
         if bx + bw > x + w - 10.0 && bx > x + 16.0 { bx = x + 16.0; by += bh + 8.0 }

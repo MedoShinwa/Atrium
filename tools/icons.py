@@ -26,14 +26,17 @@ def conv(svg):
             p=re.split(r'[ ,]+',a['points'].strip()); o.append('M'+' '.join(p)+('z' if tag=='polygon' else ''))
     return ''.join(o)
 own={
- # A red cell seen from above; a dish; a vessel, whole and cut open; the tree; a spine.
+ # A red cell seen from above; a dish; a spine. A vessel is drawn as the folder it is, shut and open,
+ # and the tree as folders on a branch.
  'cell':arc(12,12,8.5,8.5)+'M8.8 11.2c.6-1.700 1.800-2.500 3.400-2.500',
  'cell-plus':'M20.300 10.200A8.500 8.500 0 1 0 13.500 20.400M19 15v6M16 18h6M8.600 11.200c.6-1.700 1.800-2.500 3.400-2.500',
  'dish':arc(12,12,9,9)+arc(9.2,10,1.8,1.8)+arc(14.6,14.2,2.3,2.3)+'M14.500 8.200h.01',
- 'vessel':'M7 5.500c0-1.400 2.200-2.500 5-2.500s5 1.100 5 2.500-2.200 2.500-5 2.500-5-1.100-5-2.500zM7 5.500v13c0 1.400 2.200 2.500 5 2.500s5-1.100 5-2.500v-13',
- 'vessel-open':'M7 5.500c0-1.400 2.200-2.500 5-2.500s5 1.100 5 2.500-2.200 2.500-5 2.500-5-1.100-5-2.500zM7 5.500v5c0 3-3 3.500-3 7V21M17 5.500v5c0 3 3 3.500 3 7V21M9.500 21v-2.500c0-2 2.500-2.500 2.500-5 0 2.500 2.500 3 2.500 5V21',
- 'vessel-plus':'M6 5.500C6 4.100 8.200 3 11 3s5 1.100 5 2.500S13.800 8 11 8 6 6.900 6 5.500zM6 5.500v13c0 1.400 2.200 2.500 5 2.500.6 0 1.200 0 1.700-.1M16 5.500V12M19 15v6M16 18h6',
- 'tree':'M12 22v-7.500M12 14.500C12 10 5 11.500 5 3M12 14.500c0-4.500 7-3 7-11.500M7.200 8.800C10 8 10.500 6 10.500 2.500M16.800 8.800C14.500 8 14 7 14 5.500M5.300 6C4 6 2.800 5.300 2.500 4',
+ 'vessel':'M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.900a2 2 0 0 1-1.690-.9L9.600 3.900A2 2 0 0 0 7.930 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2z',
+ 'vessel-open':'M6 14l1.500-2.900A2 2 0 0 1 9.240 10H20a2 2 0 0 1 1.940 2.500l-1.540 6a2 2 0 0 1-1.950 1.500H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.900a2 2 0 0 1 1.690.9l.810 1.200a2 2 0 0 0 1.670.9H18a2 2 0 0 1 2 2v2',
+ 'vessel-plus':'M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.900a2 2 0 0 1-1.690-.9L9.600 3.900A2 2 0 0 0 7.930 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2zM12 10v6M9 13h6',
+ 'tree':'M20 10a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-2.500a1 1 0 0 1-.8-.4l-.9-1.200A1 1 0 0 0 15 3h-2a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1zM20 21a1 1 0 0 0 1-1v-3a1 1 0 0 0-1-1h-2.900a1 1 0 0 1-.880-.550l-.420-.850a1 1 0 0 0-.920-.600H13a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1zM3 5a2 2 0 0 0 2 2h3M3 3v13a2 2 0 0 0 2 2h3',
+ # Autopsy's loupe with its blade for a handle.
+ 'autopsy':'M2.500 9a6.500 6.500 0 1 0 13 0a6.500 6.500 0 1 0 -13 0zM13.700 13.700l2 2M15.100 16.900l1.800-1.800c2.400.8 4.300 3.200 4.800 6.300-3.300.3-6.100-1.600-6.600-4.500z',
  # Half a face, half a machine.
  'cyborg':'M12 3a7 7 0 0 0-7 7v4a7 7 0 0 0 14 0v-4a7 7 0 0 0-7-7zM12 3v4l2.500 2M19 10.500h2M19 13.500h2M8.700 12h.01M9.500 17h5'+arc(15,12,1.9,1.9),
  'spine':'M9 3h6l1 3H8zM8 9h8l1 3H7zM8 15h8l1 3H7zM12 6v3M12 12v3M12 18v3',
@@ -44,7 +47,7 @@ for k in sorted(set(M)|set(own)):
     assert d,k
     out.append(f'        "{k}" => "{d}",')
 print('''/// Icons as strokes on a 24 by 24 grid. Most are from Lucide (ISC licence, see THIRD-PARTY.md);
-/// cells, dishes, vessels, the tree and the spine are this app's own. Made by tools/icons.py.
+/// cells, dishes and the spine are this app's own. Made by tools/icons.py.
 namespace atrium.icon
 
 pub fn path(name: str) -> str {

@@ -401,6 +401,10 @@ priv fn positions(mut m: fuzzy.Matcher, q: str, hay: str) -> Vec<u64> {
     out
 }
 
+/// When a file came into the corpus or was last changed, whichever is later: a copy keeps the date of
+/// the last change that its original had.
+priv fn newness(ix: atrium.index.Index, i: u64) -> f64 { std.f64.max(ix.files[i].mtime, ix.files[i].ctime) }
+
 /// Cells and headings that complete `[[…` while typing: label, detail, text to insert.
 pub fn complete(a: App, q0: str, from: str) -> Vec<(str, str, str)> {
     let out: Vec<(str, str, str)> = []
@@ -427,11 +431,17 @@ pub fn complete(a: App, q0: str, from: str) -> Vec<(str, str, str)> {
     let q = q0.trim()
     let order: Vec<u64> = []
     if q.is_empty() {
-        for r in a.recent_open { for k in 0..who.len() { if who[k].1.is_empty() && a.ix.files[who[k].0].path == r { order.push(k) } } }
-        if order.len() < 8 { for k in 0..std.num.min(who.len(), 30) { if !order.contains(k) { order.push(k) } } }
+        // What came or was changed last comes first: a PDF or picture that was just put in is what
+        // one is about to link. The cell itself, which is being written, isn't.
+        for k in 0..who.len() { if who[k].1.is_empty() && a.ix.files[who[k].0].path != from { order.push(k) } }
+        order.sort_by { x, y => cmp_f(newness(a.ix, who[y].0), newness(a.ix, who[x].0)) }
+        order.truncate(40)
     } else {
         let m = fuzzy.Matcher.new(.Smart)
-        for r in m.rank_lines(q, hays, 40, .Fuzzy) { order.push(r.index) }
+        let best = m.rank_lines(q, hays, 200, .Fuzzy)
+        // Of those that fit equally well, the newest first.
+        best.sort_by { x, y => if x.score != y.score { cmp_f(y.score.to_f64(), x.score.to_f64()) } else { cmp_f(newness(a.ix, who[y.index].0), newness(a.ix, who[x.index].0)) } }
+        for r in best { order.push(r.index) }
     }
     for k in order {
         if out.len() >= 40 { break }
@@ -440,6 +450,14 @@ pub fn complete(a: App, q0: str, from: str) -> Vec<(str, str, str)> {
         if alias.is_empty() { out.push((atrium.index.title(a.ix, i), atrium.txt.dir(a.ix.files[i].path), link)) } else { out.push((alias, "Another name for ${atrium.index.title(a.ix, i)}", "$link|$alias")) }
     }
     out
+}
+
+test "the newest files come first after two brackets" {
+    let a = App.new()
+    let rows: [(str, f64, f64); 5] = [("Old.md", 100.0, 100.0), ("Now.md", 900.0, 100.0), ("Lectures/Copied in.pdf", 50.0, 800.0), ("Scan.png", 700.0, 700.0), ("Here.md", 999.0, 1.0)]
+    for (p, m, c) in rows { let _ = atrium.index.put(mut a.ix, p, "", m, c, 10) }
+    assert [r.0.clone() for r in complete(a, "", "Here.md")] == ["Now", "Copied in.pdf", "Scan.png", "Old"]
+    assert complete(a, "scan", "Here.md")[0].0 == "Scan.png"
 }
 
 test "every command has its own name and keys in both sets" {

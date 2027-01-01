@@ -1,4 +1,4 @@
-; The Windows installer. Build with:  makensis -DVERSION=1.0.0 -DEXE=path\Atrium.exe -DOUT=path\setup.exe atrium.nsi
+; The Windows installer. Build with:  makensis -DVERSION=1.0.0 -DEXE=path\Atrium.exe -DAUTOPSY=path\Autopsy.exe -DLICENCES=path\licences.md -DOUT=path\setup.exe atrium.nsi
 Unicode true
 SetCompressor /SOLID lzma
 !include "MUI2.nsh"
@@ -63,6 +63,16 @@ Function ${un}CloseApp
     StrCpy $1 0
     Goto again
   done:
+  ; The search engine beside it ends together with Atrium, but takes a moment for it.
+  StrCpy $1 0
+  gone:
+    ${If} ${FileExists} "$INSTDIR\Autopsy.exe"
+    ${AndIf} $1 < 20
+      Delete "$INSTDIR\Autopsy.exe"
+      Sleep 150
+      IntOp $1 $1 + 1
+      Goto gone
+    ${EndIf}
 FunctionEnd
 !macroend
 !insertmacro CloseApp ""
@@ -109,8 +119,9 @@ Section "Atrium" Main
   Call CloseApp
   SetOutPath "$INSTDIR"
   File "/oname=Atrium.exe" "${EXE}"
+  File "/oname=Autopsy.exe" "${AUTOPSY}"
   File "/oname=Manual.md" "..\MANUAL.md"
-  File "/oname=Third-party licences.md" "..\THIRD-PARTY.md"
+  File "/oname=Third-party licences.md" "${LICENCES}"
   CreateShortcut "$SMPROGRAMS\Atrium.lnk" "$INSTDIR\Atrium.exe"
   WriteRegStr HKCU "Software\Atrium" "Folder" "$INSTDIR"
   ; Offered under "Open with" for Markdown files; what opens them now is left alone.
@@ -155,6 +166,7 @@ LangString D3 ${LANG_ENGLISH} "Right-click any folder to open it as a corpus."
 Section "Uninstall"
   Call un.CloseApp
   Delete "$INSTDIR\Atrium.exe"
+  Delete "$INSTDIR\Autopsy.exe"
   Delete "$INSTDIR\Manual.md"
   Delete "$INSTDIR\Third-party licences.md"
   Delete "$INSTDIR\Uninstall.exe"

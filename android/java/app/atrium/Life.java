@@ -41,6 +41,7 @@ final class Life extends Thread implements Net.Ear, Choreographer.FrameCallback 
   private final Context c;
   private final Handler front = new Handler(Looper.getMainLooper());
   private final Net net = new Net(this);
+  private final Beside beside;
   private final Mail box = new Mail();
   private Looper looper;
   private Handler back;
@@ -56,7 +57,7 @@ final class Life extends Thread implements Net.Ear, Choreographer.FrameCallback 
   final long born = System.currentTimeMillis();
 
   /** Pages in pages in pages need a deep stack; the usual one of a thread is small. */
-  private Life(Context c) { super(null, null, "atrium", 16 << 20); this.c = c.getApplicationContext(); }
+  private Life(Context c) { super(null, null, "atrium", 16 << 20); this.c = c.getApplicationContext(); beside = new Beside(this.c, this); }
 
   @Override public void run() {
     Looper.prepare();
@@ -124,6 +125,9 @@ final class Life extends Thread implements Net.Ear, Choreographer.FrameCallback 
 
   @Override public void heard(Mail m) { tell(m); }
 
+  /** The search engine ended without having been told to, or couldn't be started. */
+  void ended(int code, String why) { tell(new Mail().u8(Core.WEB).i32(code).text(why)); }
+
   @Override public int waiting() { return waiting; }
 
   private final Runnable turner = new Runnable() { @Override public void run() { turn(now()); } };
@@ -156,6 +160,8 @@ final class Life extends Thread implements Net.Ear, Choreographer.FrameCallback 
         final String name = r.text();
         final String[] args = new String[r.u8()];
         for (int i = 0; i < args.length; i++) args[i] = r.text();
+        // The search engine belongs to the app, not to what shows it.
+        if (name.equals("autopsy")) { beside.ask(args); break; }
         front.post(new Runnable() { @Override public void run() { if (face != null) face.ask(name, args); } });
         break;
       }
@@ -203,6 +209,9 @@ final class Life extends Thread implements Net.Ear, Choreographer.FrameCallback 
     synchronized (box) { box.add(m); }
     ask(turner, 4000);
   }
+
+  /** The app is about to end because something else failed in the thread `t`: what is typed is written. */
+  static void rescue(Thread t) { Life l = one; if (l != null && l != t && !l.dead && l.back != null) l.settle(new Mail().u8(Core.SAVE)); }
 
   /** One page for the printer, asked from another thread. */
   byte[] sheet(final byte[] what) {

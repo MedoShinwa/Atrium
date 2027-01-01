@@ -51,6 +51,7 @@ pub fn add_kin(mut b: atrium.body.Body, name: str, url: str, proxy: bool) -> str
 }
 
 pub fn change_kin(mut b: atrium.body.Body, id: str, k: str, val: str) {
+    if id == AUTOPSY { if k == "on" { atrium.app.set_pref(mut b.app, "ai_web", if val == "on" { "on" } else { "off" }) }; changed(mut b, "ai_web"); return }
     let v = kins(b.app)
     let .Some(i) = v.find_index({ x => x.id == id }) else { return }
     match k { "name" => v[i].name = val.trim().clone(), "url" => v[i].url = val.trim().clone(), "on" => v[i].on = val == "on", "proxy" => v[i].proxy = val == "on", _ => () }
@@ -90,13 +91,13 @@ fn heads_of(secret: str) -> Vec<(str, str)> {
     o
 }
 
-fn secret_of(b: atrium.body.Body, id: str) -> str { key(b, if id == "pdf" { "pdf" } else { "srv-$id" }) }
+fn secret_of(b: atrium.body.Body, id: str) -> str { if id == AUTOPSY && web_far(b.app).is_empty() { return key(b, "web-word") }; key(b, if id == "pdf" { "pdf" } else { "srv-$id" }) }
 
 /// Begins to get to know every server that is switched on and not known yet.
 pub fn befriend(mut b: atrium.body.Body, again: bool) {
     if !on(b.app) { return }
     move_in(mut b)
-    for k in kins(b.app) {
+    for k in all_kin(b) {
         if !k.on || k.url.is_empty() { continue }
         if b.ai.friends.find_index({ f => f.id == k.id }) is .Some(i) {
             // One that stumbled is asked again, though not all the time.
@@ -211,6 +212,7 @@ pub struct Lent { tool: atrium.mcp.Tool, real: str, of: str }
 pub fn kin_name(b: atrium.body.Body, id: str) -> str {
     if id == "llama" { return "llama-server" }
     if id.is_empty() { return "Atrium" }
+    if id == AUTOPSY { return "Autopsy" }
     for k in kins(b.app) { if k.id == id {
         if !k.name.is_empty() { return k.name.clone() }
         if b.ai.friends.find_index({ f => f.id == id }) is .Some(i) { if !b.ai.friends[i].far.name.is_empty() { return b.ai.friends[i].far.name.clone() } }
@@ -280,7 +282,12 @@ fn mine(b: atrium.body.Body, see: bool, here: bool) -> Vec<atrium.mcp.Tool> {
 }
 
 /// Fetching from a place nobody named before could tell it something. The person is asked first.
-fn stranger(b: atrium.body.Body, tool: str, of: str, args: str) -> bool {
+fn stranger(b: atrium.body.Body, i: u64, tool: str, of: str, args: str) -> bool {
+    if of == AUTOPSY {
+        if tool != "read_page" || atrium.app.pref(b.app, "ai_ask") == "free" || listed_in(b.app, "ai_free", "$of/$tool") || listed_in(b.app, "ai_free", "$of/*") { return false }
+        let link = atrium.mcp.text(atrium.mcp.read(std.bytes.of_str(args)) ?? std.json.Value.Null, "url").trim().clone()
+        return !atrium.tools.known_place(b.app, link) && !came_up(b.ai.chats[i], link)
+    }
     if (tool != "fetch_picture" && tool != "fetch_image") || !of.is_empty() || atrium.app.pref(b.app, "ai_ask") == "free" || listed_in(b.app, "ai_free", "/fetch_picture") { return false }
     let v = atrium.mcp.read(std.bytes.of_str(args)) ?? std.json.Value.Null
     let link = atrium.mcp.text(v, "image_url")
@@ -313,7 +320,8 @@ pub fn asks_first(a: atrium.app.App, of: str, name: str) -> bool {
     match atrium.app.pref(a, "ai_ask") {
         "free" => false,
         "ask" => true,
-        _ => !of.is_empty() && !listed_in(a, "ai_free", "$of/$name") && !listed_in(a, "ai_free", "$of/*"),
+        // Who switched the search engine on wants it used.
+        _ => !of.is_empty() && of != AUTOPSY && !listed_in(a, "ai_free", "$of/$name") && !listed_in(a, "ai_free", "$of/*"),
     }
 }
 

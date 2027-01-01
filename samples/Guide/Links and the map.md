@@ -1,7 +1,7 @@
 ---
 tags: [guide]
 ---
-Type `[[` and start typing a name. The list shows notes, their aliases and their headings.
+Type `[[` and start typing a name. The list shows notes, PDFs and pictures, the newest first, and then aliases and headings that fit.
 
 | You write | You get |
 | --- | --- |

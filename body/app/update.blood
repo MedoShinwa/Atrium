@@ -197,6 +197,10 @@ pub fn on(mut a: App, move m: Msg, val: str) {
         .Tourniquet => run(mut a, "tourniquet"),
         .Tour(n) => tour(mut a, n),
         .TourEnd => tour_end(mut a),
+        // From elsewhere, straight to its settings.
+        .Plug("autopsy!") => { a.plug = "autopsy"; on(mut a, .Vitals("pros"), "") },
+        .Plug(p) => a.plug = if a.plug == p { "" } else { p.clone() },
+        .TourMore => if a.modal is .Some(.Tour(n)) { fx(mut a, "glide", ["tour$n"]) },
         .TourPoke => fx(mut a, "poke", []),
         .Turn(k) => { a.prefs.insert("turn", k.clone()); fx(mut a, "prefs", [map_json(a.prefs)]); fx(mut a, "turn", []) },
         .Url(u) => { a.menu = .None; fx(mut a, "url", [u.clone()]) },
@@ -262,7 +266,8 @@ pub fn dismiss(mut a: App) {
     if a.menu is .Some(_) { a.menu = .None; return }
     if a.pal is .Some(_) { a.pal = .None; fx(mut a, "focus", ["editor"]); return }
     if !a.binding.is_empty() { a.binding = ""; return }
-    if a.modal is .Some(.Tour(_)) { tour_end(mut a); return }
+    // Only Skip and the last card end the greeting: a stray tap or Escape shouldn't cost it.
+    if a.modal is .Some(.Tour(_)) { return }
     if a.modal is .Some(_) { a.modal = .None; return }
     if !a.renaming.is_empty() { a.renaming = ""; return }
     if a.narrow && (a.left || a.right) { a.left = false; a.right = false; return }

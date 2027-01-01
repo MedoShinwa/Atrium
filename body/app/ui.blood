@@ -41,7 +41,7 @@ pub struct Input { key: str, text: str, a: u64, b: u64, first: str, shift: f32, 
 
 /// `at` is where an area is, `v` how fast a flick still carries it. A wheel sets a `goal`; the way
 /// there is a spring without a bounce that keeps its speed `gv` when the next notch comes.
-pub struct Scroll { key: str, at: f32, v: f32, goal: f32, gv: f32 = 0.0, fine: bool = false, page: f32, all: f32, x: f32, y: f32, w: f32, h: f32, seen: u64, layer: u8 = 0, mark: u64 = 0 }
+pub struct Scroll { key: str, at: f32, v: f32, goal: f32, gv: f32 = 0.0, fine: bool = false, slow: bool = false, page: f32, all: f32, x: f32, y: f32, w: f32, h: f32, seen: u64, layer: u8 = 0, mark: u64 = 0 }
 
 /// A rendered page on screen, for its links.
 pub struct Live { act: atrium.doc.Act, path: str, tab: u64 }
@@ -517,6 +517,7 @@ pub fn Ui.wheel(mut u: Ui, i: u64, d: f32, fine: bool) {
     if !going { u.scrolls[i].gv = u.scrolls[i].v }
     let to = vein.within32(from + d, 0.0, most)
     u.scrolls[i].goal = to
+    u.scrolls[i].slow = false
     u.scrolls[i].fine = fine
     u.scrolls[i].v = 0.0
     // Too fast for a place this near, or going the other way: it would shoot past.
@@ -527,6 +528,15 @@ pub fn Ui.wheel(mut u: Ui, i: u64, d: f32, fine: bool) {
 
 /// How eager the spring is, for each second.
 priv fn haste(fine: bool) -> f32 { if fine { 75.0 } else { 21.0 } }
+
+/// Goes to the end of an area at a pace the eye can follow.
+pub fn Ui.glide(mut u: Ui, key: str) {
+    let i = u.scroll_of(key)
+    u.scrolls[i].v = 0.0
+    u.scrolls[i].gv = 0.0
+    u.scrolls[i].goal = std.f32.max(u.scrolls[i].all - u.scrolls[i].page, 0.0)
+    u.scrolls[i].slow = true
+}
 
 /// The innermost scroll area on screen under a point.
 pub fn Ui.scroll_at(u: Ui, x: f32, y: f32) -> Option<u64> {
@@ -550,7 +560,7 @@ pub fn Ui.coast(mut u: Ui, dt: f32) -> bool {
         if goal >= 0.0 {
             // A critically damped spring, solved for any length of time: whatever the rate of the
             // screen, the page takes the same way in the same time.
-            let w = haste(u.scrolls[i].fine)
+            let w: f32 = if u.scrolls[i].slow { 6.5 } else { haste(u.scrolls[i].fine) }
             let x = u.scrolls[i].at - goal
             let c = u.scrolls[i].gv + w * x
             let e = std.f32.exp(-w * dt)

@@ -17,12 +17,16 @@ if [ "$1" != android ]; then
   LIB="$OUT/work/lib" blood build atrium.win.main --target windows-x64 -o "$OUT/work/atrium.exe"
   python3 tools/winlibs/check.py "$OUT/work/atrium.exe"
   python3 tools/pack.py "$OUT/work/atrium.exe" "$OUT/Atrium.exe" fonts icons "$VERSION"
-  makensis -V2 -DVERSION="$VERSION" -DEXE="$OUT/Atrium.exe" -DOUT="$OUT/Atrium Setup.exe" installer/atrium.nsi
+  # The search engine, a program of its own beside it.
+  LIB="$OUT/work/lib" blood build autopsy.beside.main --release --target windows-x64 -o "$OUT/Autopsy.exe"
+  python3 tools/winlibs/check.py "$OUT/Autopsy.exe"
+  python3 tools/licences.py "$OUT/work/licences.md"
+  makensis -V2 -DVERSION="$VERSION" -DEXE="$OUT/Atrium.exe" -DAUTOPSY="$OUT/Autopsy.exe" -DLICENCES="$OUT/work/licences.md" -DOUT="$OUT/Atrium Setup.exe" installer/atrium.nsi
   P="$OUT/work/Atrium"
   mkdir -p "$P/Atrium data"
-  cp "$OUT/Atrium.exe" "$P/"
+  cp "$OUT/Atrium.exe" "$OUT/Autopsy.exe" "$P/"
   cp MANUAL.md "$P/Manual.md"
-  cp THIRD-PARTY.md "$P/Third-party licences.md"
+  cp "$OUT/work/licences.md" "$P/Third-party licences.md"
   echo "Settings and earlier versions are kept in this folder, so the whole folder can travel on a stick." > "$P/Atrium data/About this folder.txt"
   (cd "$OUT/work" && zip -q -r -X "$OUT/Atrium Portable.zip" Atrium)
 fi

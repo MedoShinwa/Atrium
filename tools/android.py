@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Builds the Android package: the app in Blood as a library, the thin shell of Java around it, letters
-and signs, all in one signed file.
+"""Builds the Android package: the app in Blood as a library, Autopsy as a program beside it, the thin
+shell of Java around them, letters and signs, all in one signed file.
 
     tools/android.py [-o OUT.apk]
 
@@ -22,6 +22,8 @@ import shutil
 import subprocess
 import sys
 import zipfile
+
+import licences
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = os.path.join(ROOT, "out", "android")
@@ -110,6 +112,12 @@ def main():
     run("blood", "build", "droid", "--release", "--emit", "cdylib", "--target", "aarch64-linux-android", "-o", lib, cwd=ROOT, env=env)
     run(tool("llvm-strip-20", "llvm-strip", "aarch64-linux-gnu-strip"), "--strip-unneeded", lib)
 
+    # The search engine, a program of its own. Android unpacks only what is called a library, and lets an
+    # app start programs from nowhere else.
+    side = f"{WORK}/libautopsy.so"
+    run("blood", "build", "autopsy.beside.main", "--release", "--target", "aarch64-linux-android", "-o", side, cwd=ROOT, env=env)
+    run(tool("llvm-strip-20", "llvm-strip", "aarch64-linux-gnu-strip"), "--strip-unneeded", side)
+
     # The shell.
     classes = f"{WORK}/classes"
     shutil.rmtree(classes, ignore_errors=True)
@@ -127,7 +135,8 @@ def main():
     os.makedirs(f"{assets}/fonts")
     for f in glob.glob(f"{ROOT}/fonts/*.ttf") + glob.glob(f"{ROOT}/android/fonts/*.ttf"):
         shutil.copy(f, f"{assets}/fonts")
-    shutil.copy(f"{ROOT}/THIRD-PARTY.md", f"{assets}/licences.md")
+    with open(f"{assets}/licences.md", "w", encoding="utf-8") as f:
+        f.write(licences.text())
     aapt, bare = tool("aapt2"), f"{WORK}/bare.apk"
     run(aapt, "compile", "--dir", f"{ROOT}/android/res", "-o", f"{WORK}/res.zip")
     run(aapt, "link", "-o", bare, "-I", jar(), "--manifest", f"{ROOT}/android/AndroidManifest.xml", "-A", assets, "-0", "ttf", "--min-sdk-version", LEAST, "--target-sdk-version", MOST,
@@ -135,6 +144,7 @@ def main():
     with zipfile.ZipFile(bare, "a", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         z.write(dex, "classes.dex")
         z.write(lib, "lib/arm64-v8a/libatrium.so")
+        z.write(side, "lib/arm64-v8a/libautopsy.so")
 
     # Its seal. Android takes an update only when it carries the same one.
     flat = f"{WORK}/flat.apk"

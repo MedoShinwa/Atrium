@@ -93,8 +93,17 @@ pub fn blank(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, h: 
 priv fn veil(mut u: atrium.ui.Ui, a: u32) {
     let h = u.h
     let w = u.w
+    let bar = bar_h(u)
     u.l.rect(0.0, 0.0, w, h, a << 24)
-    let _ = u.tap(0.0, 0.0, w, h, .Dismiss)
+    hold_bar(mut u)
+    let _ = u.tap(0.0, bar, w, h - bar, .Dismiss)
+}
+
+/// While something lies over the window its title bar only moves it, and the three buttons go on
+/// working: whoever makes the window larger doesn't want to close what is in it.
+fn hold_bar(mut u: atrium.ui.Ui) {
+    let bar = bar_h(u)
+    if bar > 0.0 { let _ = u.zone(0.0, 0.0, u.w - 138.0, bar, .Caption) }
 }
 
 /// A raised sheet with a hairline and a soft edge below it.
@@ -261,6 +270,8 @@ priv fn modal_head(mut u: atrium.ui.Ui, title0: str, plain0: str, x: f32, y: f32
 }
 
 priv fn modal(a: atrium.app.App, mut u: atrium.ui.Ui, m: atrium.app.Modal) {
+    // The cards of the greeting lay their own shade, and nothing beside them closes them.
+    if m is .Tour(n) { tour(a, mut u, n); return }
     veil(mut u, 0x70)
     let (ink, soft, art) = (u.s.ink, u.s.soft, u.s.art)
     match m {
@@ -329,7 +340,7 @@ priv fn modal(a: atrium.app.App, mut u: atrium.ui.Ui, m: atrium.app.Modal) {
             if !cur.is_empty() { let _ = u.words("Bring this version back", px, y + h - 54.0, true, .BankBack) }
         },
         .Vitals(t) => vitals(a, mut u, t),
-        .Tour(n) => tour(a, mut u, n),
+        .Tour(_) => (),
         .Hand(f) => hand_form(a, mut u, f),
         .Pages { path, pages, of, .. } => pages_form(mut u, path, pages, of),
     }
@@ -464,49 +475,6 @@ priv fn vitals(a: atrium.app.App, mut u: atrium.ui.Ui, t: str) {
         },
     }
     u.close(key, cy + at - top + 30.0)
-}
-
-/// Parts that can be switched on and off, each with its own settings under it. Answers the height.
-priv fn prosthetics(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32 {
-    let (ink, soft, faint, art, line) = (u.s.ink, u.s.soft, u.s.faint, u.s.art, u.s.line)
-    let cy = y
-    let intro = u.say("Parts that can be taken off, like a plugin in Obsidian.")
-    cy += u.para(vein.SOFT, 13.0, intro, x, cy, w, soft) + 16.0
-    let on = atrium.app.hand_on(a)
-    u.icon("pen", x, cy + 1.0, 18.0, if on { art } else { soft })
-    let _ = u.word(vein.SOFT_HEAVY, 16.0, "Handwritten Notes", x + 28.0, cy + 10.0, w - 140.0, ink)
-    let _ = u.choose([("On", on, atrium.app.Msg.Set { key: "hand", val: "on" }), ("Off", !on, atrium.app.Msg.Set { key: "hand", val: "off" })], x + w - 2.0, cy - 3.0)
-    cy += 28.0
-    cy += u.para(vein.SOFT, 12.5, "The pen at the top right of a PDF opens it in your default PDF app. Write on it there and save, and the page here follows. After the plugin for Obsidian by FBarrca, version 1.4.0.", x + 28.0, cy, w - 28.0, soft) + 14.0
-    if !on { return cy - y }
-    if a.stage is .Welcome { return cy - y }
-    u.l.rect(x, cy, w, 1.0, line)
-    cy += 12.0
-    cy += confs(a, mut u, x, cy, w, "hand_fold", "Fold PDFs inside notes", "A PDF placed in a cell shows only its name until you open it there.")
-    cy += confs(a, mut u, x, cy, w, "hand_tab", "Open new ones in a new tab", "")
-    cy += confs(a, mut u, x, cy, w, "hand_beside", "Beside the open cell", "New handwritten notes go in the vessel of the open cell.")
-    cy += typed(a, mut u, x, cy, w, "hand_dir", "Otherwise in", "The folder new handwritten notes go in, unless they go beside the open cell.")
-    cy += confs(a, mut u, x, cy, w, "hand_make", "Make missing vessels", "")
-    cy += typed(a, mut u, x, cy, w, "hand_stems", "Templates in", "Empty for the folder that comes with Atrium. Any PDF you put there becomes a template; its first page is used.")
-    let hh = label(mut u, x, cy, w - 80.0, "Templates", "The star marks the one used for quick notes.")
-    u.button("again", "Look again", x + w - 60.0, cy + 2.0, 28.0, false, .Vitals("pros"))
-    u.button("folder", "Open the folder of templates", x + w - 30.0, cy + 2.0, 28.0, false, .Do("papers"))
-    cy += hh
-    let fav = atrium.app.conf(a, "hand_fav")
-    let rh: f32 = if u.touch { 44.0 } else { 32.0 }
-    for p in a.papers {
-        u.l.rect(x, cy, w, 1.0, line)
-        let mine = p.name == fav
-        let hot = u.tap(x, cy + 2.0, rh, rh - 3.0, .HandFav(p.name.clone()))
-        u.tip("Use this one for quick notes")
-        u.icon("star", x + 7.0, cy + rh / 2.0 - 8.0, 16.0, if mine { art } else if hot { ink } else { faint })
-        let nw = u.word(if mine { vein.SOFT_BOLD } else { vein.SOFT }, 13.5, atrium.app.paper_name(p.name), x + rh + 4.0, cy + rh / 2.0, w * 0.6, ink)
-        let _ = u.word(vein.SOFT, 12.0, p.name, x + rh + 14.0 + nw, cy + rh / 2.0, w - nw - rh - 60.0, faint)
-        // Obsidian's own copies are left alone.
-        if p.name == "blank.pdf" || p.path.starts_with(".obsidian/") { u.icon("lock", x + w - 23.0, cy + rh / 2.0 - 7.0, 14.0, faint) } else { u.button("trash", "Delete this template", x + w - 30.0, cy + (rh - 28.0) / 2.0, 28.0, false, .HandDrop(p.name.clone())) }
-        cy += rh
-    }
-    cy - y + 6.0
 }
 
 /// On or off, for settings that travel with the corpus.

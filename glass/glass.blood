@@ -158,6 +158,13 @@ pub extern service Win {
     fn std_set(which: i32, h: u64) -> i32 = "SetStdHandle";
     fn file(@ptr path: [u16], access: u32, share: u32, sec: u64, how: u32, flags: u32, like: u64) -> u64 = "CreateFileW";
     fn close(h: u64) -> i32 = "CloseHandle";
+    fn env(@ptr name: [u16], @ptr val: [u16]) -> i32 = "SetEnvironmentVariableW";
+    fn spawn(@ptr exe: [u16], @ptr mut line: [u16], sec: u64, sec2: u64, heirs: i32, flags: u32, env: u64, @ptr dir: [u16], @ptr begin: [u8], @ptr mut got: [u8]) -> i32 = "CreateProcessW";
+    fn end_process(p: u64, code: u32) -> i32 = "TerminateProcess";
+    fn exit_code(p: u64, mut code: u32) -> i32 = "GetExitCodeProcess";
+    fn job(sec: u64, name: u64) -> u64 = "CreateJobObjectW";
+    fn job_rule(j: u64, class: u32, @ptr data: [u8], len: u32) -> i32 = "SetInformationJobObject";
+    fn job_add(j: u64, p: u64) -> i32 = "AssignProcessToJobObject";
     fn play(snd: u64, inst: u64, flags: u32) -> i32 = "PlaySoundW";
     fn ear_open(mut dev: u64, which: u32, @ptr kind: [u8], h: u64, user: u64, flags: u32) -> u32 = "waveInOpen";
     fn ear_ready(dev: u64, part: u64, n: u32) -> u32 = "waveInPrepareHeader";

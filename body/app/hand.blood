@@ -795,12 +795,25 @@ pub fn key(mut b: Body, k: str, mods: u8) needs { std.sys.Fs } {
         return
     }
     if b.app.menu is .Some(m) { menu_key(mut b, k, m.items.len()); return }
-    if b.app.modal is .Some(.Tour(n)) && b.u.input is .None {
-        match k {
-            "Enter" | "ArrowRight" | "PageDown" => { send(mut b, if n + 1 < atrium.view.CARDS { .Tour(n + 1) } else { .TourEnd }, ""); return },
-            "ArrowLeft" | "PageUp" | "Backspace" => { if n > 0 { send(mut b, .Tour(n - 1), "") }; return },
-            _ => (),
+    if b.app.modal is .Some(.Tour(n)) {
+        if b.u.input is .None {
+            let i = b.u.scroll_of("tour$n")
+            let s = b.u.scrolls[i].clone()
+            let more = s.all - s.page - s.at > 12.0
+            match k {
+                // The same as the button: first to the end of a long card, then on.
+                "Enter" | "ArrowRight" | "PageDown" => { send(mut b, if more { .TourMore } else if n + 1 < atrium.view.CARDS { .Tour(n + 1) } else { .TourEnd }, "") },
+                "ArrowLeft" | "Backspace" => if n > 0 { send(mut b, .Tour(n - 1), "") },
+                "ArrowDown" => b.u.wheel(i, 60.0, false),
+                "ArrowUp" => b.u.wheel(i, -60.0, false),
+                "PageUp" => if s.at > 1.0 { b.u.wheel(i, 60.0 - s.page, false) } else if n > 0 { send(mut b, .Tour(n - 1), "") },
+                _ => (),
+            }
+            return
         }
+        // While a key is pasted or typed, only what belongs to a line of text counts.
+        if k == "Escape" { b.u.input = .None; return }
+        if mods & ALT != 0 || (ctrl && !(k == "V" || k == "A" || k == "C" || k == "X" || k == "ArrowLeft" || k == "ArrowRight" || k == "Backspace" || k == "Delete")) || (k.starts_with("F") && k.len() > 1) { return }
     }
     if b.app.pal is .Some(_) {
         match k {
@@ -1281,6 +1294,7 @@ priv fn one(mut b: Body, f: atrium.app.Fx) needs { std.sys.Fs } {
         },
         "look" => restyle(mut b),
         "turn" => { b.dirty = true; if moving(b) { let n = b.app.now.to_u64(); let k = atrium.veil.pick(atrium.app.pref(b.app, "turn"), b.worn, n); if k != "none" { b.turn = .Some((k, true)) } } },
+        "glide" => { b.u.glide(a0(f, 0)); b.dirty = true },
         "poke" => { b.app.tour_hit = (b.app.now, b.u.px, b.u.py); b.dirty = true },
         // In a cell that is read, the same bar looks through the page as it is shown.
         "find" => if reading(b) && ed_behind(mut b) is .Some(_) {
@@ -1340,6 +1354,7 @@ pub fn patience(b: Body) -> f64 {
     // Something is being made in the darkroom.
     if b.dark.busy() { t = std.f64.min(t, b.app.now + 6.0) }
     t = std.f64.min(t, b.wire.due())
+    t = std.f64.min(t, atrium.ai.web_due_at(b))
     for c in b.ai.chats { if c.busy is .Meeting { t = std.f64.min(t, b.app.now + 250.0) } }
     if t > 1.0e200 { -1.0 } else { std.f64.max(t - b.app.now, 0.0) }
 }

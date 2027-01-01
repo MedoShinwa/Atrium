@@ -229,9 +229,21 @@ final class Page extends SurfaceView implements SurfaceHolder.Callback {
     // Written on by the app itself: brackets that close, a list that goes on, another part of a long
     // page. If the words before the caret are the same, the keyboard can go on with its guess.
     int at = Selection.getSelectionEnd(ink), cs = BaseInputConnection.getComposingSpanStart(ink), ce = BaseInputConnection.getComposingSpanEnd(ink);
-    boolean same = at >= 0 && a == b && at == Selection.getSelectionStart(ink) && TextUtils.regionMatches(ink, Math.max(0, at - 48), text, Math.max(0, b - Math.min(48, at)), Math.min(48, at)) && b >= Math.min(48, at);
+    boolean same = at > 0 && a == b && at == Selection.getSelectionStart(ink) && alike(ink, at, text, b);
     fresh(text, a, b);
     if (same) { if (cs >= 0 && ce == at && b - (at - cs) >= 0) new BaseInputConnection(this, true) { @Override public android.text.Editable getEditable() { return ink; } }.setComposingRegion(b - (at - cs), b); place(); } else m.restartInput(this);
+  }
+
+  /**
+   * Whether the same words stand before `p` in the one text and before `q` in the other. Another page or
+   * the chat may have taken the place of the page, so the other text can be much shorter, or empty.
+   * (The system's own comparison throws when there is less text than it is asked to compare.)
+   */
+  static boolean alike(CharSequence one, int p, CharSequence two, int q) {
+    int n = Math.min(48, p);
+    if (q < n || p > one.length() || q > two.length()) return false;
+    for (int i = 1; i <= n; i++) if (one.charAt(p - i) != two.charAt(q - i)) return false;
+    return true;
   }
 
   private void fresh(String text, int a, int b) {

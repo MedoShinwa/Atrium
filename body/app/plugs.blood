@@ -1,0 +1,165 @@
+/// The page of plugins: each is one row, and its settings are folded away until they are asked for.
+namespace atrium.view
+
+fn prosthetics(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32 {
+    let soft = u.s.soft
+    let cy = y
+    let intro = u.say("Parts that can be taken off, like a plugin in Obsidian.")
+    cy += u.para(vein.SOFT, 13.0, intro, x, cy, w, soft) + 14.0
+    cy += plugin(a, mut u, x, cy, w, "hand", "pen", "Handwritten Notes", atrium.app.hand_on(a))
+    if a.plug == "hand" { cy += handwriting(a, mut u, x + 14.0, cy + 10.0, w - 20.0) + 26.0 }
+    cy += plugin(a, mut u, x, cy, w, "ai_web", "autopsy", "Autopsy, web search for the AI", atrium.app.pref(a, "ai_web") == "on")
+    if a.plug == atrium.ai.AUTOPSY { cy += web_search(a, mut u, x + 14.0, cy + 10.0, w - 20.0) + 16.0 }
+    cy - y
+}
+
+/// A plugin as one row: what it is, whether it is on, and an arrow that unfolds its settings or puts
+/// them away again.
+priv fn plugin(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, key: str, ic: str, name: str, on: bool) -> f32 {
+    let (ink, soft, faint, art, line) = (u.s.ink, u.s.soft, u.s.faint, u.s.art, u.s.line)
+    let id: str = if key == "hand" { "hand" } else { atrium.ai.AUTOPSY }
+    let open = a.plug == id
+    let rh: f32 = if u.touch { 58.0 } else { 50.0 }
+    let mid = y + rh / 2.0
+    let hot = u.tap(x, y, w, rh, .Plug(id.clone()))
+    u.l.round(x, y, w, rh, 10.0, if open || hot { u.lit(false, true) } else { u.s.bg })
+    u.l.ring(x, y, w, rh, 10.0, 1.0, line)
+    u.icon(ic, x + 14.0, mid - 9.0, 18.0, if on { art } else { soft })
+    // The arrow, large enough for a finger.
+    let bs: f32 = if u.touch { 44.0 } else { 34.0 }
+    u.button(if open { "up" } else { "down" }, if open { "Hide its settings" } else { "Show its settings" }, x + w - bs - 6.0, mid - bs / 2.0, bs, false, .Plug(id))
+    // A switch takes less room than two words where there is little.
+    let cw: f32 = 50.0
+    if w < 400.0 {
+        let right = x + w - bs - 12.0
+        let _ = u.tap(right - 56.0, y, 60.0, rh, .Set { key: key.clone(), val: if on { "off" } else { "on" } })
+        u.tip(if on { "On" } else { "Off" })
+        u.l.round(right - 46.0, mid - 12.0, 46.0, 24.0, 12.0, if on { art } else { line })
+        u.l.cell(if on { right - 12.0 } else { right - 34.0 }, mid, 9.0, 0.0, if on { u.s.on_art } else { soft })
+    } else { cw = u.choose([("On", on, atrium.app.Msg.Set { key: key.clone(), val: "on" }), ("Off", !on, atrium.app.Msg.Set { key: key.clone(), val: "off" })], x + w - bs - 12.0, mid - (if u.touch { 18.0 } else { 14.0 })) }
+    let room = w - bs - cw - 58.0
+    // What it is for stands under its name.
+    if atrium.http.spot(name, ", ") is .Some(k) {
+        let _ = u.word(vein.SOFT_HEAVY, 15.0, name[0..k], x + 42.0, mid - 9.0, room, ink)
+        let _ = u.word(vein.SOFT, 12.0, name[k + 2..name.len()], x + 42.0, mid + 9.5, room, faint)
+    } else { let _ = u.word(vein.SOFT_HEAVY, if w < 400.0 { 14.0 } else { 15.0 }, name, x + 42.0, mid, room, ink) }
+    rh + 8.0
+}
+
+/// The settings of Autopsy: how it searches, with which engines, and by which way out.
+priv fn web_search(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32 {
+    let (ink, soft, faint) = (u.s.ink, u.s.soft, u.s.faint)
+    let cy = y
+    let f = a.cyb.web
+    let bh: f32 = if u.touch { 42.0 } else { 34.0 }
+    cy += u.para(vein.SOFT, 12.5, if f.far { "The AI looks things up with the Autopsy at the address below, as an MCP server. What it searches for goes there, and from there to the search engines." } else { "An MCP server on this device with which the AI looks things up: it asks several search engines at once, merges what they find, and can read the pages. What the AI searches for goes to those engines. Nothing but Atrium can use it." }, x, cy, w, soft) + 12.0
+    if atrium.app.pref(a, "ai_web") != "on" {
+        let _ = u.words("Switch it on", x, cy, true, .Set { key: "ai_web", val: "on" })
+        return cy + bh + 6.0 - y
+    }
+    let bw = if f.bad { u.measure(vein.SOFT_BOLD, 12.0, "Try again") + 20.0 } else { 0.0 }
+    let sh = state(mut u, x, cy + 3.0, w - bw - 10.0, f.ok, f.say)
+    if f.bad { let _ = u.small("Try again", x + w, cy, .Ai { cmd: "web-again", arg: "" }) }
+    cy += std.f32.max(sh, 24.0) + 14.0
+    if !f.far {
+        cy += slider(a, mut u, x, cy, w, "ai_web_count", "Results for each search", "More give a better picture, and take more room in what a model can keep in mind.", 3.0, 30.0, 1.0, "")
+        cy += slider(a, mut u, x, cy, w, "ai_web_fan", "Engines asked at once", "One that refuses is replaced by another in the same search.", 1.0, 8.0, 1.0, "")
+        cy += choice(a, mut u, x, cy, w, "ai_web_safe", "Safe search", "", [("off", "Off"), ("moderate", "Moderate"), ("strict", "Strict")])
+        cy += entry(a, mut u, x, cy, w, "ai_web_lang", "Language of results", "Two letters, such as en or ar. Empty for any.", "Any", false)
+        cy += part(mut u, "autopsy", "Engines", x, cy + 4.0, w) + 2.0
+        cy += u.para(vein.SOFT, 12.5, "Tap one to switch it off or on. For each search Autopsy picks some that fit and aren't busy.", x, cy, w, soft) + 10.0
+        cy += engines(a, mut u, x, cy, w)
+        let tried = [1u64 for t in f.told if t.1 != 3].len()
+        let fine = [1u64 for t in f.told if t.1 == 1].len()
+        let tw = u.words(if f.trying { "Trying them…" } else { "Try the engines" }, x, cy, false, if f.trying { .Nothing } else { .Ai { cmd: "web-try", arg: "" } })
+        if tried > 0 { let _ = u.word(vein.SOFT_BOLD, 13.0, "$fine of $tried answer", x + tw + 14.0, cy + bh / 2.0, w - tw - 14.0, if fine > 0 || f.trying { ink } else { u.s.warn }) }
+        cy += bh + 10.0
+        let bad: Vec<str> = []
+        for t in f.told { if t.1 == 2 { for e in atrium.ai.ENGINES { if e.0 == t.0 { bad.push("${e.1}: ${t.2}") } } } }
+        if bad.len() > 0 && !f.trying { cy += u.para(vein.SOFT, 12.0, "Not now: ${std.text.join(bad, "; ")}.", x, cy, w, faint) + 10.0 }
+        cy += part(mut u, "lock", "Keys, if you have them", x, cy + 4.0, w) + 4.0
+        cy += entry(a, mut u, x, cy, w, "brave", "Brave Search", "From api-dashboard.search.brave.com. With a key, Brave never asks for a CAPTCHA.", "None", true)
+        cy += entry(a, mut u, x, cy, w, "marginalia", "Marginalia", "From marginalia-search.com. It finds small, old and personal pages.", "None", true)
+        cy += part(mut u, "server", "Ways out", x, cy + 4.0, w) + 4.0
+        cy += entry(a, mut u, x, cy, w, "ai_web_ways", "Proxies", "For when an engine has had enough of your connection. Put commas between several.", "socks5://127.0.0.1:9050", false)
+        if !atrium.app.pref(a, "ai_web_ways").trim().is_empty() { cy += choice(a, mut u, x, cy, w, "ai_web_own", "Your own connection", "Used first, or not at all.", [("on", "First"), ("off", "Never")]) }
+        cy += entry(a, mut u, x, cy, w, "ai_web_port", "Port", "When another program has it, the next free one is taken.", "8867", false)
+    }
+    cy += part(mut u, "body", "An Autopsy of your own elsewhere", x, cy + 4.0, w) + 4.0
+    cy += entry(a, mut u, x, cy, w, "ai_web_far", "Address", if f.far { "It searches as it is set up there. Empty this to search from this device." } else { "If Autopsy runs on another computer, the AI can use that one instead." }, "http://192.168.1.20:8866", false)
+    if f.far { cy += entry(a, mut u, x, cy, w, "srv-autopsy", "Key", "Only if something in front of it asks for one.", "None", true) }
+    if f.tools.len() > 0 {
+        cy += part(mut u, "tool", "What the AI may do with it", x, cy + 4.0, w) + 2.0
+        cy += tool_rows(mut u, x, cy, w, atrium.ai.AUTOPSY, f.tools)
+    }
+    cy - y
+}
+
+/// The engines as chips, by what they are for.
+priv fn engines(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32 {
+    let cy = y
+    let s = u.s
+    let ch: f32 = if u.touch { 38.0 } else { 27.0 }
+    let of: str = ""
+    let cx = x
+    for e in atrium.ai.ENGINES {
+        if e.2 != of {
+            if !of.is_empty() { cy += ch + 10.0 }
+            of = e.2.clone()
+            let _ = u.word(vein.SOFT_BOLD, 12.0, of, x, cy + 8.0, w, s.soft)
+            cy += 20.0
+            cx = x
+        }
+        let keyless = atrium.ai.needs_key(e.0) && !a.cyb.keyed.contains(e.0)
+        let on = atrium.ai.engine_on(a, e.0) && !keyless
+        let told = a.cyb.web.told.find_index { t => t.0 == e.0 }
+        let mark = if told is .Some(_) && on { 12.0 } else { 0.0 }
+        let cw = u.measure(vein.SOFT_BOLD, 12.0, e.1) + 22.0 + mark
+        if cx + cw > x + w && cx > x { cx = x; cy += ch + 6.0 }
+        let hot = u.tap(cx, cy, cw, ch, if keyless { .Nothing } else { .Ai { cmd: "web-engine", arg: e.0.clone() } })
+        if keyless { u.tip("Needs a key, see below") } else if told is .Some(k) { u.tip(a.cyb.web.told[k].2) }
+        u.l.round(cx, cy, cw, ch, ch / 2.0, if on { u.lit(true, hot) } else { s.bg })
+        u.l.ring(cx, cy, cw, ch, ch / 2.0, 1.0, if on { s.art } else { s.line })
+        if told is .Some(k) && on { u.l.cell(cx + 13.0, cy + ch / 2.0, 3.5, 0.0, match a.cyb.web.told[k].1 { 1 => s.good, 2 => s.warn, _ => s.faint }) }
+        u.word_mid(vein.SOFT_BOLD, 12.0, e.1, cx + cw / 2.0 + mark / 2.0, cy + ch / 2.0, if on { s.ink } else { s.faint })
+        cx += cw + 6.0
+    }
+    cy + ch + 14.0 - y
+}
+
+/// The settings of Handwritten Notes.
+priv fn handwriting(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32 {
+    let (ink, soft, faint, art, line) = (u.s.ink, u.s.soft, u.s.faint, u.s.art, u.s.line)
+    let cy = y
+    cy += u.para(vein.SOFT, 12.5, "The pen at the top right of a PDF opens it in your default PDF app. Write on it there and save, and the page here follows. After the plugin for Obsidian by FBarrca, version 1.4.0.", x, cy, w, soft) + 12.0
+    if !atrium.app.hand_on(a) {
+        let _ = u.words("Switch it on", x, cy, true, .Set { key: "hand", val: "on" })
+        return cy + (if u.touch { 42.0 } else { 34.0 }) - y
+    }
+    if a.stage is .Welcome { return cy - y }
+    cy += confs(a, mut u, x, cy, w, "hand_fold", "Fold PDFs inside notes", "A PDF placed in a cell shows only its name until you open it there.")
+    cy += confs(a, mut u, x, cy, w, "hand_tab", "Open new ones in a new tab", "")
+    cy += confs(a, mut u, x, cy, w, "hand_beside", "Beside the open cell", "New handwritten notes go in the vessel of the open cell.")
+    cy += typed(a, mut u, x, cy, w, "hand_dir", "Otherwise in", "The folder new handwritten notes go in, unless they go beside the open cell.")
+    cy += confs(a, mut u, x, cy, w, "hand_make", "Make missing vessels", "")
+    cy += typed(a, mut u, x, cy, w, "hand_stems", "Templates in", "Empty for the folder that comes with Atrium. Any PDF you put there becomes a template; its first page is used.")
+    let hh = label(mut u, x, cy, w - 80.0, "Templates", "The star marks the one used for quick notes.")
+    u.button("again", "Look again", x + w - 60.0, cy + 2.0, 28.0, false, .Vitals("pros"))
+    u.button("folder", "Open the folder of templates", x + w - 30.0, cy + 2.0, 28.0, false, .Do("papers"))
+    cy += hh
+    let fav = atrium.app.conf(a, "hand_fav")
+    let rh: f32 = if u.touch { 44.0 } else { 32.0 }
+    for p in a.papers {
+        u.l.rect(x, cy, w, 1.0, line)
+        let mine = p.name == fav
+        let hot = u.tap(x, cy + 2.0, rh, rh - 3.0, .HandFav(p.name.clone()))
+        u.tip("Use this one for quick notes")
+        u.icon("star", x + 7.0, cy + rh / 2.0 - 8.0, 16.0, if mine { art } else if hot { ink } else { faint })
+        let nw = u.word(if mine { vein.SOFT_BOLD } else { vein.SOFT }, 13.5, atrium.app.paper_name(p.name), x + rh + 4.0, cy + rh / 2.0, w * 0.6, ink)
+        let _ = u.word(vein.SOFT, 12.0, p.name, x + rh + 14.0 + nw, cy + rh / 2.0, w - nw - rh - 60.0, faint)
+        // Obsidian's own copies are left alone.
+        if p.name == "blank.pdf" || p.path.starts_with(".obsidian/") { u.icon("lock", x + w - 23.0, cy + rh / 2.0 - 7.0, 14.0, faint) } else { u.button("trash", "Delete this template", x + w - 30.0, cy + (rh - 28.0) / 2.0, 28.0, false, .HandDrop(p.name.clone())) }
+        cy += rh
+    }
+    cy - y + 6.0
+}

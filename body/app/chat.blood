@@ -270,7 +270,11 @@ priv fn chat_blank(mut b: Body, i: u64, t: atrium.app.Tab, id: str, pen: u64, li
         let cx = x + (w - cw) / 2.0
         let two = cw > 440.0
         let bw = if two { (cw - 12.0) / 2.0 } else { cw }
-        let bh: f32 = 156.0
+        let says: Vec<str> = []
+        for k in 0..2u64 { says.push(b.u.say(if k == 0 { "With llama.cpp on any of your computers, with its models, tools and context as they are set there. Or with Gemini or Claude, for which you need an API key." } else if b.wire.port != 0 { "The MCP server is listening on port ${b.wire.port}. Its address is in the settings." } else { "An MCP server for llama.cpp and others, so that a model on any of your computers can use this corpus." })) }
+        // As high as the longer of the two needs.
+        let bh: f32 = 0.0
+        for s in says { bh = std.f32.max(bh, b.u.para(vein.SOFT, 12.5, s, -9000.0, 0.0, bw - 28.0, sk.soft) + 42.0 + 12.0 + (if b.app.touch { 50.0 } else { 44.0 })) }
         let tall = 130.0 + (if two { bh } else { 2.0 * bh + 12.0 })
         let key = "chat-blank"
         let at = b.u.open(key, x, y, w, h)
@@ -289,8 +293,8 @@ priv fn chat_blank(mut b: Body, i: u64, t: atrium.app.Tab, id: str, pen: u64, li
             b.u.l.ring(bx, by, bw, bh, 12.0, 1.0, sk.line)
             b.u.icon(if k == 0 { "chat-new" } else { "server" }, bx + 14.0, by + 14.0, 17.0, sk.art)
             let _ = b.u.word(vein.SOFT_BOLD, 14.0, if k == 0 { "Talk here" } else { "Let a model in from outside" }, bx + 40.0, by + 22.0, bw - 50.0, sk.ink)
-            let say = if k == 0 { "With llama.cpp on any of your computers, with its models, tools and context as they are set there. Or with Gemini or Claude, for which you need an API key." } else if on { "The MCP server is listening on port ${b.wire.port}. Its address is in the settings." } else { "An MCP server for llama.cpp and others, so that a model on any of your computers can use this corpus." }
-            let _ = b.u.para(vein.SOFT, 12.5, b.u.say(say), bx + 14.0, by + 42.0, bw - 28.0, sk.soft)
+            let say = says[k].clone()
+            let _ = b.u.para(vein.SOFT, 12.5, say, bx + 14.0, by + 42.0, bw - 28.0, sk.soft)
             let bx2 = bx + 12.0
             let by2 = by + bh - (if b.app.touch { 50.0 } else { 44.0 })
             if k == 0 && lacks.is_empty() { bx2 += b.u.words("Try again", bx2, by2, true, ai_msg("check", id)) + 8.0 }
@@ -625,7 +629,7 @@ priv fn pulse_line(mut b: Body, say: str, x: f32, y: f32) -> f32 {
 
 priv fn tool_icon(t: str) -> str {
     match t {
-        "list_vault" | "make_vault_folder" => "vessel", "find_file" | "search_notes" | "search_pages" => "search", "read_note" => "cell", "read_pages" | "document_info" | "create_pdf" | "make_pdf" => "film", "save_pdf" => "save",
+        "list_vault" | "make_vault_folder" => "vessel", "find_file" | "search_notes" | "search_pages" => "search", "web_search" | "read_page" | "autopsy_web_search" | "autopsy_read_page" => "autopsy", "read_note" => "cell", "read_pages" | "document_info" | "create_pdf" | "make_pdf" => "film", "save_pdf" => "save",
         "link_in_note" => "link", "create_note" | "append_to_note" | "edit_note" => "rename", "view_image" | "inspect_image" | "search_images" | "fetch_image" | "find_pictures" | "fetch_picture" => "image", _ => "tool",
     }
 }
@@ -768,7 +772,7 @@ fn ai_do(mut b: Body, cmd: str, arg: str, val: str) needs { std.sys.Fs } {
         "unnamed" => { b.ai.renaming = ""; b.u.input = .None; return },
         "hold" => { b.app.menu = .None; atrium.ai.hold(mut b, id); return },
         "forget" => { b.app.menu = .None; forget_talk(mut b, id); return },
-        "secret" => { if !val.trim().is_empty() { let v = val.trim().clone(); b.ai.keys.insert(arg.clone(), v.clone()); b.asks.push(atrium.app.Fx { name: "secret", args: [arg.clone(), v] }); if arg.starts_with("srv-") { let s = arg[4..arg.len()].clone(); atrium.ai.change_kin(mut b, s, "", "") } else if arg == "pdf" { atrium.ai.change_kin(mut b, "pdf", "", "") } else { atrium.ai.changed(mut b, "ai_url"); atrium.ai.ask_models(mut b) } }; return },
+        "secret" => { if !val.trim().is_empty() { let v = val.trim().clone(); b.ai.keys.insert(arg.clone(), v.clone()); b.asks.push(atrium.app.Fx { name: "secret", args: [arg.clone(), v] }); if arg == "brave" || arg == "marginalia" { () } else if arg.starts_with("srv-") { let s = arg[4..arg.len()].clone(); atrium.ai.change_kin(mut b, s, "", "") } else if arg == "pdf" { atrium.ai.change_kin(mut b, "pdf", "", "") } else { atrium.ai.changed(mut b, "ai_url"); atrium.ai.ask_models(mut b) } }; return },
         // The greeting asks for one key, and that one answers from then on.
         "google" => { if !val.trim().is_empty() { atrium.app.set_pref(mut b.app, "ai_kind", "gemini"); atrium.body.send(mut b, .Ai { cmd: "secret", arg: "gemini" }, val) }; return },
         "paste-key" => { b.u.want = arg.clone(); b.asks.push(atrium.app.Fx { name: "paste", args: [] }); return },
@@ -776,7 +780,10 @@ fn ai_do(mut b: Body, cmd: str, arg: str, val: str) needs { std.sys.Fs } {
         "unkey" => { let _ = b.ai.keys.remove(arg); b.asks.push(atrium.app.Fx { name: "secret", args: [arg.clone(), ""] }); if arg == "claude" || arg == "gemini" || arg == "open" { atrium.ai.changed(mut b, "ai_url") }; return },
         "pref" => { if atrium.app.pref(b.app, arg) != val.trim() { atrium.app.set_pref(mut b.app, arg, val.trim()); atrium.ai.changed(mut b, arg) }; return },
         "check" => { atrium.ai.changed(mut b, "ai_url"); atrium.ai.ask_models(mut b); return },
-                "kin-new" => { b.ai.adding = !b.ai.adding; b.u.input = .None; if b.ai.adding { b.u.want = "kin:url:" }; return },
+                "web-engine" => { atrium.ai.flip_engine(mut b, arg); return },
+        "web-try" => { atrium.ai.web_try_all(mut b); return },
+        "web-again" => { atrium.ai.web_again(mut b); return },
+        "kin-new" => { b.ai.adding = !b.ai.adding; b.u.input = .None; if b.ai.adding { b.u.want = "kin:url:" }; return },
         "kin-add" | "kin-made" => { let v = (if cmd == "kin-add" { arg } else { val }).trim().clone(); b.ai.adding = false; b.u.input = .None; if !v.is_empty() { b.ai.kin = atrium.ai.add_kin(mut b, "", if v.contains("://") { v } else { "http://$v" }, false) }; return },
         "kin-open" => { b.ai.kin = if b.ai.kin == arg { "" } else { arg.clone() }; b.u.input = .None; return },
         "kin-drop" => { atrium.ai.drop_kin(mut b, arg); b.ai.kin = ""; return },

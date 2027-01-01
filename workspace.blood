@@ -2,5 +2,8 @@
 /// `lens` reads and writes PDF and PowerPoint, `nerve` speaks HTTP, MCP and the languages of AI
 /// servers, and `body` is the app itself. It knows no system: `win` puts it in a window of Windows,
 /// with `glass` for the calls, and `droid` on the glass of an Android phone or tablet. `bench` has the
-/// tools for working on it.
-Workspace { members: ["heart", "vein", "nerve", "glass", "lens", "body", "win", "droid", "bench"] }
+/// tools for working on it. `autopsy` is a program of its own, the search engine that the AI uses.
+Workspace {
+    members: ["heart", "vein", "nerve", "glass", "lens", "body", "win", "droid", "bench", "autopsy"]
+    grants: [Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }]
+}

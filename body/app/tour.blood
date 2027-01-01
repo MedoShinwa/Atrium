@@ -399,7 +399,9 @@ pub fn tour(a: atrium.app.App, mut u: atrium.ui.Ui, n: u64) {
     let t = if live { since } else { still }
     if live { u.wake(15.0) }
     u.l.rect(0.0, bar, u.w, u.h - bar, vein.fade(0xFF000000, if u.s.dark { 150 } else { 90 }))
+    u.l.rect(0.0, 0.0, u.w, bar, vein.fade(0xFF000000, if u.s.dark { 90 } else { 40 }))
     let _ = u.zone(0.0, bar, u.w, u.h - bar, .Block)
+    hold_bar(mut u)
     let room = u.h - bar
     let tall = u.w < 720.0
     let (w, h) = if tall { (u.w, room) } else { (std.f32.min(u.w - 40.0, 940.0), std.f32.min(room - 28.0, 660.0)) }
@@ -452,7 +454,14 @@ pub fn tour(a: atrium.app.App, mut u: atrium.ui.Ui, n: u64) {
         5 => card_ai(a, mut u, bx, cy2, tw),
         _ => card_last(a, mut u, bx, cy2, tw),
     }
-    u.close(key, cy2 + at - ty + 14.0)
+    let long = cy2 + at - ty + 14.0
+    u.close(key, long)
+    // There is more below: the page fades out, and the button on the right goes there first.
+    let more = long - th - at > 12.0
+    if more {
+        let side = u.s.side
+        for i in 0..9u64 { u.l.rect(tx - 8.0, ty + th - 36.0 + i.to_f32() * 4.0, tw + 9.0, 4.0, vein.fade(side, 26 + i.to_u32() * 26)) }
+    }
     // Where one is, and the way on.
     let fy = y + h - (if tall { 56.0 } else { 58.0 })
     let bh: f32 = if u.touch { 42.0 } else { 34.0 }
@@ -462,9 +471,14 @@ pub fn tour(a: atrium.app.App, mut u: atrium.ui.Ui, n: u64) {
         disc(mut u, q, fy + bh / 2.0, if i == n { 6.0 + (if live { 0.8 * std.f32.sin(t * 5.0) } else { 0.0 }) } else if hot { 5.0 } else { 3.6 }, if i == n { art } else if i < n { vein.blend(u.s.side, art, 0.55) } else { u.s.line })
     }
     let last = n + 1 == CARDS
-    let go = if last { "Start" } else if n == 0 { "Let's go" } else { "Next" }
-    let gw = u.measure(vein.SOFT_BOLD, 13.5, go) + 30.0
-    let _ = u.words(go, tx + tw - gw, fy, true, if last { .TourEnd } else { .Tour(n + 1) })
+    let go = if more { "More" } else if last { "Start" } else if n == 0 { "Let's go" } else { "Next" }
+    // It is as wide for the one word as for the other, so a second press lands on it too.
+    let gw = std.f32.max(u.measure(vein.SOFT_BOLD, 13.5, if last { "Start" } else if n == 0 { "Let's go" } else { "Next" }) + 30.0, if long > th + 12.0 { u.measure(vein.SOFT_BOLD, 13.5, "More") + 52.0 } else { 0.0 })
+    let warm = u.tap(tx + tw - gw, fy, gw, bh, if more { .TourMore } else if last { .TourEnd } else { .Tour(n + 1) })
+    let on_it = u.s.on_art
+    u.l.round(tx + tw - gw, fy, gw, bh, bh / 2.0, if warm { vein.blend(art, ink, 0.16) } else { art })
+    u.word_mid(vein.SOFT_BOLD, 13.5, go, tx + tw - gw / 2.0 - (if more { 9.0 } else { 0.0 }), fy + bh / 2.0, on_it)
+    if more { u.icon("down", tx + tw - gw / 2.0 + u.measure(vein.SOFT_BOLD, 13.5, go) / 2.0 - 5.0, fy + bh / 2.0 - 7.5 + (if live { 1.6 * std.f32.sin(t * 4.0) } else { 0.0 }), 15.0, on_it) }
     if n > 0 { let bw = u.measure(vein.SOFT_BOLD, 13.5, "Back") + 30.0; let _ = u.words("Back", tx + tw - gw - bw - 8.0, fy, false, .Tour(n - 1)) } else {
         let sw = u.measure(vein.SOFT, 13.5, "Skip") + 24.0
         let hot = u.tap(tx + tw - gw - sw - 6.0, fy, sw, bh, .TourEnd)
@@ -596,7 +610,7 @@ priv fn card_ai(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) 
     if !on { return cy - y }
     let _ = u.word(vein.SOFT_BOLD, 15.0, if p { "What it can do" } else { "What they can do" }, x, cy + 8.0, w, ink)
     cy += 26.0
-    for q in [("search", if p { "Search and read your notes, PDFs and slides, and link what it found" } else { "Search and read your cells, PDFs and slides, and link what they found" }), ("print", if p { "Make PDFs with tables and pictures, and save them in your vault" } else { "Make PDFs with tables and pictures, and save them in your corpus" }), ("pen", if p { "Write new notes and change old ones. It can't delete, and older versions are kept" } else { "Write new cells and change old ones. They can't delete, and older versions are kept" }), ("ear", "Listen to a question you speak, if the model can hear"), ("server", "Run on your own computer with llama.cpp, or let other programs use it too")] { cy += point(mut u, x, cy, w, q.0, q.1) }
+    for q in [("search", if p { "Search and read your notes, PDFs and slides, and link what it found" } else { "Search and read your cells, PDFs and slides, and link what they found" }), ("print", if p { "Make PDFs with tables and pictures, and save them in your vault" } else { "Make PDFs with tables and pictures, and save them in your corpus" }), ("pen", if p { "Write new notes and change old ones. It can't delete, and older versions are kept" } else { "Write new cells and change old ones. They can't delete, and older versions are kept" }), ("autopsy", if p { "Look things up on the web with Autopsy, once you switch it on in the settings under Plugins" } else { "Look things up on the web with Autopsy, once you switch it on in the vitals under Prosthetics" }), ("ear", "Listen to a question you speak, if the model can hear"), ("server", "Run on your own computer with llama.cpp, or let other programs use it too")] { cy += point(mut u, x, cy, w, q.0, q.1) }
     cy += 10.0
     let keyed = a.cyb.keyed.contains("gemini")
     let _ = u.word(vein.SOFT_BOLD, 15.0, if keyed { "Your Google key" } else { "A free key from Google" }, x, cy + 8.0, w, ink)
