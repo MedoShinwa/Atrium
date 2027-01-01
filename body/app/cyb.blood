@@ -47,7 +47,7 @@ fn cyborgs(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f3
     let (claude, gemini) = (atrium.app.pref(a, "ai_kind") == "claude", atrium.app.pref(a, "ai_kind") == "gemini")
     cy += part(mut u, "chat-new", "Talk here, over an API", x, cy + 4.0, w) + 4.0
     cy += choice(a, mut u, x, cy, w, "ai_kind", "Who answers", if claude { "Questions, and the pages that go with them, are sent to Anthropic." } else if gemini { "Questions, and the pages that go with them, are sent to Google. On the free plan Google may use them to improve its products." } else { "llama.cpp, Ollama, LM Studio, vLLM or anything else that speaks the OpenAI API." }, [("claude", "Claude"), ("gemini", "Gemini"), ("open", "Your own server")])
-    if claude { cy += entry(a, mut u, x, cy, w, "claude", "API key", "From platform.claude.com, under API keys. Windows keeps it encrypted for your account only.", "sk-ant-…", true) } else if gemini { cy += entry(a, mut u, x, cy, w, "gemini", "API key", "From aistudio.google.com/api-keys. Windows keeps it encrypted for your account only.", "AQ.… or AIza…", true) } else {
+    if claude { cy += entry(a, mut u, x, cy, w, "claude", "API key", "From platform.claude.com, under API keys. It is kept encrypted on this device, for you alone.", "sk-ant-…", true) } else if gemini { cy += entry(a, mut u, x, cy, w, "gemini", "API key", "From aistudio.google.com/api-keys. It is kept encrypted on this device, for you alone.", "AQ.… or AIza…", true) } else {
         cy += entry(a, mut u, x, cy, w, "ai_url", "Address", "Of the computer the server runs on, with its port.", "http://192.168.1.20:8080", false)
         cy += entry(a, mut u, x, cy, w, "open", "Key", "Only if the server asks for one.", "None", true)
         cy += choice(a, mut u, x, cy, w, "ai_sees", "The model can look at pictures", if a.cyb.sees { "The server says it can." } else if a.cyb.models.len() > 0 { "The server says nothing about it. llama.cpp needs --mmproj for this." } else { "Auto asks the server." }, [("auto", "Auto"), ("on", "Yes"), ("off", "No")])
@@ -156,7 +156,7 @@ fn kin_page(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f
         if k.ok == 2 { cy += u.para(vein.SOFT, 12.5, k.say, ix, cy, iw, u.s.warn) + 10.0 }
         cy += line_for(mut u, ix, cy, iw, "kin:name:${k.id}", "Name", "", k.name, k.title, .Ai { cmd: "kin-set", arg: "${k.id}|name" })
         cy += line_for(mut u, ix, cy, iw, "kin:link:${k.id}", "Address", "", k.url, "http://192.168.1.20:3000/mcp", .Ai { cmd: "kin-set", arg: "${k.id}|url" })
-        cy += line_for(mut u, ix, cy, iw, "kin:key:${k.id}", "Key or headers", "A key alone, or lines such as X-Api-Key: abc; more of them after a semicolon. Windows keeps it encrypted.", "", if k.keyed { "A key is set" } else { "None" }, .Ai { cmd: "secret", arg: if k.id == "pdf" { "pdf" } else { "srv-${k.id}" } })
+        cy += line_for(mut u, ix, cy, iw, "kin:key:${k.id}", "Key or headers", "A key alone, or lines such as X-Api-Key: abc; more of them after a semicolon. It is kept encrypted.", "", if k.keyed { "A key is set" } else { "None" }, .Ai { cmd: "secret", arg: if k.id == "pdf" { "pdf" } else { "srv-${k.id}" } })
         if atrium.app.pref(a, "ai_kind") == "open" {
             let ph = label(mut u, ix, cy, iw - 130.0, "Through llama-server", "For servers only that computer can reach. It has to be started with --ui-mcp-proxy.")
             let _ = u.choose([("On", k.proxy, atrium.app.Msg.Ai { cmd: "kin-set", arg: "${k.id}|proxy|on" }), ("Off", !k.proxy, atrium.app.Msg.Ai { cmd: "kin-set", arg: "${k.id}|proxy|off" })], x + w - 2.0, cy + 6.0)
@@ -245,7 +245,7 @@ priv fn may(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f
 priv fn prints(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32 {
     let cy = y
     let far = a.cyb.kin.find_index({ k => k.tools.find_index({ t => t.0 == "create_pdf" }) is .Some(_) }) is .Some(_)
-    if far { cy += choice(a, mut u, x, cy, w, "ai_press", "Made by", "Atrium makes them on this computer and files them at once. The other server is the one you connected that makes PDFs.", [("own", "Atrium"), ("far", "The other server")]) } else { cy += u.para(vein.SOFT, 12.5, u.say("Ask any cyborg for a PDF. Atrium makes it on this computer, puts it in a vessel and links it in the cell you name."), x, cy, w, u.s.soft) + 14.0 }
+    if far { cy += choice(a, mut u, x, cy, w, "ai_press", "Made by", "Atrium makes them on this device and files them at once. The other server is the one you connected that makes PDFs.", [("own", "Atrium"), ("far", "The other server")]) } else { cy += u.para(vein.SOFT, 12.5, u.say("Ask any cyborg for a PDF. Atrium makes it on this computer, puts it in a vessel and links it in the cell you name."), x, cy, w, u.s.soft) + 14.0 }
     cy += choice(a, mut u, x, cy, w, "pdf_letters", "Letters", "Arial, the soft ones Atrium is written in, or those of a book.", [("arial", "Arial"), ("soft", "Soft"), ("book", "Book")])
     cy += choice(a, mut u, x, cy, w, "pdf_paper", "Paper", "", [("letter", "Letter"), ("a4", "A4")])
     cy - y
@@ -270,7 +270,7 @@ fn server(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32
             cy += 26.0
             let list: Vec<(str, str)> = []
             for q in c.homes { list.push(("http://$q:${c.port}/mcp/${c.key}", home_name(q))) }
-            list.push(("http://127.0.0.1:${c.port}/mcp/${c.key}", "Only from this computer"))
+            list.push(("http://127.0.0.1:${c.port}/mcp/${c.key}", "Only from this device"))
             let rh: f32 = if u.touch { 54.0 } else { 46.0 }
             for q in list {
                 u.l.round(x, cy, w, rh - 6.0, 8.0, u.s.bg)
@@ -282,7 +282,7 @@ fn server(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32
             }
             cy += u.para(vein.SOFT, 12.5, u.say("The last part of the address is the key. Who has it can read this corpus, so treat it like a password. Programs that have a field for a key can use the address up to /mcp and send it as a Bearer token."), x, cy + 2.0, w, soft) + 14.0
         }
-        cy += choice(a, mut u, x, cy, w, "mcp_who", "Who can reach it", "My network is needed when the model runs on another computer. Windows may ask once whether Atrium may accept connections: allow private networks.", [("net", "My network"), ("here", "This computer")])
+        cy += choice(a, mut u, x, cy, w, "mcp_who", "Who can reach it", "My network is needed when the model runs on another computer. Windows may ask once whether Atrium may accept connections: allow private networks.", [("net", "My network"), ("here", "This device")])
         cy += entry(a, mut u, x, cy, w, "mcp_port", "Port", "Any free number.", "7400", false)
         let kw = u.measure(vein.SOFT_BOLD, 12.0, "Make a new key") + 20.0
         let kh = label(mut u, x, cy, w - kw - 16.0, "Key", "With a new key, the old address stops working.")
@@ -316,11 +316,11 @@ fn server(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32
 /// Addresses that begin with 100.64 to 100.127 are Tailscale's.
 priv fn home_name(p: str) -> str {
     let v = [std.num.parse_u64(q) ?? 0 for q in p.split(".")]
-    if v.len() == 4 && v[0] == 100 && v[1] >= 64 && v[1] < 128 { "Over Tailscale" } else if v.len() == 4 && v[0] == 172 && v[1] >= 17 && v[1] < 32 { "Another network of this computer" } else { "In your network" }
+    if v.len() == 4 && v[0] == 100 && v[1] >= 64 && v[1] < 128 { "Over Tailscale" } else if v.len() == 4 && v[0] == 172 && v[1] >= 17 && v[1] < 32 { "Another network of this device" } else { "In your network" }
 }
 
 const LLAMA: [str; 3] = [
-    "Open the page of llama-server and choose MCP at the left, then Add New Server. Paste one of the addresses above as the Server URL and press Add. Take the one for your network or Tailscale, also when the page is open on this computer.",
+    "Open the page of llama-server and choose MCP at the left, then Add New Server. Paste one of the addresses above as the Server URL and press Add. Take the one for your network or Tailscale, also when the page is open on this device.",
     "If the page can't connect, start llama-server with --ui-mcp-proxy --ui-mcp-proxy-allow-private-urls and switch on \"Use llama-server proxy\" for this server. Then llama-server makes the connection itself.",
     "To look at pictures of pages, the model needs its --mmproj file.",
 ]

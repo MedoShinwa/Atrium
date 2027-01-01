@@ -769,6 +769,9 @@ fn ai_do(mut b: Body, cmd: str, arg: str, val: str) needs { std.sys.Fs } {
         "hold" => { b.app.menu = .None; atrium.ai.hold(mut b, id); return },
         "forget" => { b.app.menu = .None; forget_talk(mut b, id); return },
         "secret" => { if !val.trim().is_empty() { let v = val.trim().clone(); b.ai.keys.insert(arg.clone(), v.clone()); b.asks.push(atrium.app.Fx { name: "secret", args: [arg.clone(), v] }); if arg.starts_with("srv-") { let s = arg[4..arg.len()].clone(); atrium.ai.change_kin(mut b, s, "", "") } else if arg == "pdf" { atrium.ai.change_kin(mut b, "pdf", "", "") } else { atrium.ai.changed(mut b, "ai_url"); atrium.ai.ask_models(mut b) } }; return },
+        // The greeting asks for one key, and that one answers from then on.
+        "google" => { if !val.trim().is_empty() { atrium.app.set_pref(mut b.app, "ai_kind", "gemini"); atrium.body.send(mut b, .Ai { cmd: "secret", arg: "gemini" }, val) }; return },
+        "paste-key" => { b.u.want = arg.clone(); b.asks.push(atrium.app.Fx { name: "paste", args: [] }); return },
         "web" => { b.fs.push(atrium.app.Fx { name: "url", args: [arg.clone()] }); return },
         "unkey" => { let _ = b.ai.keys.remove(arg); b.asks.push(atrium.app.Fx { name: "secret", args: [arg.clone(), ""] }); if arg == "claude" || arg == "gemini" || arg == "open" { atrium.ai.changed(mut b, "ai_url") }; return },
         "pref" => { if atrium.app.pref(b.app, arg) != val.trim() { atrium.app.set_pref(mut b.app, arg, val.trim()); atrium.ai.changed(mut b, arg) }; return },
@@ -888,7 +891,7 @@ priv fn chat_key(mut b: Body, k: str, mods: u8) -> bool needs { std.sys.Fs } {
             if !(b.ai.chats[i].busy is .No) { atrium.ai.stop(mut b, i); true } else if b.ai.chats[i].changing is .Some(_) { ai_do(mut b, "unchange", c.1, ""); true } else { false }
         } else { false },
         "PageUp" | "PageDown" => {
-            if b.u.scrolls.find_index({ s => s.key == "chat:${c.0}" }) is .Some(s) { let h = b.u.scrolls[s].h - 60.0; b.u.wheel(s, if k == "PageUp" { -h } else { h }); if k == "PageUp" { if atrium.ai.index(b, c.1) is .Some(i) { b.ai.chats[i].follow = false } } }
+            if b.u.scrolls.find_index({ s => s.key == "chat:${c.0}" }) is .Some(s) { let h = b.u.scrolls[s].h - 60.0; b.u.wheel(s, if k == "PageUp" { -h } else { h }, false); if k == "PageUp" { if atrium.ai.index(b, c.1) is .Some(i) { b.ai.chats[i].follow = false } } }
             true
         },
         _ => false,
@@ -970,7 +973,7 @@ priv fn add_menu(mut b: Body, id: str, at: str) {
         if !has && !(atrium.md.media_of(atrium.app.ext_of(p)) is .Video | .Audio) { v.push(atrium.app.Item { label: if has_pages(p) { "Pages of ${atrium.txt.base(p)}…" } else { atrium.txt.base(p) }, icon: atrium.app.icon_of(p), msg: ai_msg("pin-file", p) }) }
     } }
     v.push(atrium.app.Item { label: "A file of this corpus…", icon: "search", msg: ai_msg("add-from", ""), line: v.len() > 0 })
-    v.push(atrium.app.Item { label: "A file from this computer…", icon: "folder", msg: ai_msg("add-out", "") })
+    v.push(atrium.app.Item { label: "A file from this device…", icon: "folder", msg: ai_msg("add-out", "") })
     hang(mut b, at, "", v)
 }
 

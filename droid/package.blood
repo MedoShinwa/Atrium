@@ -1,0 +1,12 @@
+/// `droid`: the app on Android. A thin shell of Java owns the window, the keyboard and everything
+/// else only the system can do; it hands over what happened as bytes and gets back what to do.
+/// Every pixel and every decision comes from here.
+Package {
+    name: "droid"
+    caps: [.Fs, .Stdio, .Clock, .Env, .Net, .Scheduler]
+    ffi: Ffi {
+        symbols: ["@indirect", "Java_app_atrium_*", "ANativeWindow_*", "memcpy", "dup2"]
+        common: Link { libs: ["android"], c_sources: ["gap.c"] }
+    }
+    deps: [Dep { name: "body", caps: [.Fs, .Stdio, .Clock, .Env, .Net, .Scheduler] }, Dep { name: "vein" }, Dep { name: "heart" }, Dep { name: "nerve" }, Dep { name: "image", source: .Blood }]
+}

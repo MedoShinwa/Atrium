@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="app.atrium" android:installLocation="auto">
+  <uses-permission android:name="android.permission.INTERNET" />
+  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+  <uses-permission android:name="android.permission.RECORD_AUDIO" />
+  <!-- A vault is any folder, the same one that sync programs and other apps use. -->
+  <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+  <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+  <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+  <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+  <uses-feature android:name="android.hardware.microphone" android:required="false" />
+  <supports-screens android:smallScreens="true" android:normalScreens="true" android:largeScreens="true" android:xlargeScreens="true" android:anyDensity="true" />
+  <application android:label="Atrium" android:icon="@mipmap/icon" android:theme="@style/Glass" android:allowBackup="false" android:extractNativeLibs="true" android:usesCleartextTraffic="true"
+      android:requestLegacyExternalStorage="true" android:resizeableActivity="true" android:hardwareAccelerated="true" android:supportsRtl="true" android:largeHeap="true">
+    <activity android:name=".Atrium" android:exported="true" android:launchMode="singleTask" android:windowSoftInputMode="adjustResize|stateHidden"
+        android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|touchscreen|density|uiMode|fontScale|locale|layoutDirection|colorMode">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+      <intent-filter android:label="Open in Atrium">
+        <action android:name="android.intent.action.VIEW" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <data android:scheme="content" />
+        <data android:scheme="file" />
+        <data android:mimeType="text/markdown" />
+        <data android:mimeType="text/x-markdown" />
+        <data android:mimeType="application/pdf" />
+        <data android:mimeType="application/vnd.openxmlformats-officedocument.presentationml.presentation" />
+      </intent-filter>
+      <intent-filter android:label="Add to Atrium">
+        <action android:name="android.intent.action.SEND" />
+        <action android:name="android.intent.action.SEND_MULTIPLE" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <data android:mimeType="*/*" />
+      </intent-filter>
+    </activity>
+    <provider android:name=".Files" android:authorities="app.atrium.files" android:exported="false" android:grantUriPermissions="true" />
+  </application>
+</manifest>

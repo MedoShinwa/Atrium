@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <color name="night">#FF1D0508</color>
+  <color name="tile">#FFE51A33</color>
+  <style name="Glass" parent="@android:style/Theme.Material.NoActionBar">
+    <item name="android:windowBackground">@color/night</item>
+    <item name="android:colorBackground">@color/night</item>
+    <item name="android:colorAccent">#FFFF4B4B</item>
+    <item name="android:forceDarkAllowed">false</item>
+    <item name="android:windowSwipeToDismiss">false</item>
+    <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+  </style>
+</resources>

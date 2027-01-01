@@ -1,0 +1,7 @@
+/// `bench`: tools for whoever works on Atrium. The app without a window, driven by a script, pages of
+/// a PDF as pictures, and the painter of the logo.
+Package {
+    name: "bench"
+    caps: [.Fs, .Stdio, .Clock, .Env, .Net, .Scheduler]
+    deps: [Dep { name: "body", caps: [.Fs, .Stdio, .Clock, .Env, .Net, .Scheduler] }, Dep { name: "vein" }, Dep { name: "heart" }, Dep { name: "nerve" }, Dep { name: "lens", caps: [.Fs] }, Dep { name: "image", source: .Blood }]
+}

@@ -34,6 +34,7 @@ pub struct Body {
     was: Vec<(u64, f32)>
     /// What was found in a page that is being read: where, in which state of it, and each place as
     /// a text, its first and its last byte.
+    dark: atrium.dark.Room
     found: Found
     /// What was last looked for in a cell; it stands ready the next time.
     sought: str
@@ -70,6 +71,10 @@ pub struct Body {
     guests_at: (u64, f64)
     /// Files the app made that should be kept as attachments: name and bytes.
     kept: Vec<(str, Vec<u8>)>
+    /// The theme that was in force last, and the change that should play: its name, and whether it
+    /// is only to be shown, over the look there is.
+    worn: str = ""
+    turn: Option<(str, bool)> = .None
     base: str
     seen: Map<str, f64>
     banked: Map<str, f64>
@@ -108,7 +113,7 @@ pub enum Aim { Nowhere, Among { pane: u64, at: u64 }, Beside { pane: u64, side: 
 
 pub fn Body.new() -> Body {
     Body {
-        swell: .None, grow: 0.0, was: [], found: Found { key: "", sig: 0, q: "", cased: false, hits: [], go: false, met: false, from: .None }, sought: "",
+        swell: .None, grow: 0.0, was: [], dark: atrium.dark.Room.new(), found: Found { key: "", sig: 0, q: "", cased: false, hits: [], go: false, met: false, from: .None }, sought: "",
         app: atrium.app.App.new(), u: atrium.ui.Ui.new(), g: atrium.leaf.Gallery.new(), eds: [], card: .None, leaves: [], folds: Map.new(), timers: [], fs: [], asks: [], scene: atrium.graph.Scene.new(),
         small: atrium.flow.Stream.new(), wide: atrium.flow.Stream.new(), drifts: [], movers: [], press: .None, comp: .None, pick: .None, active: true, dirty: true, tip_at: 0.0, tip: .None, tick: 0.0, marks: [], films: [], show: .None, guests_at: (0, 0.0), kept: [],
         base: "", seen: Map.new(), banked: Map.new(), menu_at: -1, last_key: 0.0, quit: false, goto: .None, top_line: 0, looked: "", win: (0, 0), panes: [], walls: [], knobs: [], mapped: 0, wire: atrium.wire.Wire.new(), shelf: [], ai: atrium.ai.Ai.new(), pens: [], lays: [], tall: Map.new(),
@@ -128,7 +133,10 @@ pub fn faces(a: atrium.app.App) -> ([u8; 4], u8) {
 
 /// Takes theme and size from the preferences.
 pub fn restyle(mut b: Body) {
-    b.u.s = atrium.skin.named(atrium.app.pref(b.app, "theme"), pref_f(b.app, "hue"))
+    let (theme, turns) = (atrium.app.pref(b.app, "theme"), atrium.app.pref(b.app, "turn"))
+    if b.win.0 > 0 && !b.worn.is_empty() && b.worn != theme && moving(b) { b.turn = .Some((atrium.veil.pick(turns, theme, b.app.now.to_u64()), false)) }
+    b.worn = theme.clone()
+    b.u.s = atrium.skin.named(theme, pref_f(b.app, "hue"))
     b.u.lw = pref_f(b.app, "lw").to_f32()
     b.u.rw = pref_f(b.app, "rw").to_f32()
     b.leaves.clear()
@@ -158,8 +166,11 @@ pub fn frame(mut b: Body, w: u64, h: u64) {
         b.app.narrow = narrow
         if narrow { b.app.left = false; b.app.right = false } else if b.app.stage is .Ready { b.app.left = true }
     }
+    if b.app.tour_t < 0.0 { b.app.tour_t = now }
     b.u.touch = b.app.touch
     b.u.plain = atrium.app.is_plain(b.app)
+    b.u.droid = b.app.droid
+    b.u.bare = b.app.droid && !(b.app.stage is .Ready)
     atrium.app.prepare(mut b.app)
     if b.app.modal is .Some(.Vitals(t)) && t.starts_with("ai") || b.app.pal is .Some(_) { atrium.ai.face(mut b) }
     b.lays.clear()
@@ -337,7 +348,8 @@ priv fn ghost(mut b: Body) {
 priv fn ready(mut b: Body, bar: f32) {
     let (w, h) = (b.u.w, b.u.h)
     let focus = b.app.focus
-    let sh: f32 = if focus { 0.0 } else { atrium.view.status_h(b.u) }
+    // A phone has no room for a line that only tells.
+    let sh: f32 = if focus || b.app.droid && b.app.narrow { 0.0 } else { atrium.view.status_h(b.u) }
     let th: f32 = if b.app.touch && atrium.app.pref(b.app, "touchbar") != "off" { 52.0 } else { 0.0 }
     let low = h - sh - th
     let rib = if focus || (b.app.narrow && b.app.touch && !b.app.left) { 0.0 } else { atrium.view.rib_w(b.u) }
@@ -431,7 +443,7 @@ priv fn pane(mut b: Body, g: u64, k: u64, x: f32, y0: f32, w: f32, h0: f32) {
                     .Pdf | .Slides => film(mut b, t, p, x, top, w, hh),
                     .Image => photo(mut b, p, x, top, w, hh),
                     .Video | .Audio => outside(mut b, p, x, top, w, hh, "Sounds and films play in their own app."),
-                    .Other => outside(mut b, p, x, top, w, hh, "Atrium can't show ${atrium.txt.base(p)}. Windows may have an app that can."),
+                    .Other => outside(mut b, p, x, top, w, hh, "Atrium can't show ${atrium.txt.base(p)}. Another app may be able to."),
                 }
             },
         }

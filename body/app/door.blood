@@ -38,6 +38,7 @@ pub fn host(mut a: App, name: str, v: Vec<str>) {
             load_workspace(mut a, arg(v, 0))
             push_keys(mut a)
             arrived(mut a)
+            if a.modal is .Some(.Tour(1)) { tour(mut a, 2) }
         },
         "left" => { let f = blank(a); a = f },
         "failed" => { if !(a.stage is .Ready) { a.stage = .Welcome }; drip(mut a, arg(v, 0), true) },
@@ -137,6 +138,7 @@ priv fn boot(mut a: App, v: Vec<str>) {
     a.touch = arg(v, 5) == "1"
     a.bpm = std.num.parse_f64(pref(a, "bpm")) ?? 64.0
     if a.narrow { a.left = false; a.right = false }
+    if pref(a, "toured") != atrium.view.TOURED { tour(mut a, 0) }
 }
 
 /// The app with no corpus open. Everything about the last one goes; the person's own preferences stay.
@@ -150,11 +152,15 @@ priv fn blank(a: App) -> App {
     fresh.narrow = a.narrow
     fresh.max = a.max
     fresh.touch = a.touch
+    fresh.droid = a.droid
+    fresh.board = a.board
     fresh.bpm = a.bpm
     fresh.next = a.next
     fresh.drips = a.drips.clone()
     fresh.left = !a.narrow
     fresh.right = !a.narrow
+    // The greeting goes on over whatever is opened from it.
+    if a.modal is .Some(.Tour(n)) { fresh.modal = .Some(.Tour(n)); fresh.tour_t = a.tour_t; fresh.tour_dir = a.tour_dir }
     fresh
 }
 

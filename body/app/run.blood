@@ -3,17 +3,19 @@ namespace atrium.run
 
 /// `parts` are the pieces of the window that were just painted. There is no copy of the whole
 /// window: Windows keeps one of its own, and a second would be the largest thing in memory.
-pub struct World { b: atrium.body.Body, d: atrium.disk.Disk, parts: Vec<vein.Surface>, room: Vec<u64>, n: u64, big: f64, tidy: f64, w: u64, h: u64, last: f64, painted: bool, busy: bool, smooth: bool, glides: bool }
+pub struct World { b: atrium.body.Body, d: atrium.disk.Disk, parts: Vec<vein.Surface>, room: Vec<u64>, n: u64, big: f64, tidy: f64, w: u64, h: u64, last: f64, painted: bool, busy: bool, smooth: bool, glides: bool, cost: [u64; 3], veil: Option<atrium.veil.Veil> = .None }
 
 /// How long the pieces of a large change are kept for the next one.
 const KEEP: f64 = 1200.0
 
-pub fn World.new() -> World { World { b: atrium.body.Body.new(), d: atrium.disk.Disk.new(), parts: [], room: [], n: 0, big: 0.0, tidy: 0.0, w: 1, h: 1, last: 0.0, painted: false, busy: false, smooth: false, glides: false } }
+pub fn World.new() -> World { World { b: atrium.body.Body.new(), d: atrium.disk.Disk.new(), parts: [], room: [], n: 0, big: 0.0, tidy: 0.0, w: 1, h: 1, last: 0.0, painted: false, busy: false, smooth: false, glides: false, cost: [0, 0, 0] } }
 
 /// A window of `w` by `h` device pixels at `k` pixels to the unit.
 pub fn World.resize(mut o: World, w: u64, h: u64, k: f32) {
     let z = k * atrium.body.pref_f(o.b.app, "zoom").to_f32()
     if o.w == w && o.h == h && o.b.u.k == z { return }
+    o.lift()
+    o.b.turn = .None
     o.w = w
     o.h = h
     if o.b.u.k != z { o.b.leaves.clear(); o.b.eds = [Ed_fresh(e) for e in o.b.eds] }
@@ -25,18 +27,24 @@ pub fn World.resize(mut o: World, w: u64, h: u64, k: f32) {
 priv fn Ed_fresh(e: atrium.ed.Ed) -> atrium.ed.Ed { let x = e.clone(); x.look = 0; x }
 
 /// Does everything due at `now`. Afterwards the first `n` of `parts` are what was painted.
-pub fn World.step(mut o: World, now: f64) needs { std.sys.Fs, std.sys.Clock, atrium.disk.Walk } {
+pub fn World.step(mut o: World, now: f64) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, atrium.disk.Walk } {
     if o.feed() { if o.b.u.f.deep { o.b.u.f.deep = false; o.refont() } else { o.b.u.l.forget(); o.b.dirty = true } }
     atrium.body.tide(mut o.b, now)
-    if atrium.body.glide(mut o.b, vein.within64(now - o.last, 0.0, 50.0).to_f32() / 1000.0) { o.b.dirty = true; o.glides = true }
+    if atrium.body.glide(mut o.b, o.since(now)) { o.b.dirty = true; o.glides = true }
     atrium.disk.chores(mut o.d, mut o.b)
     let was = o.busy
     o.busy = atrium.disk.load(mut o.d, mut o.b, 12)
     // Reading a whole folder leaves many gaps behind.
     if was && !o.busy { o.tidy = now + 700.0 }
     if o.tidy > 0.0 && now >= o.tidy { o.tidy = 0.0; let _ = std.mem.trim_heap() }
-    if o.b.g.want.len() > 0 { if atrium.disk.picture(mut o.d, mut o.b) { o.busy = true } }
+    if o.b.g.want.len() > 0 { if atrium.disk.picture(mut o.d, mut o.b, false) { o.busy = true } }
     if atrium.body.develop(mut o.b) { o.busy = true }
+    if o.b.dark.busy() || o.b.dark.hand != 0 {
+        // Paths in a corpus become whole ones on the way.
+        for i in 0..o.b.dark.asks.len() { if o.b.dark.asks[i] is .Plate { film, path, src, page, band, k, tone } { if !path.starts_with(o.d.root) { o.b.dark.asks[i] = .Plate { film, path: "${o.d.root}/$path", src: src.clone(), page, band, k, tone } } } }
+        let v = o.b.dark.turn()
+        if v.len() > 0 { atrium.body.developed(mut o.b, move v) }
+    }
     if o.b.kept.len() > 0 { let v = std.mem.replace(mut o.b.kept, Vec.new<(str, Vec<u8>)>()); for q in v { atrium.disk.keep(mut o.d, mut o.b, q.0, q.1) } }
     if atrium.ai.work(mut o.d, mut o.b) { o.busy = true }
     atrium.app.heart_rate(mut o.b.app)
@@ -45,6 +53,10 @@ pub fn World.step(mut o: World, now: f64) needs { std.sys.Fs, std.sys.Clock, atr
     if o.b.u.f.hunger.len() > 0 { o.busy = true }
     if o.held() && !o.painted && now - o.big >= KEEP { o.ease() }
 }
+
+/// Seconds that have passed for what moves. What starts after a rest starts with the length of one
+/// picture; the rest itself would make it leap.
+fn World.since(o: World, now: f64) -> f32 { vein.within64(now - o.last, 0.0, if o.smooth { 50.0 } else { 16.0 }).to_f32() / 1000.0 }
 
 /// A large font of the system: it stays in its file, and glyphs are fetched as they are met.
 pub fn World.font_thin(mut o: World, slot: u8, data: Vec<u8>, home: str) { let _ = o.b.u.f.load_thin(slot, data, home); o.refont() }
@@ -96,21 +108,30 @@ pub fn World.glance(mut o: World, now: f64) {
     o.painted = false
     o.n = 0
     o.b.u.l.dirty.clear()
-    let dt = vein.within64(now - o.last, 0.0, 50.0).to_f32() / 1000.0
+    let dt = o.since(now)
     o.last = now
-    o.smooth = o.glides
+    o.smooth = o.glides || now - o.b.u.led < 80.0
     o.glides = false
     if o.b.u.coast(dt) { o.b.dirty = true; o.smooth = true }
     let live = atrium.body.moving(o.b)
     let beat = live && o.b.movers.len() > 0 && now >= o.b.tick
     let film = live && o.b.g.due > 0.0 && now >= o.b.g.due
-    if !o.b.dirty && !beat && !film { return }
+    let old: Option<vein.Surface> = .None
+    if o.b.turn is .Some(_) && o.w * o.h > 0 {
+        // What is on screen now is what the new look will spread over.
+        old = .Some(if o.veil is .Some(_) { copy(o.parts[0]) } else { o.whole() })
+        o.veil = .None
+        o.b.dirty = true
+    }
+    if !o.b.dirty && !beat && !film { if o.veil is .Some(_) { o.unveil(now, []) }; return }
     // Films go on first: their new pictures are then painted with everything else.
     if live && o.b.g.reels.len() > 0 { for q in o.b.g.play(now, o.b.u.frame) { o.b.u.l.reprint(q.0, q.1) } } else { o.b.g.due = 0.0 }
     if !o.b.dirty { if !atrium.body.animate(mut o.b, now) { o.b.dirty = true } }
     if o.b.dirty {
         o.b.app.now = now
+        let t0 = std.perf.now_ns()
         atrium.body.frame(mut o.b, o.w, o.h)
+        o.cost[0] += std.perf.now_ns() - t0
         // Something measured or focused this time may want another pass.
         if !o.b.u.want.is_empty() && o.b.u.input is .None { let k = o.b.u.want.clone(); atrium.body.frame(mut o.b, o.w, o.h); if o.b.u.want == k { o.b.u.want = "" } }
         // A film that has just come into sight starts from here.
@@ -118,14 +139,61 @@ pub fn World.glance(mut o: World, now: f64) {
     }
     if o.smooth { o.b.u.wake(1.0) }
     if beat || o.b.dirty || now >= o.b.tick { o.b.tick = now + (if atrium.app.pref(o.b.app, "motion") == "calm" { 60.0 } else { 40.0 }) }
+    let t1 = std.perf.now_ns()
     o.b.u.l.compare()
+    let t2 = std.perf.now_ns()
+    o.cost[1] += t2 - t1
+    let turn = std.mem.replace(mut o.b.turn, .None)
+    if turn is .Some(t) && old is .Some(from) {
+        if t.0 != "none" {
+            let (x, y) = if o.b.u.px >= 0.0 && o.b.u.py >= 0.0 { (o.b.u.px * o.b.u.k, o.b.u.py * o.b.u.k) } else { (o.w.to_f32() / 2.0, o.h.to_f32() / 2.0) }
+            let to = o.whole()
+            o.veil = .Some(atrium.veil.Veil.new(t.0, copy(from), move to, x, y, o.b.u.k, now.to_u64(), o.b.u.s, t.1))
+            o.unveil(now, [])
+            return
+        }
+    }
+    if o.veil is .Some(_) {
+        let dirt = o.b.u.l.dirty.clone()
+        let v0 = std.mem.replace(mut o.veil, .None)
+        if v0 is .Some(q) { let v = q; for r in dirt { o.b.u.l.paint(mut v.new, mut o.b.u.f, o.b.g.pics, r.cut(v.new.bounds())) }; o.veil = .Some(v) }
+        o.unveil(now, dirt)
+        return
+    }
     let sum: u64 = 0
     for k in 0..o.b.u.l.dirty.len() { let area = o.b.u.l.dirty[k]; sum += o.part(k, area) }
+    o.cost[2] += std.perf.now_ns() - t2
     o.n = o.b.u.l.dirty.len()
     o.painted = o.n > 0
     // What a large change needed is kept for the next one, but not when only small things move.
     if o.held() { if sum * 4 >= o.space() { o.big = now } else if now - o.big >= KEEP { o.ease() } }
 }
+
+/// The whole window as it was last drawn.
+fn World.whole(mut o: World) -> vein.Surface { o.again(vein.Box.new(0, 0, o.w.to_i64(), o.h.to_i64())) }
+
+priv fn copy(s: vein.Surface) -> vein.Surface { vein.Surface { w: s.w, h: s.h, px: s.px.view_of().to_vec(), x: 0, y: 0 } }
+
+/// The change of theme goes a step on, and the whole window with it.
+fn World.unveil(mut o: World, now: f64, dirt: [vein.Box]) {
+    let v0 = std.mem.replace(mut o.veil, .None)
+    let .Some(q) = v0 else { return }
+    let v = q
+    // Its picture is lent to the piece that is shown, and taken back here.
+    if v.old.px.len() == 0 { v.old.px = std.mem.replace(mut o.parts[0].px, Vec.new<u32>()) }
+    let on = v.step(now, dirt)
+    if o.parts.len() == 0 { o.parts.push(vein.Surface.new(0, 0)); o.room.push(0) }
+    o.n = 1
+    o.painted = true
+    o.big = now
+    o.room[0] = std.num.max(o.room[0], v.old.px.len())
+    let px = if on { std.mem.replace(mut v.old.px, Vec.new<u32>()) } else { std.mem.replace(mut v.new.px, Vec.new<u32>()) }
+    o.parts[0] = vein.Surface { w: v.old.w, h: v.old.h, px, x: 0, y: 0 }
+    if on { o.veil = .Some(v); o.smooth = true; o.b.u.wake(1.0) }
+}
+
+/// Ends a change of theme at once.
+fn World.lift(mut o: World) { if o.veil is .Some(_) { o.veil = .None; o.b.u.l.forget(); o.b.dirty = true } }
 
 /// Whether more is held for painting than small changes need.
 fn World.held(o: World) -> bool { o.space() > 200_000 }
@@ -181,7 +249,7 @@ pub fn World.sheet(mut o: World, path: str, w: u64, h: u64, k: f32, at: f32) -> 
         // How tall each picture is decides what goes on which page, so that is asked first.
         let all = atrium.body.strangers(o.b, path)
         let frame = o.b.u.frame
-        for i in 0..all.len() { o.b.g.want = [atrium.leaf.Want { src: all[i].clone(), w: 16, h: 16, at: -1.0e12, seen: frame }]; let _ = atrium.disk.picture(mut o.d, mut o.b) }
+        for i in 0..all.len() { o.b.g.want = [atrium.leaf.Want { src: all[i].clone(), w: 16, h: 16, at: -1.0e12, seen: frame }]; let _ = atrium.disk.picture(mut o.d, mut o.b, true) }
     }
     let r = atrium.body.sheet(mut o.b, path, w, h, k, at)
     for _ in 0..4u8 {
@@ -189,7 +257,7 @@ pub fn World.sheet(mut o: World, path: str, w: u64, h: u64, k: f32, at: f32) -> 
         if o.b.g.want.len() == 0 { break }
         for i in 0..o.b.g.want.len() { o.b.g.want[i].at = -1.0e12; o.b.g.want[i].seen = o.b.u.frame }
         let n: u64 = 0
-        while n < 400 && atrium.disk.picture(mut o.d, mut o.b) { n += 1 }
+        while n < 400 && atrium.disk.picture(mut o.d, mut o.b, true) { n += 1 }
         r = atrium.body.sheet(mut o.b, path, w, h, k, at)
     }
     r

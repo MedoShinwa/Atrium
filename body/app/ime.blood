@@ -1,0 +1,150 @@
+/// A keyboard on the glass doesn't press keys. It has a copy of the text around the caret and changes
+/// that: it puts a word in the place of half of one, and takes back what it guessed. Here the app
+/// says what the text around the caret is, and takes such changes. They are told from the caret, not
+/// from the start of the text, so what the app has done in the meantime does no harm.
+namespace atrium.body
+
+/// `kind`: 0 when nothing takes text, 1 a line, 2 a page, 3 a line nobody should remember.
+pub struct Held { kind: u8, text: str, a: u64, b: u64, base: u64 }
+
+/// How much text there is on each side of the caret at least, if there is that much.
+const ROOM: u64 = 1600
+
+pub fn held(mut b: Body) -> Held {
+    let none = Held { kind: 0, text: "", a: 0, b: 0, base: 0 }
+    if b.u.input is .Some(n) {
+        let hush = match n.slot.blur { .Ai { cmd, .. } => cmd == "secret" || cmd == "google", _ => false }
+        return Held { kind: if hush { 3 } else { 1 }, text: n.text.clone(), a: std.num.min(n.a, n.text.len()), b: std.num.min(n.b, n.text.len()), base: 0 }
+    }
+    if b.app.modal is .Some(_) || b.app.menu is .Some(_) || b.app.pal is .Some(_) || !(b.app.stage is .Ready) || b.show is .Some(_) { return none }
+    if b.card is .Some(e) { return around(e) }
+    let .Some(i) = ed_here(mut b) else { return none }
+    if !b.eds[i].focused { return none }
+    around(b.eds[i])
+}
+
+priv fn around(e: atrium.ed.Ed) -> Held {
+    let (lo, hi) = e.span()
+    // Whole lines, so that the piece stays the same while one line is written.
+    let s: [u8] = e.text
+    let from = if lo > ROOM { lo - ROOM } else { 0 }
+    while from > 0 && s[from - 1] != '\n' && lo - from < ROOM * 2 { from -= 1 }
+    let to = std.num.min(hi + ROOM, s.len())
+    while to < s.len() && s[to] != '\n' && to - hi < ROOM * 2 { to += 1 }
+    from = std.text.floor_char_boundary(e.text, from)
+    to = std.num.max(std.text.floor_char_boundary(e.text, to), hi)
+    Held { kind: 2, text: e.text[from..to].clone(), a: e.a - from, b: e.b - from, base: from }
+}
+
+/// The place `n` UTF-16 units further on, or back.
+pub fn stride(s: str, at: u64, n: i64) -> u64 {
+    let (p, left) = (at, if n < 0 { -n } else { n })
+    while left > 0 {
+        if n > 0 { if p >= s.len() { break }; let q = next_char(s, p); left -= if q - p == 4 { 2 } else { 1 }; p = q } else { if p == 0 { break }; let q = std.text.floor_char_boundary(s, p - 1); left -= if p - q == 4 { 2 } else { 1 }; p = q }
+    }
+    p
+}
+
+priv fn next_char(s: str, p: u64) -> u64 { let q = p + 1; let b: [u8] = s; while q < b.len() && b[q] & 0xC0 == 0x80 { q += 1 }; q }
+
+/// UTF-16 units in a text.
+pub fn units(s: str) -> u64 { let n: u64 = 0; let b: [u8] = s; for c in b { if c & 0xC0 != 0x80 { n += if c >= 0xF0 { 2 } else { 1 } } }; n }
+
+/// `put` takes the place of the selection, stretched by `from` before it and `to` behind it. The caret
+/// ends `a..b` units from the start of `put`. All in the units of UTF-16.
+pub fn inked(mut b: Body, from: i64, to: i64, put: str, a: i64, z: i64) needs { std.sys.Fs } {
+    let k = held(mut b)
+    if k.kind == 0 { return }
+    let whole = body_of(mut b)
+    let (lo, hi) = (std.num.min(k.a, k.b) + k.base, std.num.max(k.a, k.b) + k.base)
+    let (x, y0) = (stride(whole, lo, from), stride(whole, hi, to))
+    let y = std.num.max(x, y0)
+    let n = units(put).to_i64()
+    let ends = a == n && z == n
+    b.dirty = true
+    if x == lo && y == hi {
+        // Nothing but the caret.
+        if put.is_empty() && lo == hi { point(mut b, stride(whole, x, a), stride(whole, x, z)); return }
+        if ends {
+            // Letters go the way of letters, so that brackets close and lists go on.
+            if put == "\n" { key(mut b, "Enter", 0) } else if put.is_empty() { key(mut b, "Backspace", 0) } else if put.contains("\n") { pasted(mut b, put) } else { typed(mut b, put) }
+            return
+        }
+    }
+    if put.is_empty() && lo == hi && ends && y - x > 0 {
+        if y == hi && x == atrium.ed.step_from(whole, lo, false) { key(mut b, "Backspace", 0); return }
+        if x == lo && y == atrium.ed.step_from(whole, hi, true) { key(mut b, "Delete", 0); return }
+    }
+    if !put.is_empty() && put.ends_with("\n") && ends && put.len() > 1 { inked(mut b, from, to, put[0..put.len() - 1].clone(), n - 1, n - 1); key(mut b, "Enter", 0); return }
+    let (p, q) = (x + stride(put, 0, a), x + stride(put, 0, z))
+    if b.u.input is .Some(n0) { b.u.input = .Some(atrium.ui.Input { a: x, b: y, ..n0.clone() }); typed(mut b, put); if put.is_empty() { clear(mut b, x, y) }; point(mut b, p, q); return }
+    let now = b.app.now
+    b.last_key = now
+    if b.card is .Some(e0) { let e = e0.clone(); e.replace(x, y, put, p, q, now, true); b.card = .Some(e); return }
+    let .Some(i) = ed_here(mut b) else { return }
+    b.eds[i].replace(x, y, put, p, q, now, true)
+    changed(mut b, i)
+    tell(mut b, "typed", ["1"])
+    complete(mut b, i)
+}
+
+/// Takes `x..y` out of the open field.
+priv fn clear(mut b: Body, x: u64, y: u64) needs { std.sys.Fs } { if x < y { key(mut b, "Backspace", 0) } }
+
+priv fn body_of(mut b: Body) -> str {
+    if b.u.input is .Some(n) { return n.text.clone() }
+    if b.card is .Some(e) { return e.text.clone() }
+    if ed_here(mut b) is .Some(i) { b.eds[i].text.clone() } else { "" }
+}
+
+priv fn point(mut b: Body, p: u64, q: u64) {
+    if b.u.input is .Some(n) { b.u.input = .Some(atrium.ui.Input { a: std.num.min(p, n.text.len()), b: std.num.min(q, n.text.len()), ..n.clone() }); return }
+    if b.card is .Some(e0) { let e = e0.clone(); e.go(p, false); if q != p { e.go(q, true) }; b.card = .Some(e); return }
+    if ed_here(mut b) is .Some(i) { b.eds[i].go(p, false); if q != p { b.eds[i].go(q, true) }; b.eds[i].show = true }
+}
+
+/// The page moves so that the caret is in sight, if someone is writing.
+pub fn show_caret(mut b: Body) { if b.card is .None { if ed_here(mut b) is .Some(i) { if b.eds[i].focused { b.eds[i].show = true; b.dirty = true } } } }
+
+/// The button of a phone that leads back. It closes what lies on top, then goes to the page before;
+/// false when there is nothing left to go back to.
+pub fn back(mut b: Body) -> bool needs { std.sys.Fs } {
+    b.dirty = true
+    if b.app.menu is .Some(_) || b.app.pal is .Some(_) { b.u.input = .None; key(mut b, "Escape", 0); return true }
+    if b.app.modal is .Some(.Tour(n)) { if n > 0 { send(mut b, .Tour(n - 1), ""); return true }; return false }
+    if b.app.modal is .Some(_) || b.show is .Some(_) || b.card is .Some(_) { key(mut b, "Escape", 0); return true }
+    if b.u.input is .Some(_) { key(mut b, "Escape", 0); return true }
+    if !(b.app.stage is .Ready) { return false }
+    if b.app.narrow && (b.app.left || b.app.right) { b.app.left = false; b.app.right = false; return true }
+    if b.app.focus { tell(mut b, "escape", []); return true }
+    if ed_behind(mut b) is .Some(i) { if b.eds[i].find is .Some(_) { b.eds[i].find = .None; return true } }
+    let g = b.app.active
+    let i = b.app.groups[g].at
+    if i < b.app.groups[g].tabs.len() && b.app.groups[g].tabs[i].back.len() > 0 { send(mut b, .Back, ""); return true }
+    false
+}
+
+test "strides count as Java does" {
+    let s = "aé€𝄞b"
+    assert units(s) == 6
+    assert stride(s, 0, 5) == 10 && stride(s, 10, -2) == 6 && stride(s, 0, 100) == s.len() && stride(s, 3, -100) == 0
+}
+
+/// What a keyboard on the glass does to a field: letters, a guess that is replaced, and one taken back.
+test "a keyboard writes into a field" { provide { std.sys.SystemFs } {
+    let b = Body.new()
+    b.u.input = .Some(atrium.ui.Input { key: "x", text: "", a: 0, b: 0, first: "", shift: 0.0, slot: atrium.ui.slot("x", "", "") })
+    inked(mut b, 0, 0, "teh", 3, 3)
+    inked(mut b, -2, 0, "he ", 3, 3)
+    assert held(mut b).text == "the "
+    inked(mut b, 0, 0, "heart", 5, 5)
+    inked(mut b, -1, 0, "", 0, 0)
+    assert held(mut b).text == "the hear" && held(mut b).a == 8
+    inked(mut b, 0, 0, "", -8, -8)
+    assert held(mut b).a == 0
+    inked(mut b, 4, 4, "h", 1, 1)
+    let k = held(mut b)
+    assert k.text == "the hhear" && k.a == 5 && k.kind == 1
+    inked(mut b, -5, 4, "", 0, 0)
+    assert held(mut b).text == ""
+} }

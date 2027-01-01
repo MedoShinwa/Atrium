@@ -55,6 +55,10 @@ pub struct Fonts {
     /// Glyphs whose outlines are still in the font's file; the host brings them. `deep` when more than
     /// the window was drawn without one.
     hunger: Vec<(u8, u64)>
+    /// Letters the system is asked to draw, for slots it lends: slot and character; and all that were
+    /// asked for so far.
+    wish: Vec<(u8, u32)>
+    asked: Map<u64, bool>
     deep: bool
     shapes: Map<u64, Shape>
     bitmaps: Map<u64, Bitmap>
@@ -66,7 +70,7 @@ pub struct Fonts {
 pub fn Fonts.new() -> Fonts {
     let faces: Vec<Option<Face>> = []
     for _ in 0..FACES { faces.push(.None) }
-    Fonts { faces, guests: [], called: 0, need: [], gone: Vec.filled(FACES, false), hunger: [], deep: false, shapes: Map.new(), bitmaps: Map.new(), ink: [], raster: Raster.new(), path: Path.new() }
+    Fonts { faces, guests: [], called: 0, need: [], gone: Vec.filled(FACES, false), hunger: [], wish: [], asked: Map.new(), deep: false, shapes: Map.new(), bitmaps: Map.new(), ink: [], raster: Raster.new(), path: Path.new() }
 }
 
 /// Gives a slot its font. Words shaped while it was missing are forgotten.
@@ -90,10 +94,36 @@ pub fn Fonts.load_thin(mut f: Fonts, slot: u8, data: Vec<u8>, home: str) -> bool
     true
 }
 
+/// From now on the system draws the letters of `slot`.
+pub fn Fonts.lend(mut f: Fonts, slot: u8) {
+    f.need.retain { x => x != slot }
+    f.faces[slot.to_u64()] = .Some(Face.borrowed())
+    f.gone[slot.to_u64()] = false
+    f.shapes.clear()
+}
+
+/// The outline of one letter the system drew: how wide it is, and its lines, in ems with y upwards.
+pub fn Fonts.lent(mut f: Fonts, slot: u8, c: u32, wide: f32, move lines: Vec<Vec<(f32, f32)>>) {
+    let .Some(x0) = std.mem.replace(mut f.faces[slot.to_u64()], .None) else { return }
+    let x = x0
+    if x.lent { x.drawn.insert(c.to_u64(), (wide, lines)) }
+    f.faces[slot.to_u64()] = .Some(x)
+    f.shapes.clear()
+}
+
 /// Whether a glyph can be drawn right now. If not, what it lacks is asked for.
 pub fn Fonts.ripe(mut f: Fonts, face: u8, g: u64) -> bool {
     let v: Vec<u64> = []
-    if f.faces[face.to_u64()] is .Some(x) { if x.away == 0 { return true }; x.lacks(g, 0, mut v) }
+    if f.faces[face.to_u64()] is .Some(x) {
+        if x.lent {
+            if x.drawn.get_view(g) is .Some(_) { return true }
+            let k = (face.to_u64() << 32) | g
+            if f.asked.get_cloned(k) is .None { f.asked.insert(k, true); f.wish.push((face, g.to_u32())) }
+            return false
+        }
+        if x.away == 0 { return true }
+        x.lacks(g, 0, mut v)
+    }
     for q in v { if f.hunger.len() < 5000 && !f.hunger.contains((face, q)) { f.hunger.push((face, q)) } }
     v.len() == 0
 }
@@ -412,7 +442,8 @@ pub fn Fonts.descent(f: Fonts, face: u8) -> f32 { if f.faces[face.to_u64()] is .
 
 const INK_LIMIT: u64 = 1_500_000
 
-/// A quarter-pixel step keeps letter spacing even without hinting.
+/// A quarter-pixel step keeps letter spacing even without hinting. Sizes go in steps of an eighth, in
+/// what is drawn as well as in what it is filed under, so a letter looks the same whoever asked first.
 pub fn Fonts.bitmap(mut f: Fonts, face: u8, gid: u16, size: f32, sub: u8) -> Bitmap {
     let q = (size * 8.0 + 0.5).to_u64()
     let k = (face.to_u64() << 48) | (gid.to_u64() << 32) | (q << 4) | sub.to_u64()
@@ -421,7 +452,7 @@ pub fn Fonts.bitmap(mut f: Fonts, face: u8, gid: u16, size: f32, sub: u8) -> Bit
     let none = Bitmap { x: 0, y: 0, w: 0, h: 0, at: 0 }
     if !f.ripe(face, gid.to_u64()) { return none }
     f.path.clear()
-    if f.faces[face.to_u64()] is .Some(x) { x.outline(gid.to_u64(), size / x.upem, sub.to_f32() * 0.25, 0.0, mut f.path) }
+    if f.faces[face.to_u64()] is .Some(x) { x.outline(gid.to_u64(), q.to_f32() / 8.0 / x.upem, sub.to_f32() * 0.25, 0.0, mut f.path) }
     let b = f.path.bounds(0.0)
     if f.path.ends.len() == 0 || b.w > 600 || b.h > 600 { f.bitmaps.insert(k, none); return none }
     f.raster.reset(b)
@@ -485,4 +516,17 @@ pub fn wide16(s: str) -> Vec<u16> {
         if c >= 0x10000 { let v = c - 0x10000; o.push((0xD800 + (v >> 10)).to_u16()); o.push((0xDC00 + (v & 0x3FF)).to_u16()) } else { o.push(c.to_u16()) }
     }
     o
+}
+
+/// A letter that the system lends is asked for once, and drawn when it has come.
+test "letters can be borrowed" {
+    let f = Fonts.new()
+    f.lend(SYS_CJK)
+    let (slot, g) = f.stand_in(SYS_CJK, 0x5FC3)
+    assert slot == SYS_CJK && g == 0x5FC3
+    assert !f.ripe(slot, g) && !f.ripe(slot, g) && f.wish.len() == 1
+    f.lent(slot, 0x5FC3, 0.9, [[(0.1, 0.0), (0.8, 0.0), (0.8, 0.7), (0.1, 0.7)]])
+    assert f.ripe(slot, g)
+    let b = f.bitmap(slot, g.to_u16(), 40.0, 0)
+    assert b.w >= 28 && b.w <= 30 && b.h >= 28 && b.h <= 30
 }

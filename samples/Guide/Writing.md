@@ -62,11 +62,11 @@ flowchart LR
 
 ## Properties
 
-The lines between `---` at the top of a cell are its properties. Edit them in the right panel under *Bloodwork*.
+The lines between `---` at the top of a note are its properties. Edit them in the right panel under *Properties*.
 
 ## Pictures and files
 
-Paste a picture, or drop a file on the page. It is copied into the *Attachments* vessel and linked where you dropped it. GIFs move, also while you write.
+Paste a picture, or drop a file on the page. It is copied into the *Attachments* folder and linked where you dropped it. GIFs move, also while you write.
 
 ## Earlier versions
 

@@ -20,6 +20,8 @@ pub struct Skin {
     warn: u32
     /// Code: keyword, text, comment, number, type, function.
     code: [u32; 6]
+    /// The heart from its top to its foot.
+    flesh: [u32; 3] = [0xFFFF6A55, 0xFFEE1C36, 0xFFA00022]
 }
 
 pub fn named(t: str, hue: f64) -> Skin {
@@ -43,6 +45,14 @@ pub fn named(t: str, hue: f64) -> Skin {
         "clot" => Skin {
             dark: true, bg: 0xFF1A1A1A, side: 0xFF141414, lift: 0xFF262424, line: 0xFF363232, ink: 0xFFEDE7E5, soft: 0xFFABA09D, faint: 0xFF766C6A, art: 0xFFFF5463, ven: 0xFF85A7E6,
             on_art: 0xFF240407, sel: 0x50DC143C, good: 0xFF5FB889, warn: 0xFFF0A24B, code: [0xFFF36A78, 0xFF9CC9A3, 0xFF7C7270, 0xFFD3A5EA, 0xFF85A7E6, 0xFFE8BE84],
+        },
+        "rose" => Skin {
+            dark: false, bg: 0xFFFFFFFF, side: 0xFFFFEDF4, lift: 0xFFFFF7FA, line: 0xFFF6C6DA, ink: 0xFF3B0F24, soft: 0xFF84425F, faint: 0xFFB9859D, art: 0xFFCF1767, ven: 0xFF6A4FBF,
+            on_art: 0xFFFFFFFF, sel: 0x44FF5FA2, good: 0xFF2A8558, warn: 0xFFAD5A05, code: [0xFFCF1767, 0xFF2C7350, 0xFFA9748B, 0xFF7A48B4, 0xFF6A4FBF, 0xFF93500A], flesh: [0xFFFF9CC4, 0xFFF4417F, 0xFFC4155E],
+        },
+        "noir" => Skin {
+            dark: true, bg: 0xFF0B0709, side: 0xFF040203, lift: 0xFF1D1117, line: 0xFF44232F, ink: 0xFFFFEAF2, soft: 0xFFE3A6BF, faint: 0xFF966478, art: 0xFFFF62A6, ven: 0xFFB9A0FF,
+            on_art: 0xFF2B0416, sel: 0x58FF4F98, good: 0xFF7AD1A0, warn: 0xFFFFBE73, code: [0xFFFF7CB5, 0xFFA6E0B8, 0xFF926073, 0xFFD9B0FF, 0xFFB9A0FF, 0xFFFFCB94], flesh: [0xFFFF9CC4, 0xFFFF4F93, 0xFFC0175F],
         },
         "hemoglobin" => Skin {
             dark: true, bg: hsl(hue, 0.52, 0.09), side: hsl(hue, 0.55, 0.07), lift: hsl(hue, 0.46, 0.15), line: hsl(hue, 0.42, 0.23), ink: hsl(hue, 0.45, 0.94), soft: hsl(hue, 0.28, 0.70), faint: hsl(hue, 0.22, 0.48),
@@ -99,7 +109,7 @@ priv fn light(c: u32) -> f64 { 0.2126 * linear(c >> 16) + 0.7152 * linear(c >> 8
 priv fn linear(c: u32) -> f64 { let v = (c & 255).to_f64() / 255.0; if v <= 0.03928 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) } }
 
 test "every theme can be read" {
-    for t in ["oxblood", "chalk", "arterial", "venous", "plasma", "clot"] {
+    for t in ["oxblood", "chalk", "arterial", "venous", "plasma", "clot", "rose", "noir"] {
         let s = named(t, 0.0)
         for bg in [s.bg, s.side, s.lift] {
             assert contrast(s.ink, bg) > 9.0

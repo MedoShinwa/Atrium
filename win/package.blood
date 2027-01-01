@@ -1,0 +1,8 @@
+/// `win`: the app in a window of Windows. Messages become hands and keys, and what the app asks for
+/// is done with what `glass` knows of Windows.
+Package {
+    name: "win"
+    caps: [.Fs, .Stdio, .Clock, .Env, .Net, .Scheduler]
+    ffi: Ffi { symbols: ["sg_proc", "@indirect"] }
+    deps: [Dep { name: "body", caps: [.Fs, .Stdio, .Clock, .Env, .Net, .Scheduler] }, Dep { name: "glass", allow_ffi: true }, Dep { name: "vein" }, Dep { name: "heart" }, Dep { name: "nerve" }, Dep { name: "image", source: .Blood }]
+}

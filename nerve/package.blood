@@ -3,4 +3,5 @@
 Package {
     name: "nerve"
     caps: []
+    deps: [Dep { name: "heart" }]
 }

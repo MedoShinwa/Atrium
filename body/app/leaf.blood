@@ -16,6 +16,8 @@ pub struct Gallery {
     sizes: Map<str, (f32, f32)>
     bad: Map<str, bool>
     want: Vec<Want>
+    /// What the darkroom is busy with.
+    sent: Vec<str>
     reels: Vec<Reel>
     next: u64
     bytes: u64
@@ -23,10 +25,17 @@ pub struct Gallery {
     due: f64
 }
 
-pub fn Gallery.new() -> Gallery { Gallery { pics: [], kept: Map.new(), sizes: Map.new(), bad: Map.new(), want: [], reels: [], next: 1, bytes: 0, due: 0.0 } }
+pub fn Gallery.new() -> Gallery { Gallery { pics: [], kept: Map.new(), sizes: Map.new(), bad: Map.new(), want: [], sent: [], reels: [], next: 1, bytes: 0, due: 0.0 } }
 
 /// One picture can be on show in several sizes at once.
 pub fn key_at(src: str, w: u64, h: u64) -> str { "$src\u{1}${w}x$h" }
+
+/// The size that is in a key.
+pub fn size_in(key: str) -> (u64, u64) {
+    let i = std.text.rfind(key, "\u{1}") catch { _ => return (1, 1) }
+    let v: Vec<u64> = [std.num.parse_u64(x) ?? 1 for x in key[i + 1..key.len()].clone().split("x")]
+    if v.len() == 2 { (v[0], v[1]) } else { (1, 1) }
+}
 
 /// Puts a finished picture on the wall under a key, in the place of what hung there.
 pub fn Gallery.hang(mut g: Gallery, key: str, src: str, w: u64, h: u64, move px: Vec<u32>, frame: u64) {
@@ -76,14 +85,14 @@ priv fn rest(ms: u32) -> f64 { if ms < 20 { 100.0 } else { ms.to_f64() } }
 
 /// Starts a film when the file holds more than one frame. Answers its true size.
 pub fn Gallery.thread(mut g: Gallery, src: str, data: Vec<u8>, now: f64) -> Option<(u64, u64)> {
-    if g.reels.find_index({ r => r.src == src }) is .Some(i) { let f = g.reels[i].r.frame; return .Some((f.w.to_u64(), f.h.to_u64())) }
+    if g.reels.find_index({ r => r.src == src }) is .Some(i) { let f = g.reels[i].r.frame(); return .Some((f.w.to_u64(), f.h.to_u64())) }
     let caps = image.Caps { max_pixels: 16_000_000 }
     let more = try { let r = image.gif_open(data, caps)?; let one = image.gif_next(data, mut r)?; let two = image.gif_next(data, mut r)?; one is .Some(_) && two is .Some(_) } catch { _ => false }
     if !more { return .None }
     let r = image.gif_open(data, caps) catch { _ => return .None }
     let f = image.gif_next(data, mut r) catch { _ => return .None }
     let ms: u32 = if f is .Some(q) { q.delay_ms } else { 100 }
-    let size = (r.frame.w.to_u64(), r.frame.h.to_u64())
+    let size = (r.frame().w.to_u64(), r.frame().h.to_u64())
     g.reels.push(Reel { src: src.clone(), data: data.clone(), r, next: now + rest(ms), turns: 0, over: false })
     .Some(size)
 }
@@ -91,7 +100,7 @@ pub fn Gallery.thread(mut g: Gallery, src: str, data: Vec<u8>, now: f64) -> Opti
 /// The frame a film is at, made `w` by `h`.
 pub fn Gallery.still(g: Gallery, src: str, w: u64, h: u64) -> Option<Vec<u32>> {
     let .Some(i) = g.reels.find_index({ r => r.src == src }) else { return .None }
-    let f = g.reels[i].r.frame
+    let f: view image.Image = g.reels[i].r.frame()
     .Some(vein.shrink(f.pixels, f.w.to_u64(), f.h.to_u64(), std.num.max(w, 1), std.num.max(h, 1)))
 }
 
@@ -101,7 +110,7 @@ priv fn turn(mut r: Reel) {
     if got is .Some(f) { r.next += rest(f.delay_ms); return }
     r.turns += 1
     // A file that says nothing of repeating plays once; 0 is for ever.
-    let most: u64 = if r.r.loop_count is .Some(n) { n.to_u64() } else { 1 }
+    let most: u64 = if r.r.loop_count() is .Some(n) { n.to_u64() } else { 1 }
     if most > 0 && r.turns >= most { r.over = true; return }
     r.r = image.gif_open(r.data, image.Caps { max_pixels: 16_000_000 }) catch { _ => { r.over = true; return } }
     let first = image.gif_next(r.data, mut r.r) catch { _ => { r.over = true; return } }
@@ -127,7 +136,7 @@ pub fn Gallery.play(mut g: Gallery, now: f64, frame: u64) -> Vec<(u64, u64)> {
         if !g.reels[i].over { let t = std.f64.max(g.reels[i].next, now + 1.0); g.due = if g.due == 0.0 { t } else { std.f64.min(g.due, t) } }
         if !went { continue }
         for s in spots {
-            let f = g.reels[i].r.frame
+            let f: view image.Image = g.reels[i].r.frame()
             let px = vein.shrink(f.pixels, f.w.to_u64(), f.h.to_u64(), std.num.max(s.1, 1), std.num.max(s.2, 1))
             g.next += 1
             g.pics[s.0].px = px
@@ -203,6 +212,7 @@ pub fn picture(mut u: atrium.ui.Ui, mut g: Gallery, src: str, x: f32, y: f32, w:
         u.l.photo_in(x, y, w, h, g.pics[q.1], q.1)
         if g.kept.get_view(q.0) is .Some(v) { let z = Kept { src: src.clone(), slot: v.slot, w: v.w, h: v.h, seen: u.frame }; g.kept.insert(q.0, z) }
     } else { u.l.round(x, y, w, h, 6.0, u.s.lift) }
+    if g.sent.contains(key_at(src, dw, dh)) { return }
     for i in 0..g.want.len() { if g.want[i].src == src && g.want[i].w == dw && g.want[i].h == dh { g.want[i].seen = u.frame; return } }
     g.want.push(Want { src: src.clone(), w: dw, h: dh, at: u.now, seen: u.frame })
 }

@@ -275,29 +275,24 @@ pub fn develop(mut b: Body) -> bool needs { std.sys.Fs } {
         if j is .Some(x) {
             let a = b.films[i].want[x]
             let (page, band, k, src) = (a.page, a.band, a.k, a.src.clone())
+            if !b.films[i].near && atrium.txt.ext(b.films[i].path) == "pdf" {
+                if b.g.sent.contains(src) || !b.dark.free() { b.films[i].want.retain { q => q.src != src }; if b.films[i].want.len() == 0 { continue }; return b.dark.free() }
+                b.g.sent.push(src.clone())
+                let (film, path, tone) = (b.films[i].id, b.films[i].path.clone(), b.films[i].tone)
+                b.dark.asks.push(.Plate { film, path, src: src.clone(), page, band, k, tone })
+                b.films[i].want.retain { q => q.src != src }
+                return b.dark.free()
+            }
             b.films[i].want.swap(x, b.films[i].want.len() - 1)
             b.films[i].want.truncate(b.films[i].want.len() - 1)
             let kd = k.to_f64()
             let tone = b.films[i].tone
             let frame = b.u.frame
-            {
-                let (w, h) = b.films[i].book[0].size(page)
-                let (dw, dh) = (std.f64.ceil(w * kd - 0.01).to_i64(), std.f64.ceil(h * kd - 0.01).to_i64())
-                let top = if band >= 1_000_000 { 0 } else { band.to_i64() * atrium.film.BAND }
-                let tall = if band >= 1_000_000 { dh } else { std.num.min(dh - top, atrium.film.BAND) }
-                let s = b.films[i].book[0].render(mut b.u.f, page, kd, vein.Box.new(0, top, std.num.max(dw, 1), std.num.max(tall, 1)))
-                if tone.1 != 0 { tinted(mut s.px, tone.0, tone.1) }
-                if b.films[i].want.len() == 0 { b.films[i].book[0].ease() }
-                b.g.hang(src, src, s.w, s.h, s.px, frame)
-                b.films[i].plates.push(atrium.film.Plate { page, band, k, src })
-            }
-            // Old sizes go once everything in sight has its right one.
-            if band < 1_000_000 && b.films[i].want.find_index({ q => q.band < 1_000_000 && q.at <= b.app.now }) is .None {
-                for v in b.films[i].plates { if v.band < 1_000_000 && v.k != k { b.g.drop(v.src) } }
-            }
-            let j2 = b.films[i].plates.len()
-            while j2 > 0 { j2 -= 1; if !b.g.has(b.films[i].plates[j2].src) { let n = b.films[i].plates.len(); b.films[i].plates.swap(j2, n - 1); b.films[i].plates.truncate(n - 1) } }
-            b.dirty = true
+            let s = atrium.film.plate(mut b.films[i].book[0], mut b.u.f, page, band, kd)
+            if tone.1 != 0 { tinted(mut s.px, tone.0, tone.1) }
+            if b.films[i].want.len() == 0 { b.films[i].book[0].ease() }
+            b.g.hang(src, src, s.w, s.h, s.px, frame)
+            hung(mut b, i, page, band, k, src)
             return true
         }
         // Whatever else takes time waits until a zoom is over.
@@ -315,12 +310,57 @@ pub fn develop(mut b: Body) -> bool needs { std.sys.Fs } {
     false
 }
 
+/// A plate is on the wall: older ones that it stands in for can go.
+priv fn hung(mut b: Body, i: u64, page: u64, band: u64, k: f32, src: str) {
+    b.films[i].plates.push(atrium.film.Plate { page, band, k, src: src.clone() })
+    // Old sizes go once everything in sight has its right one.
+    if band < 1_000_000 && k == b.films[i].z * b.u.k && b.g.sent.len() == 0 && b.films[i].want.find_index({ q => q.band < 1_000_000 && q.at <= b.app.now }) is .None {
+        for v in b.films[i].plates { if v.band < 1_000_000 && v.k != k { b.g.drop(v.src) } }
+    }
+    let j = b.films[i].plates.len()
+    while j > 0 { j -= 1; if !b.g.has(b.films[i].plates[j].src) { let n = b.films[i].plates.len(); b.films[i].plates.swap(j, n - 1); b.films[i].plates.truncate(n - 1) } }
+    b.dirty = true
+}
+
+/// Takes in what the darkroom has made.
+pub fn developed(mut b: Body, move v: Vec<atrium.dark.Done>) {
+    let frame = b.u.frame
+    for d in v {
+        match d {
+            .Picture { key, src, shot, moving } => {
+                b.g.sent.retain { s => s != key }
+                b.dirty = true
+                if moving.len() > 0 {
+                    if b.g.thread(src, moving, b.app.now) is .Some(n) {
+                        b.g.sizes.insert(src.clone(), (n.0.to_f32(), n.1.to_f32()))
+                        let (w, h) = atrium.leaf.size_in(key)
+                        if b.g.still(src, w, h) is .Some(px) { b.g.hang(key, src, w, h, px.clone(), frame) }
+                        continue
+                    }
+                    let (w, h) = atrium.leaf.size_in(key)
+                    if atrium.pic.load(moving, w, h) is .Some(p) { b.g.sizes.insert(src.clone(), p.nat); b.g.hang(key, src, p.w, p.h, p.px.clone(), frame) } else { b.g.bad.insert(src.clone(), true) }
+                    continue
+                }
+                if shot is .Some(p) { b.g.sizes.insert(src.clone(), p.nat); b.g.hang(key, src, p.w, p.h, p.px.clone(), frame) } else { b.g.bad.insert(src.clone(), true) }
+            },
+            .Plate { film, src, page, band, k, w, h, px, lack } => {
+                b.g.sent.retain { s => s != src }
+                b.dirty = true
+                let .Some(i) = b.films.find_index({ f => f.id == film && f.book.len() > 0 }) else { continue }
+                if lack { b.films[i].near = true; continue }
+                b.g.hang(src, src, w, h, px.clone(), frame)
+                hung(mut b, i, page, band, k, src)
+            },
+        }
+    }
+}
+
 /// When the next plate falls due, for whoever keeps the time.
 priv fn film_due(b: Body) -> f64 { let t: f64 = 1.0e300; for f in b.films { if f.seen + 1 >= b.u.frame && f.book.len() > 0 { for q in f.want { t = std.f64.min(t, q.at) } } }; t }
 
 /// Paper takes the page colour and ink the text colour; other colours keep their hue.
 @overflow(wrap)
-priv fn tinted(mut px: Vec<u32>, bg: u32, ink: u32) {
+pub fn tinted(mut px: Vec<u32>, bg: u32, ink: u32) {
     let (br, bgn, bb) = (((bg >> 16) & 255).to_i32(), ((bg >> 8) & 255).to_i32(), (bg & 255).to_i32())
     let (ir, ig, ib) = (((ink >> 16) & 255).to_i32(), ((ink >> 8) & 255).to_i32(), (ink & 255).to_i32())
     let last: u32 = 0

@@ -11,7 +11,7 @@ pub const LINES: str = "M14.8 22.6L26 24.4M14.6 28.2L26 30M18.6 33.8L26 35.2"
 pub const SPARK: str = "M43.6 19.4C44.4 24.9 46 26.5 51.4 27.3C46 28.1 44.4 29.7 43.6 35.2C42.8 29.7 41.2 28.1 35.8 27.3C41.2 26.5 42.8 24.9 43.6 19.4Z"
 
 /// The colour of the tile from its top, 0, to its foot, 1.
-pub fn glow(t: f64) -> u32 { if t < 0.45 { vein.blend(0xFFFF6A55, 0xFFEE1C36, t / 0.45) } else { vein.blend(0xFFEE1C36, 0xFFA00022, (t - 0.45) / 0.55) } }
+pub fn glow(s: atrium.skin.Skin, t: f64) -> u32 { if t < 0.45 { vein.blend(s.flesh[0], s.flesh[1], t / 0.45) } else { vein.blend(s.flesh[1], s.flesh[2], (t - 0.45) / 0.55) } }
 
 /// How far the heart is squeezed at a moment of its beat, 0 at rest.
 pub fn squeeze(ms: f64, bpm: f64) -> f32 {
@@ -30,14 +30,14 @@ pub fn heart(mut u: atrium.ui.Ui, x: f32, y: f32, h: f32, beat: f32) {
         if n > 1 { let t = i.to_f32() / n.to_f32(); u.l.clip_to(x - 1.0, y + h * t, h + 2.0, h / n.to_f32() + 0.02) }
         let from = u.l.mark()
         u.l.path.svg(TILE, k, x, y)
-        u.l.shape(from, glow(if n > 1 { (i.to_f64() + 0.5) / n.to_f64() } else { 0.42 }))
+        u.l.shape(from, glow(u.s, if n > 1 { (i.to_f64() + 0.5) / n.to_f64() } else { 0.42 }))
         if n > 1 { u.l.pop_clip() }
     }
     let z = k * (0.98 + beat * 0.09)
     let (ox, oy) = (x + 32.0 * (k - z), y + 33.0 * (k - z))
     for p in [PAGE_A, PAGE_B] { let from = u.l.mark(); u.l.path.svg(p, z, ox, oy); u.l.shape(from, 0xFFFFFFFF) }
     if h < 28.0 { return }
-    let ink = glow(0.45)
+    let ink = glow(u.s, 0.45)
     let a = u.l.mark()
     u.l.path.svg(LINES, z, ox, oy)
     u.l.stroke(a, z * 2.5, 0.0, ink)
@@ -106,7 +106,8 @@ priv fn tone(s: atrium.skin.Skin, c: f32, a: f32) -> u32 {
 
 // ── The frame around the page ───────────────────────────────────────────────────────────────
 
-pub fn bar_h(u: atrium.ui.Ui) -> f32 { if u.touch { 46.0 } else { 38.0 } }
+/// On a phone the bar at the top is there only when it has something to show.
+pub fn bar_h(u: atrium.ui.Ui) -> f32 { if u.bare { 0.0 } else if u.touch { 46.0 } else { 38.0 } }
 pub fn status_h(u: atrium.ui.Ui) -> f32 { if u.touch { 34.0 } else { 26.0 } }
 pub fn rib_w(u: atrium.ui.Ui) -> f32 { if u.touch { 54.0 } else { 46.0 } }
 pub fn row_h(u: atrium.ui.Ui) -> f32 { if u.touch { 44.0 } else { 28.0 } }
@@ -114,9 +115,12 @@ pub fn row_h(u: atrium.ui.Ui) -> f32 { if u.touch { 44.0 } else { 28.0 } }
 /// Everything in the title bar but the heart, which moves.
 pub fn title_bar(a: atrium.app.App, mut u: atrium.ui.Ui, active: bool) {
     let h = bar_h(u)
+    if h <= 0.0 { return }
     u.l.rect(0.0, 0.0, u.w, h, u.s.side)
     let _ = u.zone(0.0, 0.0, u.w, h, .Caption)
-    win_buttons(a, mut u, h)
+    if !a.droid { win_buttons(a, mut u, h) }
+    // What the buttons of the window take up on the right.
+    let end: f32 = if a.droid { 10.0 } else { 150.0 }
     if a.stage is .Ready {
         let name = if a.focus { u.say("Release the tourniquet") } else { a.name.clone() }
         let w = std.f32.min(u.measure(vein.SOFT_BOLD, 13.5, name), 200.0)
@@ -125,11 +129,11 @@ pub fn title_bar(a: atrium.app.App, mut u: atrium.ui.Ui, active: bool) {
         if hot { u.l.round(4.0, 4.0, w + 50.0, h - 8.0, 6.0, u.lit(false, true)) }
         let _ = u.word(vein.SOFT_BOLD, 13.5, name, 44.0, h / 2.0, 200.0, if active { u.s.ink } else { u.s.soft })
         if !a.focus {
-            let room = u.w - 150.0 - (w + 70.0)
+            let room = u.w - end - (w + 70.0)
             let sw = std.f32.min(340.0, room - 20.0)
             if sw > 110.0 {
                 let sx = std.f32.max((u.w - sw) / 2.0, w + 74.0)
-                if sx + sw > u.w - 150.0 { sx = u.w - 150.0 - sw }
+                if sx + sw > u.w - end { sx = u.w - end - sw }
                 let hh = u.tap(sx, 6.0, sw, h - 12.0, .Finder)
                 u.tip("Vein finder: jump to a cell")
                 u.l.round(sx, 6.0, sw, h - 12.0, (h - 12.0) / 2.0, if hh { u.s.lift } else { u.s.bg })
@@ -863,6 +867,12 @@ pub fn touch_bar(a: atrium.app.App, mut u: atrium.ui.Ui, y: f32, h: f32) {
     let write = atrium.app.tab_of(a) is .Some(t) && !(t.mode is .Read) && atrium.app.ext_of(atrium.app.here(a)) == "md"
     let b = h - 4.0
     let x: f32 = 6.0
+    // While someone writes on a phone, the whole bar belongs to the tools for that.
+    if write && a.board && a.narrow {
+        u.button("down", "Hide the keyboard", u.w - b - 6.0, y + 2.0, b, false, .Do("keyboard"))
+        tools(mut u, x, y, h, u.w - b - 14.0 - x)
+        return
+    }
     for r in [("tree", "Files", atrium.app.Msg.Left("tree")), ("finder", "Find a cell", atrium.app.Msg.Finder), ("cell-plus", "New cell", atrium.app.Msg.Do("new")), ("reflex", "Commands", atrium.app.Msg.Reflex)] { u.button(r.0, r.1, x, y + 2.0, b, false, r.2.clone()); x += b }
     if atrium.app.pref(a, "ai") == "on" { let talk = atrium.app.tab_of(a) is .Some(t) && t.at is .Chat(_); u.button("cyborg", "Chat with cyborgs", x, y + 2.0, b, talk, .Do("chat")); x += b }
     let right = u.w - b - 6.0
@@ -872,15 +882,20 @@ pub fn touch_bar(a: atrium.app.App, mut u: atrium.ui.Ui, y: f32, h: f32) {
         let w = right - b - x - 8.0
         if w < 60.0 { return }
         u.l.rect(x + 3.0, y + 12.0, 1.0, h - 24.0, u.s.line)
-        // The strip slides sideways: it is a scroll area lying down.
-        let at = strip_at(mut u, x + 6.0, y + 2.0, w, b, TOUCH.len().to_f32() * b)
-        for i in 0..TOUCH.len() {
-            let t = TOUCH[i]
-            let k = std.text.find(t.0, ":") ?? t.0.len()
-            u.button(t.1, t.2, x + 6.0 + i.to_f32() * b - at, y + 2.0, b, false, .Edit { cmd: t.0[0..k].clone(), arg: if k < t.0.len() { t.0[k + 1..t.0.len()].clone() } else { "" } })
-        }
-        u.l.pop_clip()
+        tools(mut u, x + 6.0, y, h, w)
     }
+}
+
+/// The tools for writing, `w` wide. The strip slides sideways: it is a scroll area lying down.
+priv fn tools(mut u: atrium.ui.Ui, x: f32, y: f32, h: f32, w: f32) {
+    let b = h - 4.0
+    let at = strip_at(mut u, x, y + 2.0, w, b, TOUCH.len().to_f32() * b)
+    for i in 0..TOUCH.len() {
+        let t = TOUCH[i]
+        let k = std.text.find(t.0, ":") ?? t.0.len()
+        u.button(t.1, t.2, x + i.to_f32() * b - at, y + 2.0, b, false, .Edit { cmd: t.0[0..k].clone(), arg: if k < t.0.len() { t.0[k + 1..t.0.len()].clone() } else { "" } })
+    }
+    u.l.pop_clip()
 }
 
 priv fn strip_at(mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, h: f32, all: f32) -> f32 {

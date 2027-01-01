@@ -1,5 +1,5 @@
 /// The first prosthetic: handwritten notes. After the Obsidian plugin "Handwritten Notes" 1.4.0 by
-/// FBarrCa (MIT): a pen that opens a PDF in the app people write in, one more page at its end, and
+/// FBarrca (MIT): a pen that opens a PDF in the app people write in, one more page at its end, and
 /// new PDFs made from templates and placed in a note.
 namespace atrium.app
 

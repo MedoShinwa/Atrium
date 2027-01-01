@@ -5,7 +5,20 @@ namespace atrium.app
 pub fn is_plain(a: App) -> bool { pref(a, "names") == "plain" }
 
 /// A text in the names that are in force.
-pub fn say(a: App, s: str) -> str { if is_plain(a) { plainly(s) } else { s.clone() } }
+pub fn say(a: App, s: str) -> str { let t = if is_plain(a) { plainly(s) } else { s.clone() }; if a.droid { handy(t) } else { t } }
+
+/// The same on a phone or a tablet, where some things are called and done differently.
+pub fn handy(s: str) -> str { for p in HANDY { if p.0 == s { return p.1.clone() } }; s.clone() }
+
+priv const HANDY: [(str, str); 7] = [
+    ("Show in Explorer", "Show in Files"),
+    ("Show this file in Windows Explorer", "Show this file in Files"),
+    ("Only cells, PDFs and slides can be printed from here. Use Show in Explorer for this file.", "Only cells, PDFs and slides can be printed from here. Use Open in default app for this file."),
+    ("Only notes, PDFs and slides can be printed from here. Use Show in Explorer for this file.", "Only notes, PDFs and slides can be printed from here. Use Open in default app for this file."),
+    ("My network is needed when the model runs on another computer. Windows may ask once whether Atrium may accept connections: allow private networks.", "My network is needed when the model runs on another device. The server answers for as long as Atrium is on the screen."),
+    ("Drop files, not folders. To open a folder as a corpus, press Ctrl + O.", "Choose files, not folders."),
+    ("Drop files, not folders. To open a folder as a vault, press Ctrl + O.", "Choose files, not folders."),
+]
 
 /// "3 cells", or "3 notes".
 pub fn cells(a: App, n: u64) -> str { if is_plain(a) { atrium.txt.plural(n, "note", "notes") } else { atrium.txt.plural(n, "cell", "cells") } }
@@ -22,13 +35,18 @@ priv const STARTS: [(str, str); 1] = [
     ("Change the keys for ", "Change the hotkey for "),
 ]
 
-priv const PLAIN: [(str, str); 210] = [
+priv const PLAIN: [(str, str); 215] = [
+    ("Open a corpus first, then share it again.", "Open a vault first, then share it again."),
+    ("Rosewater", "Pink white"),
+    ("Black rose", "Pink black"),
+    ("Pink and white", "White page, pink ink"),
+    ("Pink and black", "Black page, pink ink"),
     ("Cyborgs", "AI"),
     ("With them a model can search and read this corpus while it answers. Without them it only knows what you attach.", "With them a model can search and read this vault while it answers. Without them it only knows what you attach."),
     ("A file of this corpus…", "A file of this vault…"),
     ("Make a cell of the whole talk", "Make a note of the whole talk"),
     ("Chat with cyborgs", "Chat with AI"),
-    ("Ask any cyborg for a PDF. Atrium makes it on this computer, puts it in a vessel and links it in the cell you name.", "Ask any model for a PDF. Atrium makes it on this computer, puts it in a folder and links it in the note you name."),
+    ("Ask any cyborg for a PDF. Atrium makes it on this device, puts it in a vessel and links it in the cell you name.", "Ask any model for a PDF. Atrium makes it on this device, puts it in a folder and links it in the note you name."),
     ("Settings of the cyborgs", "AI settings"),
     ("They can look through your cells and PDFs, read the pages you name, and file what they make.", "It can look through your notes and PDFs, read the pages you name, and file what it makes."),
     ("An MCP server for llama.cpp and others, so that a model on any of your computers can use this corpus.", "An MCP server for llama.cpp and others, so that a model on any of your computers can use this vault."),

@@ -84,7 +84,7 @@ fn every(s: str) -> str {
 fn reach(mut b: atrium.body.Body, mut j: Job, u: atrium.http.Url, kind: str, most: u64) {
     j.got = []
     let now = b.app.now
-    j.fetch = b.wire.fetch(now, "GET", u, [("Accept", kind.clone()), ("User-Agent", "Atrium/${atrium.app.VERSION} (a personal notes app for Windows)")], [], most)
+    j.fetch = b.wire.fetch(now, "GET", u, [("Accept", kind.clone()), ("User-Agent", "Atrium/${atrium.app.VERSION} (a personal notes app)")], [], most)
 }
 
 /// Why a picture may not be fetched from there, or nothing. Only the open web is, never what

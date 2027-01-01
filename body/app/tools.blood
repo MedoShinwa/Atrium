@@ -312,7 +312,7 @@ pub fn begin(mut d: atrium.disk.Disk, mut b: atrium.body.Body, n: u64, tool: str
             if b.app.ix.dirs.contains(p) { say(mut j, "$p is already there."); return j }
             atrium.disk.mkdirs("${d.root}/$p")
             atrium.disk.look(mut d, mut b)
-            if b.app.ix.dirs.contains(p) { say(mut j, "Made the folder $p.") } else { refuse(mut j, "Windows didn't let Atrium make $p.") }
+            if b.app.ix.dirs.contains(p) { say(mut j, "Made the folder $p.") } else { refuse(mut j, "Atrium couldn't make $p.") }
         },
         "create_note" => {
             let p = atrium.app.clean_path(tidy(arg(j, "path")))
@@ -708,8 +708,8 @@ pub fn heard(mut d: atrium.disk.Disk, mut b: atrium.body.Body, mut j: Job, n: at
 fn lost(mut b: atrium.body.Body, mut j: Job, why: str) {
     // A PDF is made without the picture that didn't come.
     if j.tool == "make_pdf" { let n = j.names[0].clone(); placed(mut j, n, .None); return }
-    if j.tool != "save_pdf" { refuse(mut j, "$why ${if j.tool.starts_with("fetch") { "Try another picture." } else { "Is this computer on the web?" }}"); return }
-    if j.links.len() > 0 { next_link(mut b, mut j) } else { refuse(mut j, "$why Is the link right, and can this computer reach it?") }
+    if j.tool != "save_pdf" { refuse(mut j, "$why ${if j.tool.starts_with("fetch") { "Try another picture." } else { "Is this device on the web?" }}"); return }
+    if j.links.len() > 0 { next_link(mut b, mut j) } else { refuse(mut j, "$why Is the link right, and can this device reach it?") }
 }
 
 /// Ending of the file, by what is in it.

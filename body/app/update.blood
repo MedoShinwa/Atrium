@@ -5,6 +5,7 @@ pub fn set_pref(mut a: App, k: str, v: str) {
     a.prefs.insert(k.clone(), v.clone())
     if k == "sort" { a.rows_rev = 0 }
     if k == "keys" { push_keys(mut a) }
+    if k == "names" { a.tour_set = a.now }
     fx(mut a, "prefs", [map_json(a.prefs)])
     fx(mut a, "look", [])
 }
@@ -68,6 +69,7 @@ pub fn on(mut a: App, move m: Msg, val: str) {
         .OpenOut(p) => { a.menu = .None; save(mut a, p); fx(mut a, "outside", [p.clone()]) },
         .ShowInTree(p) => { a.menu = .None; a.left = true; a.left_tab = "tree"; if a.narrow { a.right = false }; unfold(mut a, p); remember(mut a) },
         .Pulse(p) => { a.menu = .None; pulse(mut a, p) },
+        .Share(p) => { a.menu = .None; save_all(mut a); fx(mut a, "share", [p.clone()]) },
         .Reveal(p) => { a.menu = .None; fx(mut a, "show", [p.clone()]) },
         .CopyLink(p) => {
             a.menu = .None
@@ -193,6 +195,10 @@ pub fn on(mut a: App, move m: Msg, val: str) {
             }
         },
         .Tourniquet => run(mut a, "tourniquet"),
+        .Tour(n) => tour(mut a, n),
+        .TourEnd => tour_end(mut a),
+        .TourPoke => fx(mut a, "poke", []),
+        .Turn(k) => { a.prefs.insert("turn", k.clone()); fx(mut a, "prefs", [map_json(a.prefs)]); fx(mut a, "turn", []) },
         .Url(u) => { a.menu = .None; fx(mut a, "url", [u.clone()]) },
         .DripGone(id) => a.drips.retain { d => d.id != id },
         .DripAct(id) => {
@@ -234,11 +240,29 @@ priv fn do_it(mut a: App, id: str, val: str) {
 
 priv fn keep_tabs(mut v: Vec<Tab>, id: u64) { v.retain { t => t.id == id || t.pinned } }
 
+/// Shows card `n` of the greeting.
+pub fn tour(mut a: App, n: u64) {
+    let was = if a.modal is .Some(.Tour(q)) { q } else { n }
+    a.menu = .None
+    a.pal = .None
+    a.modal = .Some(.Tour(std.num.min(n, atrium.view.CARDS - 1)))
+    a.tour_dir = if n > was { 1.0 } else if n < was { -1.0 } else { 0.0 }
+    a.tour_t = -1.0
+    a.tour_hit = (-100000.0, 0.0, 0.0)
+}
+
+/// The greeting is over, and doesn't come by itself again.
+priv fn tour_end(mut a: App) {
+    a.modal = .None
+    if pref(a, "toured") != atrium.view.TOURED { set_pref(mut a, "toured", atrium.view.TOURED) }
+}
+
 /// Escape and taps outside: the topmost thing closes first.
 pub fn dismiss(mut a: App) {
     if a.menu is .Some(_) { a.menu = .None; return }
     if a.pal is .Some(_) { a.pal = .None; fx(mut a, "focus", ["editor"]); return }
     if !a.binding.is_empty() { a.binding = ""; return }
+    if a.modal is .Some(.Tour(_)) { tour_end(mut a); return }
     if a.modal is .Some(_) { a.modal = .None; return }
     if !a.renaming.is_empty() { a.renaming = ""; return }
     if a.narrow && (a.left || a.right) { a.left = false; a.right = false; return }
@@ -357,6 +381,7 @@ priv fn file_menu(mut a: App, p: str, at: str) {
     v.push(bar(it("Copy path…", "clip", .CopyPath(p.clone()))))
     v.push(it("Show in the tree", "show", .ShowInTree(p.clone())))
     v.push(bar(it("Open in default app", "out", .OpenOut(p.clone()))))
+    if a.droid { v.push(it("Share", "send", .Share(p.clone()))) }
     v.push(it("Show in Explorer", "reveal", .Reveal(p.clone())))
     v.push(red(bar(it("Delete", "trash", .Delete(p.clone())))))
     menu(mut a, at, atrium.txt.base(p), move v)
@@ -399,6 +424,7 @@ priv fn tab_menu(mut a: App, g: u64, i: u64, at: str) {
         v.push(bar(it("Copy path…", "clip", .CopyPath(p.clone()))))
         v.push(it("Show in the tree", "show", .ShowInTree(p.clone())))
         v.push(bar(it("Open in default app", "out", .OpenOut(p.clone()))))
+        if a.droid { v.push(it("Share", "send", .Share(p.clone()))) }
         v.push(it("Show in Explorer", "reveal", .Reveal(p.clone())))
     } else {
         v.push(bar(it("Split to the right", "split", .SplitCopy { g, i, side: RIGHT })))

@@ -39,7 +39,9 @@ pub struct Slot { key: str, val: str, hint: str, input: atrium.app.Msg, enter: a
 /// The one single-line field that has the caret.
 pub struct Input { key: str, text: str, a: u64, b: u64, first: str, shift: f32, slot: Slot }
 
-pub struct Scroll { key: str, at: f32, v: f32, goal: f32, page: f32, all: f32, x: f32, y: f32, w: f32, h: f32, seen: u64, layer: u8 = 0, mark: u64 = 0 }
+/// `at` is where an area is, `v` how fast a flick still carries it. A wheel sets a `goal`; the way
+/// there is a spring without a bounce that keeps its speed `gv` when the next notch comes.
+pub struct Scroll { key: str, at: f32, v: f32, goal: f32, gv: f32 = 0.0, fine: bool = false, page: f32, all: f32, x: f32, y: f32, w: f32, h: f32, seen: u64, layer: u8 = 0, mark: u64 = 0 }
 
 /// A rendered page on screen, for its links.
 pub struct Live { act: atrium.doc.Act, path: str, tab: u64 }
@@ -81,6 +83,12 @@ pub struct Ui {
     hung: Vec<(f32, f32, f32, f32, str)>
     /// Everyday names instead of the names of the body.
     plain: bool
+    /// On a phone or a tablet with Android.
+    droid: bool = false
+    /// The same, and nothing is open yet.
+    bare: bool = false
+    /// When a finger last pulled something along: pictures then come as fast as the screen shows them.
+    led: f64 = 0.0
     /// 0 for the page, higher for what lies over it: the wheel only reaches the topmost.
     layer: u8 = 0
 }
@@ -148,7 +156,7 @@ pub fn Ui.tip(mut u: Ui, t: str) { let s = u.say(t); u.tip_as(s) }
 /// A hint that is somebody's own text: a name, an address.
 pub fn Ui.tip_as(mut u: Ui, t: str) { let n = u.zones.len(); if n > 0 { u.zones[n - 1].tip = t.clone() } }
 /// A text of the app in the names that are in force.
-pub fn Ui.say(u: Ui, t: str) -> str { if u.plain { atrium.app.plainly(t) } else { t.clone() } }
+pub fn Ui.say(u: Ui, t: str) -> str { let s = if u.plain { atrium.app.plainly(t) } else { t.clone() }; if u.droid { atrium.app.handy(s) } else { s } }
 pub fn Ui.carry(mut u: Ui, path: str) { let n = u.zones.len(); if n > 0 { u.zones[n - 1].drag = path.clone() } }
 pub fn Ui.takes(mut u: Ui, dir: str) { let n = u.zones.len(); if n > 0 { u.zones[n - 1].drop = .Some(dir.clone()) } }
 
@@ -188,6 +196,12 @@ pub fn Ui.para_in(mut u: Ui, face: u8, size: f32, s: str, x: f32, y: f32, w: f32
     let t = vein.lay(mut u.f, s, [vein.Span.text(0, s.len(), vein.Sty.new(face, size, c))], vein.How { align, lead: 1.45, ..vein.How.new(w) })
     u.l.text(t, x, y)
     t.h
+}
+
+/// How high a wrapped paragraph would be.
+pub fn Ui.l_height(mut u: Ui, face: u8, size: f32, s: str, w: f32) -> f32 {
+    if s.is_empty() { return 0.0 }
+    vein.lay(mut u.f, s, [vein.Span.text(0, s.len(), vein.Sty.new(face, size, 0xFF000000))], vein.How { lead: 1.45, ..vein.How.new(w) }).h
 }
 
 /// Text with some byte ranges in another colour, on at most `lines` lines.
@@ -434,8 +448,12 @@ pub fn Ui.open(mut u: Ui, key: str, x: f32, y: f32, w: f32, h: f32) -> f32 {
     let most = std.f32.max(u.scrolls[i].all - h, 0.0)
     if u.scrolls[i].at > most { u.scrolls[i].at = most }
     u.l.clip_to(x, y, w, h)
-    u.scrolls[i].at
+    u.whole(u.scrolls[i].at)
 }
+
+/// The nearest place that is a whole number of pixels. Every line then moves by the same step from
+/// one picture to the next, and letters keep their shape on the way.
+pub fn Ui.whole(u: Ui, at: f32) -> f32 { std.f32.floor(at * u.k + 0.5) / u.k }
 
 pub fn Ui.close(mut u: Ui, key: str, all: f32) {
     u.l.pop_clip()
@@ -489,13 +507,26 @@ pub fn Ui.scroll_by(mut u: Ui, i: u64, d: f32) -> bool {
     went
 }
 
-/// A turn of the wheel: `d` further than wherever the page was already going.
-pub fn Ui.wheel(mut u: Ui, i: u64, d: f32) {
+/// A turn of the wheel: `d` further than wherever the page was already going. `fine` is for the
+/// small steps of a touchpad: the page is right behind the fingers then.
+pub fn Ui.wheel(mut u: Ui, i: u64, d: f32, fine: bool) {
     let most = std.f32.max(u.scrolls[i].all - u.scrolls[i].page, 0.0)
-    let from = if u.scrolls[i].goal >= 0.0 { u.scrolls[i].goal } else { u.scrolls[i].at }
-    u.scrolls[i].goal = vein.within32(from + d, 0.0, most)
+    let going = u.scrolls[i].goal >= 0.0
+    let from = if going { u.scrolls[i].goal } else { u.scrolls[i].at }
+    // A flick that still runs hands its speed over.
+    if !going { u.scrolls[i].gv = u.scrolls[i].v }
+    let to = vein.within32(from + d, 0.0, most)
+    u.scrolls[i].goal = to
+    u.scrolls[i].fine = fine
     u.scrolls[i].v = 0.0
+    // Too fast for a place this near, or going the other way: it would shoot past.
+    let far = to - u.scrolls[i].at
+    let cap = std.f32.abs(far) * haste(fine)
+    u.scrolls[i].gv = if far > 0.0 { std.f32.min(u.scrolls[i].gv, cap) } else { std.f32.max(u.scrolls[i].gv, -cap) }
 }
+
+/// How eager the spring is, for each second.
+priv fn haste(fine: bool) -> f32 { if fine { 75.0 } else { 21.0 } }
 
 /// The innermost scroll area on screen under a point.
 pub fn Ui.scroll_at(u: Ui, x: f32, y: f32) -> Option<u64> {
@@ -517,10 +548,15 @@ pub fn Ui.coast(mut u: Ui, dt: f32) -> bool {
     for i in 0..u.scrolls.len() {
         let goal = u.scrolls[i].goal
         if goal >= 0.0 {
-            // The wheel sets a place to go; the page closes most of the distance every frame.
-            let d = goal - u.scrolls[i].at
-            let step = d * (1.0 - std.f32.exp(-dt * 22.0))
-            if std.f32.abs(d) < 0.8 || !u.scroll_by(i, step) { let _ = u.scroll_by(i, d); u.scrolls[i].goal = -1.0 } else { more = true }
+            // A critically damped spring, solved for any length of time: whatever the rate of the
+            // screen, the page takes the same way in the same time.
+            let w = haste(u.scrolls[i].fine)
+            let x = u.scrolls[i].at - goal
+            let c = u.scrolls[i].gv + w * x
+            let e = std.f32.exp(-w * dt)
+            let x1 = (x + c * dt) * e
+            let v1 = (u.scrolls[i].gv - w * c * dt) * e
+            if std.f32.abs(x1) < 0.4 && std.f32.abs(v1) < 24.0 { let _ = u.scroll_by(i, -x); u.scrolls[i].goal = -1.0; u.scrolls[i].gv = 0.0 } else { u.scrolls[i].at = std.f32.max(goal + x1, 0.0); u.scrolls[i].gv = v1; more = true }
             continue
         }
         let v = u.scrolls[i].v

@@ -1,0 +1,301 @@
+/// What happens when the theme changes: the new look doesn't just appear, it pours, grows or beats
+/// its way over the old one. Each way is one map that says when the front reaches a spot. The front
+/// only ever moves on, so a turn costs no more than the spots it passes.
+namespace atrium.veil
+
+/// Name for the settings, what it is called, and what it looks like.
+pub const KINDS: [(str, str, str); 12] = [
+    ("each", "Each its own", "Every theme arrives in its own way"), ("flood", "Pour", "It runs down the window in long drops"), ("splash", "Splash", "A drop bursts where you pressed"),
+    ("beat", "Heartbeat", "A heart beats twice and fills the room"), ("cells", "Cells", "Bubbles grow until they touch"), ("trace", "Heart line", "A pulse runs across and opens the page"),
+    ("petals", "Petals", "Petals fall and cover everything"), ("bloom", "Bloom", "A flower opens where you pressed"), ("blinds", "Blinds", "Slats turn, one after the other"),
+    ("fade", "Fade", "One look melts into the other"), ("any", "Surprise me", "A different one each time"), ("none", "None", "The theme simply changes"),
+]
+
+/// The way that belongs to a theme.
+pub fn own(theme: str) -> str {
+    match theme { "chalk" => "cells", "arterial" => "beat", "venous" => "trace", "plasma" => "splash", "clot" => "blinds", "hemoglobin" => "cells", "rose" => "petals", "noir" => "bloom", _ => "flood" }
+}
+
+/// Which one plays now. `seed` is any number that differs from time to time.
+pub fn pick(want: str, theme: str, seed: u64) -> str {
+    if want == "any" { return KINDS[1 + (seed / 7) % 9].0.clone() }
+    for k in KINDS { if k.0 == want && want != "each" { return want.clone() } }
+    own(theme)
+}
+
+/// How long it takes, in milliseconds.
+pub fn span(kind: str) -> f64 { match kind { "none" => 0.0, "fade" => 420.0, "beat" => 1300.0, "petals" => 1350.0, "flood" => 1200.0, "trace" => 1150.0, "cells" => 1050.0, "splash" | "bloom" => 1100.0, _ => 950.0 } }
+
+/// One change under way: `old` is what is on screen and turns into the new look bit by bit. `map`
+/// has the moment of the front, 0 to 1, for every `g`th pixel each way.
+pub struct Veil { kind: str, old: vein.Surface, new: vein.Surface, map: Vec<f32>, g: u64, mw: u64, mh: u64, t0: f64, last: f32, rim: f32, show: bool, ramp: Vec<u32>, faded: bool }
+
+/// `x, y` is where it starts, in pixels; `k` pixels are one unit. With `show` both looks are the
+/// same, and what passes over them is made wider so that there is something to see.
+pub fn Veil.new(kind: str, move old: vein.Surface, move new: vein.Surface, x: f32, y: f32, k: f32, seed: u64, s: atrium.skin.Skin, show: bool) -> Veil {
+    let g: u64 = std.num.max((4.0 * k).to_u64(), 4)
+    let mw = old.w / g + 2
+    let mh = old.h / g + 2
+    let v = Veil { kind: kind.clone(), old, new, map: [], g, mw, mh, t0: -1.0, last: -1.0, rim: 0.0, show, ramp: [], faded: kind == "fade" }
+    if !v.faded { v.chart(x, y, k, seed) }
+    v.rim = match kind { "flood" => 0.15, "splash" => 0.10, "beat" => 0.12, "cells" => 0.10, "trace" => 0.035, "petals" => 0.05, "bloom" => 0.12, _ => 0.16 }
+    if show { v.rim = std.f32.max(v.rim * 2.2, 0.16) }
+    for i in 0..256u64 {
+        let q = i.to_f64() / 255.0
+        // Bright where it is thin, deep behind, and clear where the new look is there.
+        let c = if kind == "blinds" { vein.blend(s.art, s.bg, 0.25 + q * 0.5) } else if kind == "trace" { vein.blend(0xFFFFFFFF, s.flesh[0], q * 1.4) } else if q < 0.10 { vein.blend(0xFFFFFFFF, s.flesh[0], 0.55 + q * 4.0) } else if q < 0.5 { vein.blend(s.flesh[0], s.flesh[1], (q - 0.10) / 0.4) } else { vein.blend(s.flesh[1], s.flesh[2], (q - 0.5) / 0.4) }
+        let a = if q < 0.62 { 255.0 } else { 255.0 * (1.0 - (q - 0.62) / 0.38) }
+        v.ramp.push((c & 0xFFFFFF) | (a.to_u32() << 24))
+    }
+    v
+}
+
+/// A number between 0 and 1 that belongs to `i`.
+@overflow(wrap)
+priv fn dice(seed: u64, i: u64) -> f32 { let z = (seed + i * 0x9E3779B97F4A7C15) * 0xBF58476D1CE4E5B9; z = (z ^ (z >> 27)) * 0x94D049BB133111EB; ((z ^ (z >> 31)) % 100000).to_f32() / 100000.0 }
+
+priv fn far(dx: f32, dy: f32) -> f32 { std.f32.sqrt(dx * dx + dy * dy) }
+
+/// The line of a pulse at `x`, one beat for each unit: a small wave, the spike, a round wave.
+priv fn pulse(x: f32) -> f32 {
+    let p = std.f32.fract(x)
+    hump(p, 0.18, 0.030) * 0.16 - hump(p, 0.335, 0.010) * 0.22 + hump(p, 0.375, 0.012) * 1.0 - hump(p, 0.415, 0.012) * 0.38 + hump(p, 0.62, 0.050) * 0.30
+}
+priv fn hump(p: f32, at: f32, w: f32) -> f32 { let d = (p - at) / w; std.f32.exp(-d * d * 0.5) }
+
+/// Fills the map.
+fn Veil.chart(mut v: Veil, x: f32, y: f32, k: f32, seed: u64) {
+    let (w, h, g) = (v.old.w.to_f32(), v.old.h.to_f32(), v.g.to_f32())
+    let m: Vec<f32> = Vec.with_capacity(v.mw * v.mh)
+    let tau: f32 = 6.2831853
+    match v.kind {
+        "flood" => {
+            let n = std.num.max((w / (78.0 * k)).to_u64(), 5)
+            let drops: Vec<(f32, f32, f32)> = [((i.to_f32() + 0.15 + 0.7 * dice(seed, i * 3)) * w / n.to_f32(), (11.0 + 17.0 * dice(seed, i * 3 + 1)) * k, (30.0 + 230.0 * dice(seed, i * 3 + 2)) * k) for i in 0..n]
+            let off: Vec<f32> = []
+            for i in 0..v.mw {
+                let px = i.to_f32() * g
+                let o = (std.f32.sin(px / (61.0 * k) + (seed % 7).to_f32()) * 9.0 + std.f32.sin(px / (23.0 * k)) * 4.0) * k
+                for d in drops { let e = (px - d.0) / d.1; if std.f32.abs(e) < 4.0 { o += d.2 * std.f32.exp(-e * e * e * e * 0.9 - e * e * 0.35) } }
+                off.push(o)
+            }
+            for j in 0..v.mh { for i in 0..v.mw { m.push(j.to_f32() * g - off[i]) } }
+        },
+        "splash" => {
+            let big = far(w, h)
+            let spots: Vec<(f32, f32, f32)> = []
+            for i in 0..34u64 { let (a, d) = (dice(seed, i * 2) * tau, (0.10 + 0.62 * dice(seed, i * 2 + 1)) * big); spots.push((x + std.f32.cos(a) * d, y + std.f32.sin(a) * d, d * (0.50 + 0.22 * dice(seed, i + 900)))) }
+            for j in 0..v.mh { for i in 0..v.mw {
+                let (px, py) = (i.to_f32() * g, j.to_f32() * g)
+                let (dx, dy) = (px - x, py - y)
+                let a = std.f32.atan2(dy, dx)
+                let t = far(dx, dy) / (1.0 + 0.085 * std.f32.sin(a * 5.0 + 1.3) + 0.06 * std.f32.sin(a * 11.0) + 0.035 * std.f32.sin(a * 19.0 + 0.6))
+                for s in spots { let q = s.2 + far(px - s.0, py - s.1) * 2.6; if q < t { t = q } }
+                m.push(t)
+            } }
+        },
+        "bloom" => {
+            for j in 0..v.mh { for i in 0..v.mw {
+                let (dx, dy) = (i.to_f32() * g - x, j.to_f32() * g - y)
+                let d = far(dx, dy)
+                let a = std.f32.atan2(dy, dx)
+                // Two rings of petals, the inner one turned by half a petal.
+                let p = std.f32.abs(std.f32.sin(a * 2.5 + d * 0.0011 / k))
+                let q = std.f32.abs(std.f32.cos(a * 2.5 + d * 0.0011 / k))
+                m.push(d / std.f32.max(0.50 + 0.50 * std.f32.sqrt(p), (0.50 + 0.50 * std.f32.sqrt(q)) * 0.86))
+            } }
+        },
+        "beat" => {
+            let (cx, cy) = (w / 2.0, h * 0.42)
+            for j in 0..v.mh { for i in 0..v.mw {
+                let (dx, dy) = (i.to_f32() * g - cx, j.to_f32() * g - cy)
+                let d = far(dx, dy)
+                let (s, c) = if d < 0.5 { (0.0f32, 1.0f32) } else { (-dy / d, dx / d) }
+                // Once it is large, a circle fills the notch, which would take for ever by itself.
+                m.push(std.f32.min(d / std.f32.max(2.0 - 2.0 * s + s * std.f32.sqrt(std.f32.abs(c)) / (s + 1.4), 0.25), (d + 0.42 * h) / 1.35))
+            } }
+        },
+        "cells" => {
+            let side = 150.0 * k
+            let (nx, ny) = ((w / side).to_u64() + 1, (h / side).to_u64() + 1)
+            let big = far(w, h)
+            let c: Vec<(f32, f32, f32)> = []
+            for j in 0..ny { for i in 0..nx {
+                let q = j * nx + i
+                let (px, py) = ((i.to_f32() + 0.1 + 0.8 * dice(seed, q * 3)) * w / nx.to_f32(), (j.to_f32() + 0.1 + 0.8 * dice(seed, q * 3 + 1)) * h / ny.to_f32())
+                c.push((px, py, far(px - x, py - y) / big * 260.0 * k + dice(seed, q * 3 + 2) * 130.0 * k))
+            } }
+            for j in 0..v.mh { for i in 0..v.mw {
+                let (px, py) = (i.to_f32() * g, j.to_f32() * g)
+                let t: f32 = 1.0e9
+                for q in c { let (dx, dy) = (px - q.0, py - q.1); if std.f32.abs(dy) + q.2 < t { let d = q.2 + far(dx, dy); if d < t { t = d } } }
+                m.push(t)
+            } }
+        },
+        "trace" => {
+            let (mid, tall, beat) = (h * 0.52, std.f32.min(h * 0.30, 210.0 * k), std.f32.min(430.0 * k, w * 0.7))
+            let n = (w / (2.0 * k)).to_u64() + 2
+            let line: Vec<f32> = [mid - pulse(i.to_f32() * 2.0 * k / beat) * tall for i in 0..n]
+            for j in 0..v.mh { for i in 0..v.mw {
+                let (px, py) = (i.to_f32() * g, j.to_f32() * g)
+                let at = vein.within32(px / (2.0 * k), 0.0, (n - 1).to_f32()).to_u64()
+                let d = std.f32.abs(py - line[at])
+                if d > 3.0 * k && std.f32.abs(py - mid) < tall * 1.1 {
+                    for q in std.num.max(at, 3) - 3..std.num.min(at + 4, n) { d = std.f32.min(d, far(q.to_f32() * 2.0 * k - px, line[q] - py)) }
+                    // Where it is steep, a stretch of the line lies between two of its points.
+                    let (lo, hi) = (line[at], line[at])
+                    for q in std.num.max(at, 1) - 1..std.num.min(at + 2, n) { lo = std.f32.min(lo, line[q]); hi = std.f32.max(hi, line[q]) }
+                    if py > lo && py < hi { d = 0.0 }
+                }
+                // The line runs ahead, and the page opens behind it.
+                m.push(px / w * 0.55 + (if d < 3.5 * k { 0.0 } else { 0.07 + std.f32.abs(py - mid) / h * 0.75 }))
+            } }
+        },
+        "petals" => {
+            for j in 0..v.mh { for i in 0..v.mw { m.push(0.42 + j.to_f32() * g / h * 0.62 + 0.02 * std.f32.sin(i.to_f32() * g / (40.0 * k))) } }
+            let n = std.num.min((w * h / (4200.0 * k * k)).to_u64() + 30, 900)
+            for i in 0..n {
+                let size = (38.0 + 46.0 * dice(seed, i * 5)) * k
+                let (px, py) = (dice(seed, i * 5 + 1) * w, dice(seed, i * 5 + 2) * h)
+                let when = py / h * 0.62 + dice(seed, i * 5 + 3) * 0.36
+                let turn = dice(seed, i * 5 + 4) * tau
+                let (c, s) = (std.f32.cos(turn), std.f32.sin(turn))
+                let (a0, a1) = (vein.within32((px - size) / g, 0.0, v.mw.to_f32()).to_u64(), vein.within32((px + size) / g + 1.0, 0.0, v.mw.to_f32()).to_u64())
+                let (b0, b1) = (vein.within32((py - size) / g, 0.0, v.mh.to_f32()).to_u64(), vein.within32((py + size) / g + 1.0, 0.0, v.mh.to_f32()).to_u64())
+                for j in b0..b1 { for q in a0..a1 {
+                    let (dx, dy) = ((q.to_f32() * g - px) / size, (j.to_f32() * g - py) / size)
+                    // Narrow at the foot, wide and notched at the tip.
+                    let (ax, ay) = (dx * c + dy * s, dy * c - dx * s)
+                    let wide = 0.50 * std.f32.sqrt(vein.within32(ax * 0.5 + 0.55, 0.0, 1.0)) + 0.06
+                    let e = far(ax * 1.05, ay / wide * 0.8) + (if ax > 0.55 { (ax - 0.55) * (1.0 - std.f32.min(std.f32.abs(ay) * 5.0, 1.0)) * 1.6 } else { 0.0 })
+                    if e < 0.93 { let t = when + e * e * 0.10; let at = j * v.mw + q; if t < m[at] { m[at] = t } }
+                } }
+            }
+        },
+        _ => {
+            // Slats that end where the map has a line, or their edges would be smeared.
+            let n = vein.within32(w / (120.0 * k), 4.0, 14.0)
+            let each = std.f32.max(std.f32.floor(v.mw.to_f32() / n), 2.0)
+            for _ in 0..v.mh { for i in 0..v.mw { let q = std.f32.floor(i.to_f32() / each); m.push(q / n * 0.55 + (i.to_f32() - q * each) / each * 0.45) } }
+        },
+    }
+    // From whatever unit it had to 0 to 1.
+    let (lo, hi): (f32, f32) = (1.0e9, -1.0e9)
+    for j in 0..v.mh - 1 { for i in 0..v.mw - 1 { let q = m[j * v.mw + i]; lo = std.f32.min(lo, q); hi = std.f32.max(hi, q) } }
+    let z = 1.0 / std.f32.max(hi - lo, 0.0001)
+    for i in 0..m.len() { m[i] = (m[i] - lo) * z }
+    v.map = m
+}
+
+/// Where the front is after a part `t` of the time.
+priv fn pace(kind: str, t: f32) -> f32 {
+    match kind {
+        // Twice it swells and holds, then it lets go.
+        "beat" => if t < 0.20 { let q = 1.0 - t / 0.20; 0.10 * (1.0 - q * q * q) } else if t < 0.30 { 0.10 + (t - 0.20) * 0.08 } else if t < 0.50 { let q = 1.0 - (t - 0.30) / 0.20; 0.108 + 0.15 * (1.0 - q * q * q) } else if t < 0.58 { 0.258 + (t - 0.50) * 0.08 } else { let q = (t - 0.58) / 0.42; 0.2644 + 0.7356 * q * q * (1.8 - 0.8 * q) },
+        "flood" => t * (0.45 + 0.55 * t),
+        "splash" | "bloom" => t * (1.6 - 0.6 * t),
+        "petals" | "trace" => t,
+        _ => t * t * (3.0 - 2.0 * t) * 0.6 + t * 0.4,
+    }
+}
+
+/// Goes on to `now`. `dirt` is where the new look was painted again since the last time. False when
+/// it is over; `old` is the new look then.
+pub fn Veil.step(mut v: Veil, now: f64, dirt: [vein.Box]) -> bool {
+    if v.t0 < 0.0 { v.t0 = now }
+    let p = ((now - v.t0) / span(v.kind)).to_f32()
+    if p >= 1.0 { return false }
+    if v.faded { v.melt(p); return true }
+    let t = pace(v.kind, p) * (1.0 + v.rim) - v.rim
+    v.pass(t, dirt)
+    v.last = t
+    true
+}
+
+/// One look melts into the other, by the part of what is left that makes the whole way even.
+@overflow(wrap)
+fn Veil.melt(mut v: Veil, p: f32) {
+    let a = if v.show { std.f32.sin(p * 3.14159) * 0.55 } else { let was = std.f32.max(v.last, 0.0); (p - was) / std.f32.max(1.0 - was, 0.001) }
+    let q = (vein.within32(a, 0.0, 1.0) * 256.0).to_u32()
+    let n = v.old.px.len()
+    let c = v.ramp[120] | 0xFF000000
+    if v.show { for i in 0..n { v.old.px[i] = vein.mix(v.new.px[i], c, q) } } else { for i in 0..n { v.old.px[i] = vein.mix(v.old.px[i], v.new.px[i], q) } }
+    v.last = p
+}
+
+/// Everything the front has passed since the last time.
+fn Veil.pass(mut v: Veil, t: f32, dirt: [vein.Box]) {
+    let (w, h, g, was) = (v.old.w, v.old.h, v.g, v.last)
+    let edge = t + v.rim
+    let per = 255.0 / v.rim
+    for j in 0..v.mh - 1 {
+        let y0 = j * g
+        if y0 >= h { break }
+        let y1 = std.num.min(y0 + g, h)
+        for i in 0..v.mw - 1 {
+            let x0 = i * g
+            if x0 >= w { break }
+            let at = j * v.mw + i
+            let (a, b, c, d) = (v.map[at], v.map[at + 1], v.map[at + v.mw], v.map[at + v.mw + 1])
+            let lo = std.f32.min(std.f32.min(a, b), std.f32.min(c, d))
+            if lo >= edge { continue }
+            let x1 = std.num.min(x0 + g, w)
+            let hi = std.f32.max(std.f32.max(a, b), std.f32.max(c, d))
+            if hi <= t {
+                // Done already, unless the look itself has changed there.
+                if hi <= was {
+                    let hit = false
+                    for r in dirt { if r.x < x1.to_i64() && r.x + r.w > x0.to_i64() && r.y < y1.to_i64() && r.y + r.h > y0.to_i64() { hit = true } }
+                    if !hit { continue }
+                }
+                for y in y0..y1 { let r = y * w; for x in x0..x1 { v.old.px[r + x] = v.new.px[r + x] } }
+                continue
+            }
+            // One pixel's worth of the front's way, to soften its edge.
+            let soft = std.f32.max((std.f32.abs(b - a) + std.f32.abs(c - a)) / g.to_f32(), 0.00001)
+            for y in y0..y1 {
+                let r = y * w
+                let fy = (y - y0).to_f32() / g.to_f32()
+                let (l, q) = (a + (c - a) * fy, b + (d - b) * fy)
+                let more = (q - l) / g.to_f32()
+                let m = l
+                for x in x0..x1 {
+                    if m < edge {
+                        if m <= t { v.old.px[r + x] = v.new.px[r + x] } else {
+                            let e = v.ramp[std.num.min(((edge - m) * per).to_u64(), 255)]
+                            let c1 = vein.mix(v.new.px[r + x], e, (e >> 24) + (e >> 31))
+                            let cover = (edge - m) / soft
+                            v.old.px[r + x] = if cover < 1.0 { vein.mix(v.old.px[r + x], c1, (cover * 256.0).to_u32()) } else { c1 }
+                        }
+                    }
+                    m += more
+                }
+            }
+        }
+    }
+}
+
+/// Every way ends with the new look, everywhere, and none leaves a spot out before that.
+test "each change arrives" {
+    let s = atrium.skin.named("rose", 0.0)
+    for k in KINDS {
+        let kind = pick(k.0, "noir", 40)
+        if kind == "none" { continue }
+        for size in [(640u64, 400u64), (97u64, 611u64), (33u64, 20u64)] {
+            let (a, b) = (vein.Surface.new(size.0, size.1), vein.Surface.new(size.0, size.1))
+            for i in 0..a.px.len() { a.px[i] = 0xFF102030; b.px[i] = 0xFFE0D0C0 }
+            let v = Veil.new(kind, move a, move b, 300.0, 100.0, 1.0, 77, s, false)
+            assert v.step(1000.0, [])
+            let last: u64 = 0
+            for i in 1..60u64 {
+                if !v.step(1000.0 + span(kind) * i.to_f64() / 60.0, []) { break }
+                let n: u64 = 0
+                for p in v.old.px { if p == 0xFFE0D0C0 { n += 1 } }
+                assert n >= last
+                last = n
+            }
+            if kind != "fade" { assert last * 10 >= v.old.px.len() * 8 }
+            assert !v.step(1000.0 + span(kind) + 1.0, [])
+        }
+    }
+}

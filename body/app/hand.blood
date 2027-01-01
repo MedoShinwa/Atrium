@@ -120,7 +120,7 @@ priv fn moved(mut b: Body, x: f32, y: f32) needs { std.sys.Fs } {
     // A finger that rested, and got the menu, but then moves on wanted to carry this after all.
     if q.doing is .Held && far > 26.0 && !q.z.drag.is_empty() && !q.z.drag.starts_with("=") { b.app.menu = .None; q.doing = .Drag; b.u.drag = q.z.drag.clone(); b.u.dragging = true }
     match q.doing {
-        .Pan(i) => { let k = b.u.scrolls[i].key.starts_with("|"); let _ = b.u.scroll_by(i, if k { p.x - x } else { p.y - y }); if b.u.scrolls[i].key.starts_with("film:") { film_shift(mut b, i, p.x - x) }; b.dirty = true },
+        .Pan(i) => { let k = b.u.scrolls[i].key.starts_with("|"); let _ = b.u.scroll_by(i, if k { p.x - x } else { p.y - y }); if b.u.scrolls[i].key.starts_with("film:") { film_shift(mut b, i, p.x - x) }; b.dirty = true; b.u.led = b.app.now },
         .Field => { let at = b.u.field_hit(x); if b.u.input is .Some(n) { b.u.input = .Some(atrium.ui.Input { b: at, ..n.clone() }) }; b.dirty = true },
         .Slide => slide(mut b, q, x),
         .Grip(s) => { if s == 0 { b.u.lw = vein.within32(b.u.lw + x - p.x, 180.0, b.u.w * 0.5) } else { b.u.rw = vein.within32(b.u.rw - x + p.x, 200.0, b.u.w * 0.5) }; b.dirty = true },
@@ -640,7 +640,7 @@ priv fn wheel(mut b: Body, x: f32, y: f32, dx: f32, dy: f32, mods: u8) needs { s
         return
     }
     if b.u.scroll_at(x, y) is .Some(i) {
-        if b.u.scrolls[i].key.starts_with("|") { b.u.wheel(i, dy + dx) } else { b.u.wheel(i, dy) }
+        if b.u.scrolls[i].key.starts_with("|") { b.u.wheel(i, dy + dx, mods & FINE != 0) } else { b.u.wheel(i, dy, mods & FINE != 0) }
         b.dirty = true
     }
 }
@@ -795,6 +795,13 @@ pub fn key(mut b: Body, k: str, mods: u8) needs { std.sys.Fs } {
         return
     }
     if b.app.menu is .Some(m) { menu_key(mut b, k, m.items.len()); return }
+    if b.app.modal is .Some(.Tour(n)) && b.u.input is .None {
+        match k {
+            "Enter" | "ArrowRight" | "PageDown" => { send(mut b, if n + 1 < atrium.view.CARDS { .Tour(n + 1) } else { .TourEnd }, ""); return },
+            "ArrowLeft" | "PageUp" | "Backspace" => { if n > 0 { send(mut b, .Tour(n - 1), "") }; return },
+            _ => (),
+        }
+    }
     if b.app.pal is .Some(_) {
         match k {
             "ArrowUp" => { tell(mut b, "palkey", ["up"]); return },
@@ -873,12 +880,12 @@ priv fn page_keys(mut b: Body, k: str) {
     let .Some(i) = b.u.scrolls.find_index({ s => s.key == key }) else { return }
     let s = b.u.scrolls[i].clone()
     match k {
-        "ArrowDown" => b.u.wheel(i, 60.0),
-        "ArrowUp" => b.u.wheel(i, -60.0),
-        "PageDown" | " " => b.u.wheel(i, s.h - 60.0),
-        "PageUp" => b.u.wheel(i, 60.0 - s.h),
-        "Home" => b.u.wheel(i, -s.at - 1.0),
-        "End" => b.u.wheel(i, s.all),
+        "ArrowDown" => b.u.wheel(i, 60.0, false),
+        "ArrowUp" => b.u.wheel(i, -60.0, false),
+        "PageDown" | " " => b.u.wheel(i, s.h - 60.0, false),
+        "PageUp" => b.u.wheel(i, 60.0 - s.h, false),
+        "Home" => b.u.wheel(i, -s.at - 1.0, false),
+        "End" => b.u.wheel(i, s.all, false),
         _ => (),
     }
 }
@@ -1059,7 +1066,7 @@ priv fn own(mut b: Body, id: str, val: str) -> bool needs { std.sys.Fs } {
         "all-read" => { b.app.menu = .None; if ed_here(mut b) is .Some(i) { b.eds[i].a = b.eds[i].b }; pick_whole(mut b) },
         "keyboard" => b.asks.push(atrium.app.Fx { name: "keyboard", args: ["flip"] }),
         "prefs-out" => b.asks.push(atrium.app.Fx { name: "prefs-out", args: [] }),
-        "prefs-in" => b.asks.push(atrium.app.Fx { name: "prefs-in", args: [] }),
+        "prefs-in" | "licences" => b.asks.push(atrium.app.Fx { name: id.clone(), args: [] }),
         _ => return false,
     }
     true
@@ -1149,7 +1156,13 @@ pub fn pasted(mut b: Body, t0: str) needs { std.sys.Fs } {
     let t = t0.replace("\r\n", "\n").replace("\r", "\n")
     if t.is_empty() { return }
     b.dirty = true
-    if b.u.input is .Some(_) { put_field(mut b, t); return }
+    if b.u.input is .Some(q) {
+        // A key that was pasted is complete, so it is kept at once.
+        let key = q.key == "tour:key"
+        put_field(mut b, if key { t.trim().clone() } else { t })
+        if key { commit(mut b) }
+        return
+    }
     if b.card is .Some(e0) { let e = e0.clone(); e.insert(t, b.app.now); b.card = .Some(e); return }
     if chat_long(mut b, t) { return }
     let .Some(i) = ed_here(mut b) else { return }
@@ -1267,6 +1280,8 @@ priv fn one(mut b: Body, f: atrium.app.Fx) needs { std.sys.Fs } {
             }
         },
         "look" => restyle(mut b),
+        "turn" => { b.dirty = true; if moving(b) { let n = b.app.now.to_u64(); let k = atrium.veil.pick(atrium.app.pref(b.app, "turn"), b.worn, n); if k != "none" { b.turn = .Some((k, true)) } } },
+        "poke" => { b.app.tour_hit = (b.app.now, b.u.px, b.u.py); b.dirty = true },
         // In a cell that is read, the same bar looks through the page as it is shown.
         "find" => if reading(b) && ed_behind(mut b) is .Some(_) {
             let .Some(i) = ed_behind(mut b) else { return }
@@ -1322,6 +1337,8 @@ pub fn patience(b: Body) -> f64 {
     for w in b.g.want { t = std.f64.min(t, w.at + 90.0) }
     t = std.f64.min(t, film_due(b))
     if show_lacks(b) { t = b.app.now }
+    // Something is being made in the darkroom.
+    if b.dark.busy() { t = std.f64.min(t, b.app.now + 6.0) }
     t = std.f64.min(t, b.wire.due())
     for c in b.ai.chats { if c.busy is .Meeting { t = std.f64.min(t, b.app.now + 250.0) } }
     if t > 1.0e200 { -1.0 } else { std.f64.max(t - b.app.now, 0.0) }

@@ -2,19 +2,16 @@
 tags: [guide]
 aliases: [Home]
 ---
-Welcome. A **corpus** is a folder of plain Markdown files, and this one is on your disk right now. Change anything; nothing here is precious.
-
-> [!tip] The names, in plain words
-> A *cell* is a note, a *vessel* is a folder, a *stem cell* is a template and the *Spleen* is the bin. Every command shows both.
+Welcome. A **vault** is a folder of plain Markdown files, and this one is on your device right now. Change anything; nothing here is precious.
 
 ## Try this
 
-- [ ] Click this circle to tick it
-- [ ] Press **Ctrl + P** and type `heart` to jump to a cell
-- [ ] Press **Ctrl + K** and type `theme` to switch between light and dark
-- [ ] Press **Ctrl + G** to see how everything here is linked
-- [ ] Type two square brackets, `[[`, and pick a cell to link to it
-- [ ] Open [[Circulation.pdf]], pick a few words and stain them
+- [ ] Tap or click this circle to tick it
+- [ ] Press **Ctrl + P**, or the round button in the bar, and type `heart` to jump to a note
+- [ ] Press **Ctrl + K**, or the flash in the bar, and type `theme` to switch between light and dark
+- [ ] Open the map with **Ctrl + G** to see how everything here is linked
+- [ ] Type two square brackets, `[[`, and pick a note to link to it
+- [ ] Open [[Circulation.pdf]], pick a few words and highlight them
 
 ## Where to go
 
@@ -25,12 +22,16 @@ Welcome. A **corpus** is a folder of plain Markdown files, and this one is on yo
 | Find anything | [[Finding things]] |
 | Read and highlight PDFs | [[Reading PDFs]] |
 | Show and present PowerPoint slides | [[Slides]] |
-| Ask an AI about your notes and PDFs | [[Cyborgs]] |
-| Lay cards out on a canvas | [[Petri dish.canvas]] |
-| Use a tablet or touch screen | [[Touch]] |
+| Ask an AI about your notes and PDFs | [[AI]] |
+| Lay cards out on a canvas | [[Canvas.canvas]] |
+| Use a phone, a tablet or a touch screen | [[Touch]] |
+| Change how it looks and moves | [[Looks]] |
 | Bring your Obsidian vault | [[Coming from Obsidian]] |
 | Look up a shortcut | [[Keys]] |
 
-The cells in the *Physiology* vessel are a small set of real notes to play with. Start with [[Heart]], or with [[القلب]] if you prefer to read from right to left.
+The notes in the *Physiology* folder are a small set of real ones to play with. Start with [[Heart]], or with [[القلب]] if you prefer to read from right to left.
 
-When you are done here, press **Ctrl + O** and choose a folder of your own. Your notes stay in that folder, as files any program can read.
+When you are done here, open a folder of your own: **Ctrl + O**, or the heart at the top left. Your notes stay in that folder, as files any program can read.
+
+> [!tip] Other names
+> Atrium can also speak the language of the body: notes are then *cells*, folders *vessels*, the vault a *corpus* and the settings *Vitals*. Choose it in *Settings*, *Appearance*. This guide uses the everyday names.

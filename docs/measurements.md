@@ -24,7 +24,9 @@ On 25 December 2026, on one Linux machine (Ubuntu 24.04, two processor cores, no
 | Chrome | 1.6% | 1.6% | 1.9% |
 | Atrium, its heartbeat moving | 1.4% | 1.3% | 1.4% |
 
-The README and the film give the middle run for Obsidian and Chrome, and the highest one for Atrium.
+The README gives the middle run for Obsidian and Chrome, and the highest one for Atrium.
+
+**Version 1.2** was measured on 1 January 2027 on the same machine, three times in turn with version 1.1, with the same notes and a stand-in for the server that always gives the same answer. Both used 30 MB, 0.8 s of the processor so far, and 1.0 to 1.1% of a core at rest.
 
 **Processes:** Obsidian 6, Chrome 12, Atrium 1. **Installers** for Windows: Obsidian 1.16.2 has 250,394,528 bytes; Atrium's about 4 million.
 

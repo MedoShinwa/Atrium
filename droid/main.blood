@@ -1,0 +1,517 @@
+/// The app behind the glass of a phone or a tablet.
+namespace atrium.droid
+
+struct Seat {
+    o: atrium.run.World
+    /// Pixels to the unit, the size of the window, and what bars, camera and keyboard take of it:
+    /// left, top, right, bottom.
+    k: f32
+    w: u64
+    h: u64
+    in_: [u64; 4]
+    /// The window of the system, 0 while there is none, and what is on it, in the order of colours
+    /// it wants. The system shows two pictures in turn, so what one lacks is taken from here.
+    win: u64
+    front: Vec<u32>
+    /// The window needs all of it.
+    fresh: bool
+    fingers: atrium.body.Fingers
+    clicks: u64
+    click_at: f64
+    click_x: f32
+    click_y: f32
+    inbox: Vec<(f64, atrium.body.Ev)>
+    /// Letters: name, file, and where in it.
+    fonts: Vec<(str, str, u64, u64)>
+    /// Fonts of the system by name, once a presentation has asked for one.
+    guests: Vec<(str, str)>
+    out: Vec<u8>
+    /// The last change the keyboard told of, and what it was told about the text.
+    said: u32
+    knows: u64
+    owes: bool
+    look_at: f64
+    rest_at: f64
+    ran: bool
+    bars: u64
+    awake: bool
+    leaving: bool
+}
+
+// What Java tells. The numbers are the same in Core.java.
+const SIZE: u8 = 1
+const TOUCH: u8 = 2
+const MOUSE: u8 = 3
+const WHEEL: u8 = 4
+const KEY: u8 = 5
+const TEXT: u8 = 6
+const EDIT: u8 = 7
+const ACTIVE: u8 = 8
+const PASTE: u8 = 9
+const PICTURE: u8 = 10
+const FILE: u8 = 11
+const OPEN: u8 = 12
+const FOLDER: u8 = 13
+const HEARD: u8 = 14
+const SOUND: u8 = 15
+const SAY: u8 = 16
+const SECRET: u8 = 17
+const BACK: u8 = 18
+const SAVE: u8 = 19
+const FONT: u8 = 20
+const LOAD: u8 = 21
+const HOMES: u8 = 22
+const LOOK: u8 = 23
+const LOW: u8 = 24
+const GLYPH: u8 = 25
+const GIVEN: u8 = 26
+
+// What Java is told.
+const ASK: u8 = 1
+const WANT: u8 = 2
+const HELD: u8 = 3
+const BARS: u8 = 4
+const LEAVE: u8 = 5
+const DRAW: u8 = 6
+
+// ── The doors ───────────────────────────────────────────────────────────────────────────────
+
+/// Begins. What comes is the same as in a turn, after the folder for settings and the one for
+/// notes. Answers the number that all other calls need.
+@export("Java_app_atrium_Core_open")
+pub fn open(env: u64, _cls: u64, now: f64, data: u64) -> u64 {
+    provide { std.Unsafe } { provide { Env, Pane, std.sys.Host, std.sys.Threads.Live, atrium.disk.Plain } {
+        let p = Post { v: take(env, data), at: 0 }
+        let (base, docs, zone) = (p.text(), p.text(), p.int())
+        record(base)
+        let s = Seat {
+            o: atrium.run.World.new(), k: 2.0, w: 0, h: 0, in_: [0u64; 4], win: 0, front: [], fresh: true, fingers: atrium.body.Fingers.new(), clicks: 0, click_at: 0.0, click_x: 0.0, click_y: 0.0, inbox: [],
+            fonts: [], guests: [], out: [], said: 0, knows: 0, owes: true, look_at: 0.0, rest_at: 0.0, ran: false, bars: 0, awake: true, leaving: false,
+        }
+        s.o.b.app.now = now
+        s.o.b.app.touch = true
+        s.o.b.app.droid = true
+        atrium.disk.boot(mut s.o.d, mut s.o.b, base, docs, zone)
+        s.o.b.app.touch = true
+        hear(mut s, mut p, now)
+        for i in 0..3u8 { let (d, _) = letters(s, i); s.o.font(i, d) }
+        // Where one was last, if it can be reached.
+        if s.o.d.recents.len() > 0 {
+            let last = s.o.d.recents[0].0.clone()
+            if atrium.droid.reach(last) { atrium.disk.open(mut s.o.d, mut s.o.b, last) } else if last.starts_with("/storage/") { s.o.b.asks.push(atrium.app.Fx { name: "files", args: [last] }) }
+        }
+        std.hot.box_new<Seat>(move s)
+    } }
+}
+
+/// One turn at the time `now`: takes what happened, works, paints. Answers how long the app can rest
+/// in milliseconds, whether something is moving, and what there is to do.
+@export("Java_app_atrium_Core_turn")
+pub fn turn(env: u64, _cls: u64, seat: u64, now: f64, data: u64) -> u64 {
+    provide { std.Unsafe } { provide { Env, Pane, std.sys.Host, std.sys.Threads.Live, atrium.disk.Plain } {
+        let p = Post { v: take(env, data), at: 0 }
+        let o = std.hot.with_box_mut<Seat, Vec<u8>>(seat, { mut s => hear(mut s, mut p, now); live(mut s, now) })
+        give(env, o)
+    } }
+}
+
+/// The window has come (`surface`) or goes (0).
+@export("Java_app_atrium_Core_window")
+pub fn window(env: u64, _cls: u64, seat: u64, surface: u64) {
+    provide { std.Unsafe } { provide { Pane } {
+        let w = if surface != 0 { Pane.of(env, surface) } else { 0 }
+        // Red, green, blue and clearness, a byte for each.
+        if w != 0 { let _ = Pane.shape(w, 0, 0, 1) }
+        std.hot.with_box_mut<Seat, ()>(seat, { mut s => { if s.win != 0 { Pane.release(s.win) }; s.win = w; s.fresh = true } })
+    } }
+}
+
+/// One page for the printer: its pixels, and where the next one begins (below zero: it was the last).
+@export("Java_app_atrium_Core_sheet")
+pub fn sheet(env: u64, _cls: u64, seat: u64, data: u64) -> u64 {
+    provide { std.Unsafe } { provide { Env, std.sys.Host } {
+        let p = Post { v: take(env, data), at: 0 }
+        let (path, w, h, k, at) = (p.text(), p.word().to_u64(), p.word().to_u64(), p.part(), p.part())
+        let o = std.hot.with_box_mut<Seat, Vec<u8>>(seat, { mut s =>
+            let q = s.o.sheet(path, w, h, k, at)
+            // Letters that were never on screen may need a font first.
+            for _ in 0..4u8 { if s.o.b.u.f.need.len() > 0 { fetch(mut s); q = s.o.sheet(path, w, h, k, at) } }
+            let v: Vec<u8> = Vec.with_capacity(q.0.len() * 4 + 4)
+            v.push_u32_le(q.1.to_bits())
+            for c in q.0 { v.push_u32_le(swap(c)) }
+            v
+        })
+        give(env, o)
+    } }
+}
+
+/// The colours in the order the window wants them.
+@inline
+fn swap(c: u32) -> u32 { (c & 0xFF00FF00) | ((c >> 16) & 0xFF) | ((c & 0xFF) << 16) }
+
+/// Whether a folder is there and may be read.
+fn reach(p: str) -> bool needs { std.sys.Fs } { let _ = std.sys.Fs.list(p) catch { std.sys.IoError { .. } => return false }; true }
+
+/// If the app ever stops by itself, what went wrong is written to a file, and told the next time.
+fn record(base: str) needs { std.sys.Fs, Pane } {
+    std.sys.Fs.make_dir_all(base) catch { std.sys.IoError { .. } => () }
+    let now = "$base/running.txt"
+    let left = std.sys.Fs.read(now) ?? []
+    if left.len() > 0 { std.sys.Fs.write_atomic("$base/crash report.txt", std.bytes.of_str("Atrium ${atrium.app.VERSION}, Android\n${atrium.txt.lossy(left)}")) catch { std.sys.IoError { .. } => () } }
+    std.sys.Fs.write(now, []) catch { std.sys.IoError { .. } => return }
+    let fd = std.sys.Fs.open(now, .Append) catch { std.sys.IoError { .. } => return }
+    // It stays open for as long as the app runs.
+    let _ = Pane.turn(std.os.into_raw(move fd), 2)
+}
+
+// ── What happened ───────────────────────────────────────────────────────────────────────────
+
+fn hear(mut s: Seat, mut p: Post, now: f64) needs { std.sys.Fs, std.sys.Clock, atrium.disk.Walk } {
+    while p.more() {
+        let kind = p.byte()
+        match kind {
+            SIZE => {
+                let (w, h, k) = (p.word().to_u64(), p.word().to_u64(), p.part())
+                for i in 0..4u64 { s.in_[i] = p.word().to_u64() }
+                if w != s.w || h != s.h { s.front = []; s.fresh = true }
+                s.w = w
+                s.h = h
+                s.k = k
+                fit(mut s)
+            },
+            TOUCH => {
+                let (id, what, x0, y0, t) = (p.word().to_u64(), p.byte(), p.part(), p.part(), p.time())
+                let (x, y) = s.spot(x0, y0)
+                let kind: atrium.body.Touch = match what { 0 => .Down, 2 => .Up, 3 => .Lost, _ => .Move }
+                let n = if what == 0 && s.fingers.down.len() == 0 { s.count(x, y, t, 24.0) } else { 1 }
+                if s.fingers.tell(id, kind, x, y, n) is .Some(e) { atrium.body.line_up(mut s.inbox, t, e) }
+            },
+            MOUSE => {
+                let (what, btn, x0, y0, mods, t) = (p.byte(), p.byte(), p.part(), p.part(), p.byte(), p.time())
+                let (x, y) = s.spot(x0, y0)
+                let e: atrium.body.Ev = match what { 0 => .Move { x, y }, 1 => .Down { x, y, btn, clicks: s.count(x, y, t, 9.0), touch: false, mods }, 2 => .Up { x, y, mods }, 4 => .Cancel, _ => .Leave }
+                atrium.body.line_up(mut s.inbox, t, e)
+            },
+            WHEEL => { let (x0, y0, dx, dy, mods, t) = (p.part(), p.part(), p.part(), p.part(), p.byte(), p.time()); let (x, y) = s.spot(x0, y0); atrium.body.line_up(mut s.inbox, t, .Wheel { x, y, dx, dy, mods }) },
+            KEY => { let (name, mods) = (p.text(), p.byte()); atrium.body.line_up(mut s.inbox, now, .Key { name, mods }) },
+            TEXT => { let t = p.text(); atrium.body.line_up(mut s.inbox, now, .Text(t)) },
+            EDIT => {
+                let (from, to, put, a, z) = (p.int(), p.int(), p.text(), p.int(), p.int())
+                s.said = p.word()
+                s.owes = true
+                s.drain()
+                s.o.b.app.now = std.f64.max(s.o.b.app.now, now)
+                atrium.body.inked(mut s.o.b, from, to, put, a, z)
+            },
+            ACTIVE => { let on = p.byte() != 0; s.awake = on; atrium.body.line_up(mut s.inbox, now, .Active(on)); if on { s.look_at = now + 200.0; s.rest_at = 0.0 } else { s.rest_at = now + 600.0 } },
+            PASTE => { let t = p.text(); s.drain(); s.owes = true; atrium.body.hand(mut s.o.b, .Paste(t)) },
+            PICTURE => { let (name, d) = (p.text(), p.bytes()); if d.len() > 0 && !atrium.body.chat_takes(mut s.o.b, name, d) { atrium.disk.keep(mut s.o.d, mut s.o.b, name, d) } },
+            FILE => { let f = p.text(); s.drain(); atrium.disk.bring(mut s.o.d, mut s.o.b, f, -1.0, -1.0) },
+            OPEN => { let f = p.text(); enter(mut s, f) },
+            FOLDER => { let (f, how) = (p.text(), p.text()); if how == "sample" { atrium.disk.sample(mut s.o.d, mut s.o.b, f) } else { atrium.disk.open(mut s.o.d, mut s.o.b, f) } },
+            HEARD => { let h = heard(mut p); if h is .Some(q) { atrium.ai.heard(mut s.o.b, q); s.o.b.dirty = true } },
+            SOUND => { let (d, why) = (p.bytes(), p.text()); atrium.ai.sound(mut s.o.b, d, why) },
+            SAY => { let (t, bad) = (p.text(), p.byte()); atrium.body.tell(mut s.o.b, "say", [t, if bad != 0 { "bad" } else { "" }]) },
+            SECRET => { let (n, k) = (p.text(), p.text()); s.o.b.ai.keys.insert(n, k); s.o.b.dirty = true },
+            BACK => { s.drain(); if !atrium.body.back(mut s.o.b) { s.leaving = true } },
+            SAVE => save(mut s),
+            FONT => { let (n, f, at, len) = (p.text(), p.text(), p.long(), p.long()); s.fonts.push((n, f, at, len)) },
+            LOAD => { let t = p.text(); atrium.body.import(mut s.o.b, t) },
+            HOMES => { let n = p.word(); let v: Vec<str> = []; for _ in 0..n { v.push(p.text()) }; if s.o.b.wire.port != 0 && atrium.app.pref(s.o.b.app, "mcp_who") != "here" { s.o.b.wire.homes = v; s.o.b.dirty = true } },
+            LOOK => s.look_at = now,
+            LOW => { s.o.ease(); let _ = std.mem.trim_heap() },
+            GLYPH => borrow(mut s, mut p),
+            GIVEN => { let f = p.text(); s.drain(); atrium.disk.given(mut s.o.d, mut s.o.b, f) },
+            // Nothing that is known: what follows can't be read either.
+            _ => p.at = p.v.len(),
+        }
+    }
+}
+
+/// What waits happens before something that depends on it.
+fn Seat.drain(mut s: Seat) needs { std.sys.Fs } {
+    for q in std.mem.replace(mut s.inbox, Vec.new<(f64, atrium.body.Ev)>()) { s.o.b.app.now = std.f64.max(s.o.b.app.now, q.0); atrium.body.hand(mut s.o.b, q.1.clone()) }
+}
+
+/// A place on the glass in units of the app.
+fn Seat.spot(s: Seat, x: f32, y: f32) -> (f32, f32) { ((x - s.in_[0].to_f32()) / s.o.b.u.k, (y - s.in_[1].to_f32()) / s.o.b.u.k) }
+
+fn Seat.count(mut s: Seat, x: f32, y: f32, t: f64, near: f32) -> u64 {
+    let quick = t - s.click_at < 400.0 && std.f32.abs(x - s.click_x) + std.f32.abs(y - s.click_y) < near
+    s.clicks = if quick { s.clicks + 1 } else { 1 }
+    s.click_at = t
+    s.click_x = x
+    s.click_y = y
+    s.clicks
+}
+
+/// The room between the bars, and above the keyboard.
+fn Seat.room(s: Seat) -> (u64, u64) { (if s.w > s.in_[0] + s.in_[2] + 64 { s.w - s.in_[0] - s.in_[2] } else { std.num.max(s.w, 1) }, if s.h > s.in_[1] + s.in_[3] + 64 { s.h - s.in_[1] - s.in_[3] } else { std.num.max(s.h, 1) }) }
+
+fn fit(mut s: Seat) {
+    if s.w == 0 || s.h == 0 { return }
+    let (w, h) = s.room()
+    let was = s.o.h
+    // No bar of the system is as high as a keyboard.
+    let up = s.in_[3].to_f32() > 130.0 * s.k
+    if s.o.b.app.board != up { s.o.b.app.board = up; s.o.b.dirty = true }
+    s.o.resize(w, h, s.k)
+    // The keyboard came up: what is written must not be under it.
+    if h < was { atrium.body.show_caret(mut s.o.b) }
+}
+
+fn heard(mut p: Post) -> Option<atrium.wire.Heard> {
+    let kind = p.byte()
+    match kind {
+        0 => { let port = p.word().to_u64(); let n = p.word(); let homes: Vec<str> = []; for _ in 0..n { homes.push(p.text()) }; .Some(.Listening { port, homes }) },
+        1 => .Some(.Unheard(p.text())),
+        2 => { let id = p.long(); let peer = p.text(); .Some(.Came { id, peer }) },
+        3 => .Some(.Up(p.long())),
+        4 => { let id = p.long(); let data = p.bytes(); .Some(.Bytes { id, data }) },
+        5 => { let id = p.long(); let why = p.text(); .Some(.Gone { id, why }) },
+        _ => .None,
+    }
+}
+
+/// Opens a folder, or the vault a file belongs to and then the file.
+fn enter(mut s: Seat, p: str) needs { std.sys.Fs, std.sys.Clock, atrium.disk.Walk } {
+    let dir = (std.sys.Fs.stat(p) catch { std.sys.IoError { .. } => { atrium.disk.open(mut s.o.d, mut s.o.b, p); return } }).kind is .Dir
+    if dir { atrium.disk.open(mut s.o.d, mut s.o.b, p); return }
+    let here = s.o.d.root.clone()
+    if here.is_empty() || !p.starts_with("$here/") {
+        let root = atrium.txt.dir(p)
+        let up = root.clone()
+        for _ in 0..12u64 { if (std.sys.Fs.exists("$up/.obsidian") ?? false) || (std.sys.Fs.exists("$up/.atrium") ?? false) { root = up; break }; let q = atrium.txt.dir(up); if q.is_empty() || q == up { break }; up = q }
+        atrium.disk.open(mut s.o.d, mut s.o.b, root)
+        while atrium.disk.load(mut s.o.d, mut s.o.b, 1000) { () }
+        if s.o.d.root != atrium.disk.slashes(root) { return }
+    }
+    let root = s.o.d.root.clone()
+    atrium.body.tell(mut s.o.b, "opened", [p[std.num.min(root.len() + 1, p.len())..p.len()].clone()])
+}
+
+/// Everything typed is on disk before the app is out of sight: from then on it may end at any time.
+fn save(mut s: Seat) needs { std.sys.Fs, std.sys.Clock, atrium.disk.Walk } {
+    s.drain()
+    atrium.body.commit(mut s.o.b)
+    atrium.body.close_card(mut s.o.b)
+    atrium.body.tell(mut s.o.b, "flush", [])
+    atrium.disk.chores(mut s.o.d, mut s.o.b)
+}
+
+// ── Living ──────────────────────────────────────────────────────────────────────────────────
+
+fn live(mut s: Seat, t: f64) -> Vec<u8> needs { Pane, std.sys.Fs, std.sys.Clock, std.sys.Threads, atrium.disk.Walk } {
+    s.drain()
+    // Reading a big folder again waits for a pause in the typing.
+    if s.look_at > 0.0 && t >= s.look_at { if t - s.o.b.last_key < 900.0 && s.o.b.app.ix.files.len() > 1500 { s.look_at = t + 900.0 } else { s.look_at = 0.0; atrium.disk.look(mut s.o.d, mut s.o.b) } }
+    if s.rest_at > 0.0 && t >= s.rest_at { s.rest_at = 0.0; s.o.ease(); let _ = std.mem.trim_heap() }
+    let seen = s.win != 0 && s.w > 0
+    if !seen { atrium.body.tide(mut s.o.b, t); s.o.busy = atrium.ai.work(mut s.o.d, mut s.o.b); atrium.body.settle(mut s.o.b); atrium.disk.chores(mut s.o.d, mut s.o.b) } else {
+        fit(mut s)
+        s.o.step(t)
+        let e = Edge { l: 1000000, t: 1000000, r: -1, b: -1 }
+        lay(mut s, mut e)
+        if s.o.b.u.f.need.len() > 0 { fetch(mut s); s.o.glance(t); lay(mut s, mut e) }
+        show(mut s, e)
+    }
+    let o: Vec<u8> = Vec.new<u8>()
+    // The first nine bytes are filled in at the end.
+    for _ in 0..9u8 { o.push(0u8) }
+    let asks = std.mem.replace(mut s.o.b.asks, Vec.new<atrium.app.Fx>())
+    for f in asks {
+        o.push(ASK)
+        put_text(mut o, f.name)
+        let args: Vec<str> = f.args.clone()
+        if f.name == "prefs-out" { args = [atrium.body.export(s.o.b)] }
+        o.push(args.len().to_u8())
+        for a in args { put_text(mut o, a) }
+    }
+    for w in std.mem.replace(mut s.o.b.wire.wants, Vec.new<atrium.wire.Want>()) {
+        o.push(WANT)
+        match w {
+            .Listen { port, open } => { o.push(0u8); o.push_u32_le(port.to_u32()); o.push(if open { 1u8 } else { 0u8 }) },
+            .Deaf => o.push(1u8),
+            .Dial { id, host, port, tls } => { o.push(2u8); o.push_u64_le(id); put_text(mut o, host); o.push_u32_le(port.to_u32()); o.push(if tls { 1u8 } else { 0u8 }) },
+            .Send { id, bytes } => { o.push(3u8); o.push_u64_le(id); put_bytes(mut o, bytes) },
+            .Pour { id, path, size } => { o.push(4u8); o.push_u64_le(id); put_text(mut o, path); o.push_u64_le(size) },
+            .Shut(id) => { o.push(5u8); o.push_u64_le(id) },
+        }
+    }
+    // The keyboard gets a new copy of the text when it has changed, or when it has told of a change.
+    let k = atrium.body.held(mut s.o.b)
+    let sig = std.hash.wymix(std.hash.wyhash(std.bytes.of_str(k.text), k.kind.to_u64()), k.a * 1000003 + k.b + 17)
+    if s.owes || sig != s.knows {
+        s.owes = false
+        s.knows = sig
+        o.push(HELD)
+        o.push_u32_le(s.said)
+        o.push(k.kind)
+        put_text(mut o, k.text)
+        o.push_u32_le(atrium.body.units(k.text[0..k.a].clone()).to_u32())
+        o.push_u32_le(atrium.body.units(k.text[0..k.b].clone()).to_u32())
+    }
+    let bars: u64 = (if s.o.b.u.s.dark || s.o.b.show is .Some(_) { 1u64 } else { 2u64 })
+    if bars != s.bars { s.bars = bars; o.push(BARS); o.push(if bars == 1 { 1u8 } else { 0u8 }); o.push_u32_le(s.o.b.u.s.side) }
+    wanted(mut s, mut o)
+    if s.leaving { s.leaving = false; o.push(LEAVE) }
+    let (rest, moves) = pause(s, t, asks.len() > 0)
+    let r = rest.to_bits()
+    for i in 0..8u64 { o[i] = (r >> (i * 8) & 255).to_u8() }
+    o[8] = if moves { 1u8 } else { 0u8 }
+    o
+}
+
+/// How long nothing needs to be done, and whether something moves meanwhile.
+fn pause(s: Seat, t: f64, again: bool) -> (f64, bool) {
+    let seen = s.win != 0 && s.w > 0
+    if again || s.o.busy { return (0.0, seen && s.o.smooth) }
+    let w = atrium.body.patience(s.o.b)
+    if s.look_at > 0.0 { w = if w < 0.0 { s.look_at - t } else { std.f64.min(w, s.look_at - t) } }
+    if !seen {
+        // Out of sight only talks and saving go on.
+        w = if s.o.b.ai.chats.find_index({ c => !(c.busy is .No) }) is .Some(_) { 50.0 } else if w < 0.0 { w } else { std.f64.max(w, 500.0) }
+    } else if s.o.b.dirty { w = 0.0 }
+    for q in [s.o.ebb(t), if s.rest_at > 0.0 { std.f64.max(s.rest_at - t, 0.0) } else { -1.0 }] { if q >= 0.0 { w = if w < 0.0 { q } else { std.f64.min(w, q) } } }
+    (if w < 0.0 { 1.0e9 } else { std.f64.max(w, 0.0) }, seen && s.o.smooth)
+}
+
+// ── Painting ────────────────────────────────────────────────────────────────────────────────
+
+/// Puts what was painted into the copy of the window. The outermost row and column go on under the
+/// bars of the system, so that they have the colour of what they lie beside.
+fn lay(mut s: Seat, mut e: Edge) {
+    let n = s.w * s.h
+    if n == 0 { return }
+    if s.front.len() != n { s.front = Vec.filled(n, 0xFF000000u32); s.fresh = true; s.o.b.u.l.forget(); s.o.b.dirty = true }
+    if !s.o.painted { return }
+    for i in 0..s.o.n { let p = std.mem.replace(mut s.o.parts[i], vein.Surface.new(0, 0)); place(mut s, p, mut e); s.o.parts[i] = p }
+}
+
+fn place(mut s: Seat, p: vein.Surface, mut e: Edge) {
+    if p.w == 0 || p.h == 0 || p.x < 0 || p.y < 0 { return }
+    let (cw, ch) = s.room()
+    let (l, t) = (if cw < s.w { s.in_[0] } else { 0 }, if ch < s.h { s.in_[1] } else { 0 })
+    let (x0, y0) = (p.x.to_u64() + l, p.y.to_u64() + t)
+    if x0 + p.w > s.w || y0 + p.h > s.h { return }
+    for y in 0..p.h {
+        let (from, to) = (y * p.w, (y0 + y) * s.w + x0)
+        for x in 0..p.w { s.front[to + x] = swap(p.px[from + x]) }
+    }
+    let (a, b, c, d) = (x0, y0, x0 + p.w, y0 + p.h)
+    let black = s.o.b.show is .Some(_)
+    if a == l && l > 0 { for y in b..d { let q = if black { 0xFF000000 } else { s.front[y * s.w + l] }; for x in 0..l { s.front[y * s.w + x] = q } }; a = 0 }
+    if c == l + cw && c < s.w { for y in b..d { let q = if black { 0xFF000000 } else { s.front[y * s.w + c - 1] }; for x in c..s.w { s.front[y * s.w + x] = q } }; c = s.w }
+    if b == t && t > 0 { for y in 0..t { for x in a..c { s.front[y * s.w + x] = if black { 0xFF000000 } else { s.front[t * s.w + x] } } }; b = 0 }
+    if d == t + ch && d < s.h { for y in d..s.h { for x in a..c { s.front[y * s.w + x] = if black { 0xFF000000 } else { s.front[(d - 1) * s.w + x] } } }; d = s.h }
+    e.l = std.num.min(e.l, a.to_i32())
+    e.t = std.num.min(e.t, b.to_i32())
+    e.r = std.num.max(e.r, c.to_i32())
+    e.b = std.num.max(e.b, d.to_i32())
+}
+
+/// Brings the box `e` of the copy, or all of it, on the glass.
+fn show(mut s: Seat, e0: Edge) needs { Pane } {
+    if s.win == 0 || s.front.len() == 0 || (e0.r < 0 && !s.fresh) { return }
+    let all = Edge { l: 0, t: 0, r: s.w.to_i32(), b: s.h.to_i32() }
+    let e = if s.fresh { Edge { l: all.l, t: all.t, r: all.r, b: all.b } } else { Edge { l: e0.l, t: e0.t, r: e0.r, b: e0.b } }
+    let f = Frame { w: 0, h: 0, stride: 0, format: 0, bits: 0, more: [0u32; 6] }
+    if Pane.lock(s.win, mut f, mut e) != 0 { s.fresh = true; return }
+    // The system says which part it wants anew; that can be more than was asked for.
+    let (l, t, r, b) = (std.num.max(e.l, 0).to_u64(), std.num.max(e.t, 0).to_u64(), std.num.min(std.num.min(e.r, f.w).to_i64(), s.w.to_i64()), std.num.min(std.num.min(e.b, f.h).to_i64(), s.h.to_i64()))
+    if f.bits != 0 && r > l.to_i64() {
+        let n = r.to_u64() - l
+        let y = t
+        while y.to_i64() < b { let at = y * s.w + l; let _ = Pane.copy(f.bits + (y * f.stride.to_u64() + l) * 4, s.front.view_of()[at..at + n], n * 4); y += 1 }
+    }
+    // A window that has just been turned may still have its old size.
+    s.fresh = f.w.to_u64() != s.w || f.h.to_u64() != s.h
+    let _ = Pane.post(s.win)
+}
+
+// ── Fonts ───────────────────────────────────────────────────────────────────────────────────
+
+const NAMES: [str; 12] = ["soft-r", "soft-b", "soft-x", "soft-i", "soft-z", "book-r", "book-b", "book-i", "book-z", "mono-r", "mono-b", "math"]
+const PRINT: [str; 12] = ["sans-r", "sans-b", "sans-i", "sans-z", "serif-r", "serif-b", "serif-i", "serif-z", "type-r", "type-b", "type-i", "type-z"]
+const SYSTEM: [(u8, str); 12] = [
+    (12, "Roboto-Regular.ttf"), (12, "RobotoStatic-Regular.ttf"), (12, "Roboto.ttf"), (12, "DroidSans.ttf"), (13, "NotoSansSymbols-Regular-Subsetted.ttf"), (13, "NotoSansSymbols-Regular.ttf"), (13, "NotoSansSymbols-Regular-Subsetted2.ttf"),
+    (18, "NotoSansDevanagari-VF.ttf"), (18, "NotoSansDevanagari-Regular.ttf"), (19, "NotoSansThai-VF.ttf"), (19, "NotoSansThai-Regular.ttf"), (19, "NotoSansThaiUI-Regular.ttf"),
+]
+/// Fonts with the same widths as those Office uses, so that slides keep their lines.
+const STAND: [(str, str); 6] = [("calibri", "carlito"), ("calibri light", "carlito"), ("carlito", "carlito"), ("liberation sans", "sans"), ("liberation serif", "serif"), ("liberation mono", "type")]
+
+/// A font the app brings along, out of its own file.
+fn part(s: Seat, name: str) -> Vec<u8> needs { std.sys.Fs } {
+    for f in s.fonts {
+        if f.0 != name { continue }
+        let fd = std.sys.Fs.open(f.1, .Read) catch { std.sys.IoError { .. } => return [] }
+        let d: std.bytes.Bytes = std.bytes.Bytes.with_capacity(f.3)
+        while d.len() < f.3 { let c = std.sys.Fs.read_at(fd, f.2 + d.len(), f.3 - d.len(), mut d) ?? 0; if c == 0 { break } }
+        std.sys.Fs.close_quiet(move fd)
+        return d.view_of().to_vec()
+    }
+    []
+}
+
+/// The bytes of a font, and for one of the system also the file it is in.
+fn letters(s: Seat, slot: u8) -> (Vec<u8>, str) needs { std.sys.Fs } {
+    if slot < 12 { return (part(s, NAMES[slot.to_u64()]), "") }
+    if slot >= 20 && slot < 32 { return (part(s, PRINT[slot.to_u64() - 20]), "") }
+    if slot == 14 { return (part(s, "emoji"), "") }
+    for f in SYSTEM { if f.0 == slot { let p = "/system/fonts/${f.1}"; let v = std.sys.Fs.read(p) catch { std.sys.IoError { .. } => continue }; if v.len() > 0 && vein.Face.thin(v, p) is .Some(_) { return (v, p) } } }
+    ([], "")
+}
+
+/// Brings the fonts that were asked for. The large ones of the system stay in their files.
+fn fetch(mut s: Seat) needs { std.sys.Fs } {
+    for q in s.o.b.u.f.need.clone() {
+        if q.to_u64() >= vein.FACES { guest(mut s, q); continue }
+        let (d, p) = letters(s, q)
+        if d.len() == 0 && q >= 15 && q < 20 { s.o.b.u.f.lend(q); s.o.b.dirty = true; s.o.b.leaves.clear(); continue }
+        if !p.is_empty() && d.len() > 0 { s.o.font_thin(q, d, p) } else { s.o.font(q, d) }
+    }
+}
+
+/// A font that a document asks for by name.
+fn guest(mut s: Seat, slot: u8) needs { std.sys.Fs } {
+    let i = slot.to_u64() - vein.FACES
+    if i >= s.o.b.u.f.guests.len() { return }
+    let (name, style) = (s.o.b.u.f.guests[i].name.clone(), s.o.b.u.f.guests[i].style)
+    let end: str = match style { 1 => "b", 2 => "i", 3 => "z", _ => "r" }
+    for q in STAND { if q.0 == name { let d = part(s, "${q.1}-$end"); if d.len() > 0 { s.o.font(slot, d); return } } }
+    if s.guests.len() == 0 { for f in std.sys.Fs.list("/system/fonts") ?? [] { if f.name.ends_with(".ttf") { s.guests.push((std.text.lower(f.name[0..f.name.len() - 4]), "/system/fonts/${f.name}")) } } }
+    let bare = name.replace(" ", "")
+    let tails: Vec<(str, u8)> = match style { 1 => [("-bold", 0u8), ("-regular", 1), ("", 1)], 2 => [("-italic", 0u8), ("-regular", 2), ("", 2)], 3 => [("-bolditalic", 0u8), ("-bold", 2), ("-regular", 3), ("", 3)], _ => [("-regular", 0u8), ("", 0)] }
+    for t in tails { for g in s.guests { if g.0 == "$bare${t.0}" {
+        let d = std.sys.Fs.read(g.1) catch { std.sys.IoError { .. } => continue }
+        if vein.Face.thin(d, g.1) is .None { continue }
+        let p = g.1.clone()
+        s.o.b.u.f.guests[i].fake = t.1
+        s.o.font_thin(slot, d, p)
+        return
+    } } }
+    s.o.font(slot, [])
+}
+
+/// Letters whose fonts can't be read here are drawn by the system, one at a time, and lent to the
+/// app as outlines. Asks for those that are missing.
+fn wanted(mut s: Seat, mut o: Vec<u8>) {
+    let v = std.mem.replace(mut s.o.b.u.f.wish, Vec.new<(u8, u32)>())
+    if v.len() == 0 { return }
+    o.push(DRAW)
+    o.push_u32_le(v.len().to_u32())
+    for q in v { o.push(q.0); o.push_u32_le(q.1) }
+}
+
+/// Takes the outlines the system drew.
+fn borrow(mut s: Seat, mut p: Post) {
+    let n = p.word()
+    for _ in 0..n {
+        let (slot, c, wide) = (p.byte(), p.word(), p.part())
+        let m = p.word()
+        let v: Vec<Vec<(f32, f32)>> = []
+        for _ in 0..m { let q = p.word(); let line: Vec<(f32, f32)> = []; for _ in 0..q { let x = p.part(); let y = p.part(); line.push((x, y)) }; v.push(line) }
+        s.o.b.u.f.lent(slot, c, wide, v)
+    }
+    s.o.refont()
+}

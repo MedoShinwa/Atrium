@@ -29,6 +29,10 @@ pub struct Face {
     /// Lookup lists per feature, gathered once.
     subst: Vec<Feature>
     place: Vec<Feature>
+    /// A face without a font: the system draws its letters, one by one, and lends the outlines, in
+    /// ems with y upwards. The number of a glyph is that of its character.
+    lent: bool = false
+    drawn: Map<u64, (f32, Vec<Vec<(f32, f32)>>)> = Map.new()
 }
 
 pub struct Feature { tag: u32, script: u32, lookups: Vec<u64> }
@@ -118,7 +122,12 @@ priv fn features(d: [u8], t: u64) -> Vec<Feature> {
     out
 }
 
+pub fn Face.borrowed() -> Face {
+    Face { data: [], base: 0, upem: 1.0, ascent: 0.93, descent: -0.25, glyphs: 65536, metrics: 1, long_loca: false, loca: 0, glyf: 0, glyf_len: 0, hmtx: 0, cmap: 0, cmap_kind: 4, gsub: 0, gpos: 0, colr: 0, cpal: 0, subst: [], place: [], lent: true }
+}
+
 pub fn Face.gid(f: Face, c: u32) -> u64 {
+    if f.lent { return if c > 0x20 && c < 0x10000 { c.to_u64() } else { 0 } }
     let d: [u8] = f.data
     let t = f.cmap
     if f.cmap_kind == 12 {
@@ -152,6 +161,7 @@ pub fn Face.gid(f: Face, c: u32) -> u64 {
 }
 
 pub fn Face.advance(f: Face, g: u64) -> f32 {
+    if f.lent { return if f.drawn.get_view(g) is .Some(v) { v.0 } else { 1.0 } }
     let i = std.num.min(g, f.metrics - 1)
     u16_at(f.data, f.hmtx + 4 * i).to_f32()
 }
@@ -181,6 +191,11 @@ pub fn Face.outline_in(f: Face, g: u64, m: [f32; 6], mut out: Path) { glyph(f, g
 pub fn Face.find(f: Face, tag: [u8]) -> (u64, u64) { table(f.data, f.base, tag) }
 
 priv fn glyph(f: Face, g: u64, m: [f32; 6], depth: u64, mut out: Path) {
+    if f.lent {
+        let .Some(v) = f.drawn.get_view(g) else { return }
+        for line in v.1 { for p in line { out.point(m[0] * p.0 + m[2] * p.1 + m[4], m[1] * p.0 + m[3] * p.1 + m[5]) }; out.end(true) }
+        return
+    }
     let (a, b) = f.where_is(g)
     if b <= a || depth > 6 || b > f.glyf_len { return }
     if f.away > 0 { if f.bits.get_view(g) is .Some(v) { trace(f, v.view_of(), 0, m, depth, mut out) } } else { trace(f, f.data, f.glyf + a, m, depth, mut out) }

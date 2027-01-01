@@ -50,6 +50,8 @@ pub struct Film {
     aim_at: (f32, f32)
     /// Fingers hold the page: nothing slow is done until they let go.
     held: bool = false
+    /// Its pages need fonts only the window can fetch, so they are made there.
+    near: bool = false
     /// Whether it was last laid out for fingers.
     touch: bool = false
     stains: Vec<atrium.app.Stain>
@@ -75,6 +77,15 @@ pub fn Film.top(f: Film, p: u64) -> f32 {
     let y = GAP
     if f.book.len() > 0 { for i in 0..std.num.min(p, f.count()) { y += f.book[0].size(i).1.to_f32() * f.z + GAP } }
     y
+}
+
+/// Paints one band of a page, or the whole page when it is a small one for the strip.
+pub fn plate(mut k: lens.Book, mut t: vein.Fonts, page: u64, band: u64, kd: f64) -> vein.Surface needs { std.sys.Fs } {
+    let (w, h) = k.size(page)
+    let (dw, dh) = (std.f64.ceil(w * kd - 0.01).to_i64(), std.f64.ceil(h * kd - 0.01).to_i64())
+    let top = if band >= THUMB { 0 } else { band.to_i64() * BAND }
+    let tall = if band >= THUMB { dh } else { std.num.min(dh - top, BAND) }
+    k.render(mut t, page, kd, vein.Box.new(0, top, std.num.max(dw, 1), std.num.max(tall, 1)))
 }
 
 /// The widest page, in points.

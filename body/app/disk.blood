@@ -82,7 +82,7 @@ fn put(path: str, t: str) -> str needs { std.sys.Fs } {
 
 fn why(k: std.sys.IoKind) -> str {
     match k {
-        .Denied => "Windows won't let Atrium write there.",
+        .Denied => "The system won't let Atrium write there.",
         .NotFound => "The folder is gone.",
         _ => "The disk refused it.",
     }
@@ -327,7 +327,7 @@ fn chore(mut d: Disk, mut b: atrium.body.Body, f: atrium.app.Fx) needs { std.sys
     let y = f.args.get_cloned(1) ?? ""
     let root = d.root.clone()
     // Without an open folder there is no place for any of these; "/name" would be the top of the drive.
-    if root.is_empty() { match f.name { "write" | "mkdir" | "move" | "trash" | "revive" | "spleen" | "empty" | "copyfile" | "config" | "bank" | "bankread" | "film" | "outside" | "show" | "clipfile" | "hand-make" | "hand-page" => return, _ => () } }
+    if root.is_empty() { match f.name { "write" | "mkdir" | "move" | "trash" | "revive" | "spleen" | "empty" | "copyfile" | "config" | "bank" | "bankread" | "film" | "outside" | "share" | "show" | "clipfile" | "hand-make" | "hand-page" => return, _ => () } }
     match f.name {
         "write" => {
             bank(d, mut b, x)
@@ -448,6 +448,7 @@ fn chore(mut d: Disk, mut b: atrium.body.Body, f: atrium.app.Fx) needs { std.sys
             atrium.body.tell(mut b, "say", ["One more page at the end of ${atrium.txt.base(x)}.", ""])
         },
         "outside" => b.asks.push(atrium.app.Fx { name: "outside", args: ["$root/$x"] }),
+        "share" => b.asks.push(atrium.app.Fx { name: "share", args: ["$root/$x"] }),
         "show" => b.asks.push(atrium.app.Fx { name: "show", args: [if x.is_empty() { root } else { "$root/$x" }] }),
         _ => b.asks.push(f.clone()),
     }
@@ -469,18 +470,28 @@ pub fn sample(mut d: Disk, mut b: atrium.body.Body, path: str) needs { std.sys.F
 // ── Pictures ────────────────────────────────────────────────────────────────────────────────
 
 /// Loads the pictures the last frames asked for, one a call. True when it did something.
-pub fn picture(mut d: Disk, mut b: atrium.body.Body) -> bool needs { std.sys.Fs } {
+/// `now` is for paper: a page for the printer can't wait for the darkroom.
+pub fn picture(mut d: Disk, mut b: atrium.body.Body, now: bool) -> bool needs { std.sys.Fs } {
     // What scrolled away before its turn came is not wanted any more.
     let frame = b.u.frame
     b.g.want.retain { q => q.seen + 1 >= frame }
     let i = b.g.want.find_index { w => b.app.now - w.at >= 80.0 }
     let .Some(k) = i else { return false }
     let w = b.g.want[k].clone()
+    let sheet = w.src.starts_with("pdf:")
+    if !now && !sheet && !b.dark.free() { return false }
     b.g.want.retain { q => !(q.src == w.src && q.w == w.w && q.h == w.h) }
     b.dirty = true
-    if w.src.starts_with("pdf:") { sheet_of(d, mut b, w); return true }
+    if sheet { sheet_of(d, mut b, w); return true }
     let path = if w.src.starts_with("corpus://body/") { atrium.txt.unpercent(w.src[14..w.src.len()].clone()) } else { w.src.clone() }
-    let bytes = std.sys.Fs.read(if w.src.starts_with("talk:") { "${d.base}/chats/pics/${w.src[5..w.src.len()]}" } else { "${d.root}/$path" }) catch { std.sys.IoError { .. } => { b.g.bad.insert(w.src.clone(), true); return true } }
+    let full = if w.src.starts_with("talk:") { "${d.base}/chats/pics/${w.src[5..w.src.len()]}" } else { "${d.root}/$path" }
+    if !now {
+        let key = atrium.leaf.key_at(w.src, w.w, w.h)
+        b.g.sent.push(key.clone())
+        b.dark.asks.push(.Picture { key, src: w.src.clone(), path: full, w: w.w, h: w.h })
+        return b.dark.free()
+    }
+    let bytes = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => { b.g.bad.insert(w.src.clone(), true); return true } }
     let key = atrium.leaf.key_at(w.src, w.w, w.h)
     let frame2 = b.u.frame
     if bytes.len() > 6 && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' {
@@ -586,6 +597,19 @@ pub fn bring(mut d: Disk, mut b: atrium.body.Body, path0: str, x: f32, y: f32) n
     let _ = std.sys.Fs.copy_file(path, "${d.root}/$to") catch { std.sys.IoError { kind, .. } => { atrium.body.tell(mut b, "say", ["Couldn't copy ${atrium.txt.base(path)} here. ${why(kind)}", "bad"]); return } }
     look(mut d, mut b)
     link(mut b, to, x, y)
+}
+
+/// Takes in what another app handed over: it gets a place of its own in the corpus and is opened.
+pub fn given(mut d: Disk, mut b: atrium.body.Body, path0: str) needs { std.sys.Fs, Walk } {
+    let path = slashes(path0)
+    if !(b.app.stage is .Ready) { atrium.body.tell(mut b, "say", [atrium.app.say(b.app, "Open a corpus first, then share it again."), "bad"]); return }
+    let e = atrium.txt.ext(path)
+    let dir = if e == "md" || e == "canvas" { atrium.app.new_dir(b.app, "") } else { atrium.app.conf(b.app, "attach_dir") }
+    let to = atrium.index.free_path(b.app.ix, dir, atrium.txt.stem(path), if e.is_empty() { "" } else { ".$e" })
+    mkdirs("${d.root}/$dir")
+    let _ = std.sys.Fs.copy_file(path, "${d.root}/$to") catch { std.sys.IoError { kind, .. } => { atrium.body.tell(mut b, "say", ["Couldn't copy ${atrium.txt.base(path)} here. ${why(kind)}", "bad"]); return } }
+    look(mut d, mut b)
+    atrium.body.tell(mut b, "opened", [to])
 }
 
 /// Keeps bytes as a new attachment and links them at the caret.

@@ -99,11 +99,25 @@ pub fn Surface.round(mut s: Surface, clip: Box, x: f32, y: f32, w: f32, h: f32, 
             continue
         }
         let py = yy.to_f32() + 0.5
+        // From here to there every pixel is wholly inside: filled as a run, or passed over in a ring.
+        let (m0, m1): (i64, i64) = (0, 0)
+        let deep = r - ring - 1.0
+        let dy0 = std.f32.max(std.f32.abs(py - cy) - hy, 0.0)
+        if deep > dy0 {
+            let q = std.f32.sqrt(deep * deep - dy0 * dy0) + hx
+            m0 = std.num.max(std.f32.ceil(cx - q).to_i64(), k.x)
+            m1 = std.num.min(std.f32.floor(cx + q).to_i64(), k.x + k.w)
+        }
         let xx = k.x
         while xx < k.x + k.w {
+            if xx == m0 && m1 > m0 + 1 {
+                if ring <= 0.0 { span(mut s.px.slice_mut(row + (m0 - s.x).to_u64(), row + (m1 - s.x).to_u64()), c) }
+                xx = m1
+                continue
+            }
             if whole && xx == std.num.max(b.x + edge, k.x) && xx < b.x + b.w - edge {
                 let e = std.num.min(b.x + b.w - edge, k.x + k.w)
-                let inside = ring <= 0.0 || py < y + ring || py > y + h - ring
+                let inside = ring <= 0.0 || py < y + ring + 0.5 || py > y + h - ring - 0.5
                 if inside && (ring <= 0.0 || ring == std.f32.floor(ring)) { span(mut s.px.slice_mut(row + (xx - s.x).to_u64(), row + (e - s.x).to_u64()), c); xx = e; continue }
                 if !inside { xx = e; continue }
             }

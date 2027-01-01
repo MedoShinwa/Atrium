@@ -57,6 +57,7 @@ pub fn commands() -> Vec<Cmd> {
         cm("present", "Present these slides on the whole screen", "present", "F5", "F5"),
         cm("vitals", "Vitals: settings", "vitals", "Mod+,", "Mod+,"),
         cm("theme", "Switch between light and dark", "theme", "Mod+Shift+L", ""),
+        cm("tour", "Show the welcome cards", "heart", "", ""),
         cm("open", "Open another corpus (vault)", "body", "Mod+O", ""),
         cm("reveal", "Show this file in Windows Explorer", "reveal", "", ""),
         cm("copy-link", "Copy a link to this cell", "link", "", ""),
@@ -127,7 +128,7 @@ pub fn present(mut a: App, p: str) {
 
 pub fn run(mut a: App, id: str) {
     // Without a corpus there is nothing to write in, draw a map of or search.
-    if !(a.stage is .Ready) { match id { "open" | "vitals" | "theme" | "prefs-in" | "prefs-out" => (), _ => return } }
+    if !(a.stage is .Ready) { match id { "open" | "vitals" | "theme" | "prefs-in" | "prefs-out" | "licences" => (), _ => return } }
     let p = here(a)
     if id.starts_with("e:") {
         let rest = id[2..id.len()].clone()
@@ -187,8 +188,9 @@ pub fn run(mut a: App, id: str) {
         "fore" => on(mut a, .Fore, ""),
         "print" => { let e = ext_of(p); if e == "md" || atrium.md.paged(e) { fx(mut a, "print", [p]) } else { drip(mut a, say(a, "Only cells, PDFs and slides can be printed from here. Use Show in Explorer for this file."), false) } },
         "present" => present(mut a, p),
+        "tour" => tour(mut a, 0),
         "vitals" => { a.modal = .Some(.Vitals("look")) },
-        "theme" => { let t = if is_dark(a) { "chalk" } else { "oxblood" }; set_pref(mut a, "theme", t) },
+        "theme" => { let t = match pref(a, "theme") { "rose" => "noir", "noir" => "rose", _ => if is_dark(a) { "chalk" } else { "oxblood" } }; set_pref(mut a, "theme", t) },
         "open" => fx(mut a, "pick", ["open"]),
         "reveal" => fx(mut a, "show", [p]),
         "copy-link" => on(mut a, .CopyLink(p), ""),

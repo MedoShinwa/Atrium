@@ -1,0 +1,70 @@
+/// The way across to Java and to the window: five functions of the JNI table, four of the window.
+namespace atrium.droid
+
+/// Functions of a JNI environment, called through the address in its table.
+pub extern service Env {
+    @indirect fn length(at: u64, env: u64, a: u64) -> i32;
+    @indirect fn fresh(at: u64, env: u64, n: i32) -> u64;
+    @indirect fn read(at: u64, env: u64, a: u64, from: i32, n: i32, @ptr mut to: [u8]);
+    @indirect fn write(at: u64, env: u64, a: u64, from: i32, n: i32, @ptr from_: [u8]);
+}
+
+/// Where these functions stand in the table, by the JNI specification.
+const LENGTH: u64 = 171
+const FRESH: u64 = 176
+const READ: u64 = 200
+const WRITE: u64 = 208
+
+@repr(C)
+pub struct Frame { w: i32, h: i32, stride: i32, format: i32, bits: u64, more: [u32; 6] }
+
+@repr(C)
+pub struct Edge { l: i32, t: i32, r: i32, b: i32 }
+
+/// The window, whose memory is written to directly.
+pub extern service Pane {
+    fn of(env: u64, surface: u64) -> u64 = "ANativeWindow_fromSurface";
+    fn shape(w: u64, wide: i32, high: i32, format: i32) -> i32 = "ANativeWindow_setBuffersGeometry";
+    fn lock(w: u64, mut f: Frame, mut dirty: Edge) -> i32 = "ANativeWindow_lock";
+    fn post(w: u64) -> i32 = "ANativeWindow_unlockAndPost";
+    fn release(w: u64) = "ANativeWindow_release";
+    fn copy(to: u64, @ptr from: [u32], n: u64) -> u64 = "memcpy";
+    fn turn(from: i32, to: i32) -> i32 = "dup2";
+}
+
+fn slot(env: u64, i: u64) -> u64 needs { std.Unsafe } { let t = std.ffi.Ptr.from_raw<u64>(env).read(); std.ffi.Ptr.from_raw<u64>(t).read_at(i) }
+
+/// The bytes in an array of Java's.
+fn take(env: u64, a: u64) -> Vec<u8> needs { std.Unsafe, Env } {
+    if a == 0 { return [] }
+    let n = Env.length(slot(env, LENGTH), env, a)
+    if n <= 0 { return [] }
+    let v: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    Env.read(slot(env, READ), env, a, 0, n, mut v)
+    v
+}
+
+/// An array of Java's with these bytes.
+fn give(env: u64, v: [u8]) -> u64 needs { std.Unsafe, Env } {
+    let a = Env.fresh(slot(env, FRESH), env, v.len().to_i32())
+    if a != 0 && v.len() > 0 { Env.write(slot(env, WRITE), env, a, 0, v.len().to_i32(), v) }
+    a
+}
+
+// ── Bytes ───────────────────────────────────────────────────────────────────────────────────
+
+/// What Java wrote, in the order it wrote it. Reading past the end gives nothing instead of a fault.
+struct Post { v: Vec<u8>, at: u64 }
+
+fn Post.more(p: Post) -> bool { p.at < p.v.len() }
+fn Post.byte(mut p: Post) -> u8 { if p.at < p.v.len() { p.at += 1; p.v[p.at - 1] } else { 0 } }
+fn Post.word(mut p: Post) -> u32 { let (a, b, c, d) = (p.byte(), p.byte(), p.byte(), p.byte()); a.to_u32() | (b.to_u32() << 8) | (c.to_u32() << 16) | (d.to_u32() << 24) }
+fn Post.long(mut p: Post) -> u64 { let a = p.word(); let b = p.word(); a.to_u64() | (b.to_u64() << 32) }
+fn Post.int(mut p: Post) -> i64 { let a = p.word().to_i64(); if a >= 0x80000000 { a - 0x100000000 } else { a } }
+fn Post.part(mut p: Post) -> f32 { std.f32.from_bits(p.word()) }
+fn Post.time(mut p: Post) -> f64 { std.f64.from_bits(p.long()) }
+fn Post.bytes(mut p: Post) -> Vec<u8> { let n = std.num.min(p.word().to_u64(), p.v.len() - p.at); let o = p.v.view_of()[p.at..p.at + n].to_vec(); p.at += n; o }
+fn Post.text(mut p: Post) -> str { let b = p.bytes(); std.text.from_utf8_lossy(b) }
+
+fn put_bytes(mut o: Vec<u8>, b: [u8]) { o.push_u32_le(b.len().to_u32()); o.push_bytes(b) }
+fn put_text(mut o: Vec<u8>, s: str) { put_bytes(mut o, std.bytes.of_str(s)) }

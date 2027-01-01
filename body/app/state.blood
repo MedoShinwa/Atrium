@@ -1,7 +1,7 @@
 /// The one state of the app and the messages that change it.
 namespace atrium.app
 
-pub const VERSION: str = "1.1.0"
+pub const VERSION: str = "1.2.0"
 
 pub struct Recent { path: str, name: str }
 
@@ -46,6 +46,8 @@ pub struct Palette { kind: Pal, q: str, at: u64, list: Vec<Choice> }
 
 pub enum Modal {
     Vitals(str)
+    /// One of the cards that greet someone new.
+    Tour(u64)
     Ask { title: str, text: str, yes: str, msg: Msg, danger: bool }
     Bank { path: str, stamps: Vec<(str, str)>, at: str, text: str }
     Spleen
@@ -87,6 +89,10 @@ pub struct App {
     right_tab: str
     narrow: bool
     touch: bool
+    /// The app runs on a phone or a tablet with Android.
+    droid: bool
+    /// A keyboard on the glass takes the lower half of it.
+    board: bool
     focus: bool
     max: bool
 
@@ -137,6 +143,12 @@ pub struct App {
     fx: Vec<Fx>
     ready_rev: u64
     cyb: Cyb
+    /// The greeting: since when its card is there (below zero: from the next picture on), from
+    /// which side it came, when the names were last changed, and where and when it was touched.
+    tour_t: f64
+    tour_dir: f32
+    tour_set: f64
+    tour_hit: (f64, f32, f32)
 }
 
 /// Another server of tools, as the settings show it.
@@ -210,6 +222,7 @@ pub enum Msg {
     CopyPath(str)
     CopyFull(str)
     OpenOut(str)
+    Share(str)
     ShowInTree(str)
     Pulse(str)
     Reveal(str)
@@ -294,6 +307,11 @@ pub enum Msg {
     BankShow(str)
     BankBack
     Tourniquet
+    Tour(u64)
+    TourEnd
+    TourPoke
+    /// The way a theme arrives, which is shown at once.
+    Turn(str)
     Url(str)
     DripGone(u64)
     DripAct(u64)
@@ -305,12 +323,12 @@ pub enum Msg {
 pub fn App.new() -> App {
     App {
         stage: .Welcome, ix: atrium.index.Index.new(), root: "", name: "", total: 0, recents: [], prefs: Map.new(), conf: Map.new(), keys: Map.new(), pulses: [], graft: Map.new(),
-        groups: [Group { tabs: [], at: 0, id: 0 }], plan: .One(0), active: 0, next: 1, left: true, left_tab: "tree", right: true, right_tab: "links", narrow: false, touch: false, focus: false, max: false,
+        groups: [Group { tabs: [], at: 0, id: 0 }], plan: .One(0), active: 0, next: 1, left: true, left_tab: "tree", right: true, right_tab: "links", narrow: false, touch: false, droid: false, board: false, focus: false, max: false,
         open_dirs: Map.new(), rows: [], rows_rev: 0, tree_top: 0.0, tree_h: 800.0, renaming: "", trash: [],
         assay: "", found: [], found_bad: "", found_rev: 0, folded: Map.new(), more_links: false, marker_q: "",
         menu: .None, pal: .None, modal: .None, binding: "", drips: [],
         circ: atrium.graph.Graph.new(), caps: atrium.graph.Graph.new(), circ_opts: atrium.graph.Opts.new(), circ_q: "", circ_panel: false, caps_depth: 1, caps_of: "", boards: [], pdfs: [], show_ink: 0, papers: [],
-        dirty: Map.new(), saving: 0, now: 0.0, zone: 0, bpm: 60.0, typed: [], month: 0, page_top: "", recent_open: [], fx: [], ready_rev: 0, cyb: Cyb {},
+        dirty: Map.new(), saving: 0, now: 0.0, zone: 0, bpm: 60.0, typed: [], month: 0, page_top: "", recent_open: [], fx: [], ready_rev: 0, cyb: Cyb {}, tour_t: -1.0, tour_dir: 0.0, tour_set: -100000.0, tour_hit: (-100000.0, 0.0, 0.0),
     }
 }
 
@@ -319,11 +337,11 @@ pub fn fx(mut a: App, name: str, move args: Vec<str>) { a.fx.push(Fx { name: nam
 // ── Preferences ─────────────────────────────────────────────────────────────────────────────
 
 /// Every global preference and what it is until someone changes it.
-pub const PREFS: [(str, str); 72] = [
+pub const PREFS: [(str, str); 74] = [
     ("theme", "oxblood"), ("hue", "355"), ("motion", "full"), ("flow", "calm"), ("flow_speed", "1"), ("bpm", "64"), ("sound", "off"),
     ("font", "soft"), ("size", "16"), ("width", "74"), ("lines", "off"), ("breaks", "on"), ("mode", "live"), ("keys", "atrium"),
     ("effort", "on"), ("props", "show"), ("touchbar", "auto"), ("pdf", "paper"), ("trash", "spleen"), ("sort", "name"),
-    ("zoom", "1"), ("lw", "272"), ("rw", "290"), ("names", "blood"), ("follow", "on"), ("hand", "on"),
+    ("zoom", "1"), ("lw", "272"), ("rw", "290"), ("names", "plain"), ("toured", ""), ("turn", "each"), ("follow", "on"), ("hand", "on"),
     // Cyborgs: who answers, where, and what they may do.
     ("ai", "on"), ("ai_kind", "claude"), ("ai_url", ""), ("ai_model", "claude-sonnet-5-6"), ("ai_model_open", ""), ("ai_model_gemini", "gemini-3.8-flash"), ("ai_google", ""), ("ai_tools", "on"), ("ai_write", "on"),
     ("ai_pages", "auto"), ("ai_sharp", "medium"), ("ai_sees", "auto"), ("ai_pdf", ""), ("ai_servers", ""), ("ai_off", ""), ("ai_free", ""), ("ai_ask", "auto"), ("ai_fold", "on"), ("ai_fold_at", "80"), ("ai_fold_keep", "10"), ("ai_rounds", "60"), ("ai_think", ""), ("ai_temp", ""), ("ai_top_k", ""), ("ai_top_p", ""), ("ai_min_p", ""), ("ai_repeat", ""), ("ai_presence", ""), ("ai_frequency", ""), ("ai_most", ""), ("ai_json", ""), ("ai_title", "line"), ("ai_stats", "on"), ("ai_side", "on"), ("ai_enter", "on"), ("ai_fav", ""), ("ai_ear", ""), ("ai_lang", ""), ("mcp", "off"), ("mcp_port", "7400"), ("mcp_who", "net"), ("ai_gateway", ""),
@@ -345,16 +363,18 @@ pub fn pref(a: App, k: str) -> str {
 }
 
 pub fn conf(a: App, k: str) -> str {
+    // Android has no bin of its own for files.
+    if k == "trash" && a.droid { return "spleen" }
     if a.conf.get_cloned_str(k) is .Some(v) { return v }
     // Who reads "templates" everywhere else will look for them under that name.
-    if k == "stem_dir" && is_plain(a) && !a.ix.dirs.contains("Stem cells") { return "Templates" }
+    if k == "stem_dir" && (is_plain(a) || a.ix.dirs.contains("Templates")) && !a.ix.dirs.contains("Stem cells") { return "Templates" }
     for p in CONF { if p.0 == k { return p.1.clone() } }
     ""
 }
 
 pub fn is_dark(a: App) -> bool {
     let t = pref(a, "theme")
-    !(t == "chalk" || t == "plasma")
+    !(t == "chalk" || t == "plasma" || t == "rose")
 }
 
 pub fn map_json(m: Map<str, str>) -> str {

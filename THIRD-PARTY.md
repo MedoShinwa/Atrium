@@ -8,7 +8,12 @@ Cut down to the weights and scripts the app needs. All are under the SIL Open Fo
 - **Literata.** Copyright 2017 The Literata Project Authors (https://github.com/googlefonts/literata)
 - **JetBrains Mono.** Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
 - **STIX Two Math.** Copyright 2001-2021 The STIX Fonts Project Authors (https://github.com/stipub/stixfonts), with Reserved Font Name "TM Math". STIX Fonts™ is a trademark of The Institute of Electrical and Electronics Engineers, Inc.
-- **DM Serif Display**, only in the film (`film/fonts`). Copyright 2014-2018 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'. Copyright 2019 Google LLC. Its licence is beside it.
+
+Only in the Android app, to stand in for fonts that Windows brings along. They are changed, so they go by other names there:
+
+- **Liberation** Sans, Serif and Mono, as *Atrium Print*. Digitized data copyright (c) 2010 Google Corporation with Reserved Font Arimo, Tinos and Cousine. Copyright (c) 2012 Red Hat, Inc. with Reserved Font Name Liberation.
+- **Carlito**, as *Atrium Office Sans*. Copyright 2013 The Carlito Project Authors (https://github.com/googlefonts/carlito)
+- **Noto Emoji**, as *Atrium Signs*. Copyright 2013 Google LLC (https://github.com/googlefonts/noto-emoji)
 
 ## Chat
 
@@ -302,7 +307,7 @@ SOFTWARE.
 
 ## Blood
 
-The compiler's run-time library and the packages `color`, `fuzzy`, `image`, `mermaid`, `regex` and `syntax`, and for the film `audio`, `motion` and `noise`.
+The compiler's run-time library and the packages `color`, `fuzzy`, `image`, `mermaid`, `regex` and `syntax`.
 
 ```
 MIT License
@@ -336,7 +341,7 @@ SOFTWARE.
 
 ## Handwritten Notes
 
-The part *Handwritten Notes* under Prosthetics follows the Obsidian plugin of the same name, https://github.com/FBarrca/obsidian-handwritten-notes, version 1.4.0. It was written anew in Blood; what it does, its commands and its settings are the plugin's.
+The part *Handwritten Notes* under Plugins follows the Obsidian plugin of the same name, https://github.com/FBarrca/obsidian-handwritten-notes, version 1.4.0. It was written anew in Blood; what it does, its commands and its settings are the plugin's.
 
 ```
 MIT License

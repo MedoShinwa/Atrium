@@ -1,9 +1,9 @@
 ---
 tags: [guide]
 ---
-Drop a PowerPoint file (`.pptx`) on the tree and open it. It reads like a PDF: scroll, zoom, search with **Ctrl + F**, open the side strip with the first button.
+Put a PowerPoint file (`.pptx`) into the vault and open it. It reads like a PDF: scroll, zoom, search with **Ctrl + F**, open the side strip with the first button.
 
-`![[Lecture.pptx#page=3]]` puts one slide into a cell.
+`![[Lecture.pptx#page=3]]` puts one slide into a note.
 
 ## Presenting
 

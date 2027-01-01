@@ -134,6 +134,10 @@ pub extern service Win {
     fn dwm(h: u64, attr: u32, @ptr v: [u32], n: u32) -> i32 = "DwmSetWindowAttribute";
     fn dwm_edge(h: u64, m: Margins) -> i32 = "DwmExtendFrameIntoClientArea";
     fn flush() -> i32 = "DwmFlush";
+    fn rhythm(h: u64, @ptr mut info: [u8]) -> i32 = "DwmGetCompositionTimingInfo";
+    fn setting(what: u32, n: u32, mut out: u32, how: u32) -> i32 = "SystemParametersInfoW";
+    fn load(@ptr name: [u16], file: u64, flags: u32) -> u64 = "LoadLibraryExW";
+    fn entry(lib: u64, @ptr name: [u8]) -> u64 = "GetProcAddress";
 
     fn module(name: u64) -> u64 = "GetModuleHandleW";
     fn module_path(h: u64, @ptr mut path: [u16], n: u32) -> u32 = "GetModuleFileNameW";
@@ -149,7 +153,7 @@ pub extern service Win {
     fn error() -> u32 = "GetLastError";
     fn process() -> u64 = "GetCurrentProcess";
     fn trim(p: u64, lo: u64, hi: u64) -> i32 = "SetProcessWorkingSetSize";
-    fn clock(mut t: u64) = "GetSystemTimeAsFileTime";
+    fn clock(mut t: u64) = "GetSystemTimePreciseAsFileTime";
     fn std_get(which: i32) -> u64 = "GetStdHandle";
     fn std_set(which: i32, h: u64) -> i32 = "SetStdHandle";
     fn file(@ptr path: [u16], access: u32, share: u32, sec: u64, how: u32, flags: u32, like: u64) -> u64 = "CreateFileW";
@@ -358,6 +362,8 @@ pub fn exe_path() -> str needs { Win } { let b: Vec<u16> = Vec.filled(2048, 0u16
 pub fn signed(v: u64) -> i64 { let x = v & 0xFFFFFFFF; if x >= 0x80000000 { x.to_i64() - 0x100000000 } else { x.to_i64() } }
 
 /// Milliseconds since 1970.
+/// Milliseconds since 1970, to a fraction of one. The older clock of Windows moves only 64 times a
+/// second: on a quick screen half of all pictures of a scroll would show the page where it was.
 pub fn now() -> f64 needs { Win } { let t: u64 = 0; Win.clock(mut t); t.to_f64() / 10000.0 - 11644473600000.0 }
 
 /// Minutes east of Greenwich, summer time included.

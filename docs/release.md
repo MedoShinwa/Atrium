@@ -1,22 +1,33 @@
-Zooming and scrolling put right, and **Ctrl + F** in every way of looking at a note.
+Scrolling that keeps step with the screen, a first start that explains itself, new looks, and Atrium on Android.
 
-### Fixed
+### Scrolling
 
-- **Zooming with the touchpad is smooth.** PDFs, slides, the map and canvases glide to their new size and no longer go there in jumps. The page is drawn sharp again once you stop, so the zoom doesn't have to wait for it.
-- **Zooming with two fingers stays under your fingers.** The page could slip away and jump. Windows reports several finger movements between two pictures, and each of them started from an old position.
-- **Lists don't spring back.** The quick finder and the command palette pulled the view back to the chosen row while you scrolled, and long menus always returned to the top.
-- **A quick flick keeps going** at the speed your finger had. It often stopped dead before.
-- The page keeps its place when the size of the text changes.
+- **Movement follows the screen now.** Atrium asked Windows for the time on a clock that advances only 64 times a second. On a screen with 120 pictures a second every other picture therefore stood still, and the next one jumped. It now uses the exact clock, and steps are even.
+- **Nothing heavy gets in between.** Pages of PDFs and pictures are prepared on a second thread. Before, the window waited for them in the middle of a movement.
+- The wheel starts and ends softly, and the touchpad is followed as it is.
+- Only what is in sight was drawn before already, and that has stayed so.
 
 ### New
 
-- **Ctrl + F works in Write, Source and Read.** It did nothing in Read before. Every match is marked and counted. **Enter** or **F3** goes to the next one, with **Shift** to the one before, **Escape** closes the search. Words you have selected are looked for right away, and the last search stands ready the next time. In Write, a match inside a hidden link address is shown too. PDFs and slides are searched with the same keys.
-- Two fingers on a note make its text larger or smaller, like **Ctrl** and the wheel.
+- **Cards at the first start.** They show how to choose a folder as your vault, and let you decide what things are called, how Atrium looks and moves, and whether you want AI, with the steps to a free key from Google. Each has a moving picture that answers when you press it. *Settings*, *About* shows them again. If you update, you see them once.
+- **Everyday names.** Notes, folders, Settings: that is how Atrium speaks unless you choose the names of the body, such as cells and vessels. If you liked those and never changed the setting, choose **Body** on the card or under *Settings*, *Appearance*.
+- **Two pink themes:** pink white and pink black.
+- **A new theme arrives in its own way:** poured down the window, as a splash, a heartbeat, cells, a heart line, petals, a flower, blinds, or a fade. Choose one for all, a surprise each time, or none.
+
+### Android
+
+**Atrium-Android.apk** is the whole app for phones and tablets: writing, links, map, canvases, PDFs, slides, the chat, MCP, printing and sharing. It is laid out for small and large screens, upright and on its side, and for finger, pen, mouse and keyboard.
+
+This is its first version. It was tested piece by piece on a computer, and not yet on real phones and tablets, so please tell what goes wrong.
+
+### Inside
+
+Built with Blood 0.0.29. The film is no longer part of the source.
 
 ### Files
 
-- **Atrium-Setup.exe** installs Atrium for you alone, without administrator rights. It goes over 1.0; notes and settings stay as they are.
+- **Atrium-Setup.exe** installs Atrium for you alone, without administrator rights. It goes over older versions; notes and settings stay as they are. Windows 10 or 11, 64-bit.
 - **Atrium-Portable.zip** runs from any folder or stick. Unpack it and start `Atrium.exe`. To update, replace `Atrium.exe` and keep the folder `Atrium data`.
-- **Atrium-Film.mp4** is the film about it, made with 1.0.
+- **Atrium-Android.apk** is for Android 9 or later on 64-bit ARM. Open it on the device and allow your browser or file app to install it. Atrium then asks for access to files, so that it can open your folder.
 
-Windows warns when you start it, because the program is not signed with a paid certificate: *More info*, then *Run anyway*. Windows 10 or 11, 64-bit.
+Windows warns when you start it, because the program is not signed with a paid certificate: *More info*, then *Run anyway*. Android warns because it doesn't come from the Play Store.

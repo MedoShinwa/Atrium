@@ -1,0 +1,105 @@
+/// The darkroom: pictures and pages of PDFs are made here, by a second pair of hands, so that the
+/// window never has to wait for one while somebody scrolls. What is asked for goes in, what is done
+/// comes out, and when there has been nothing to do for a while the darkroom closes and gives back
+/// all it held.
+namespace atrium.dark
+
+pub enum Job {
+    Picture { key: str, src: str, path: str, w: u64, h: u64 }
+    Plate { film: u64, path: str, src: str, page: u64, band: u64, k: f32, tone: (u32, u32) }
+}
+
+pub enum Done {
+    /// `moving` holds the whole file when it is a film of pictures; those are shown by the app itself.
+    Picture { key: str, src: str, shot: Option<atrium.pic.Shot>, moving: Vec<u8> }
+    /// `lack`: the page needs a font that only the window can fetch.
+    Plate { film: u64, src: str, page: u64, band: u64, k: f32, w: u64, h: u64, px: Vec<u32>, lack: bool }
+}
+
+/// What lies between the two: only one of them reaches in at a time.
+pub struct Desk { jobs: Vec<Job>, done: Vec<Done> }
+
+pub struct Room { asks: Vec<Job>, desk: u64, hand: u64, out: u64 }
+
+/// How many jobs are given away at once. The rest wait where they can still be thought better of.
+pub const MOST: u64 = 3
+
+pub fn Room.new() -> Room { Room { asks: [], desk: 0, hand: 0, out: 0 } }
+
+pub fn Room.busy(r: Room) -> bool { r.out > 0 || r.asks.len() > 0 }
+pub fn Room.free(r: Room) -> bool { r.out + r.asks.len() < MOST }
+
+/// Hands over what was asked for and takes what is finished.
+pub fn Room.turn(mut r: Room) -> Vec<Done> needs { std.sys.Threads, std.sys.Fs, std.sys.Clock } {
+    if !r.busy() && r.hand == 0 { return [] }
+    if r.desk == 0 { r.desk = std.hot.box_new_shared<Desk>(Desk { jobs: [], done: [] }) }
+    let n = r.asks.len()
+    let v: Vec<Done> = []
+    let left: u64 = 0
+    let met = std.hot.try_with_box_mut<Desk, bool>(r.desk, { mut d => for j in r.asks { d.jobs.push(j.clone()) }; std.mem.swap(mut v, mut d.done); left = d.jobs.len(); true })
+    // The other one is reaching in at this very moment: next time, then.
+    if met is .None { return [] }
+    r.asks.clear()
+    r.out = r.out + n - std.num.min(v.len(), r.out + n)
+    if r.hand != 0 && std.hot.with_box<std.sys.Thread<u8>, bool>(r.hand, { t => t.is_finished() }) {
+        let _ = std.sys.Thread.join(std.hot.box_into_inner<std.sys.Thread<u8>>(r.hand))
+        r.hand = 0
+    }
+    if r.hand == 0 && left > 0 {
+        let s = std.sys.Thread.spawn(r.desk, std.sys.Thread.Options { name: .Some("darkroom"), stack_bytes: .Some(4_194_304) }, { move desk => work(desk) })
+        match s {
+            .Ok(t) => { match std.hot.try_box_new<std.sys.Thread<u8>>(move t) { .Ok(h) => r.hand = h, .Err(t) => { let _ = std.sys.Thread.join(move t) } } },
+            // No second pair of hands to be had: the window does it itself, once.
+            .Err(_) => { let _ = once(r.desk, mut Books.new()) },
+        }
+    }
+    v
+}
+
+/// The book that is open on the table: pages are asked for one after the other.
+struct Books { path: str, book: Vec<lens.Book>, f: vein.Fonts }
+fn Books.new() -> Books { Books { path: "", book: [], f: vein.Fonts.new() } }
+
+fn work(desk: u64) -> u8 needs { std.sys.Fs, std.sys.Clock } {
+    let b = Books.new()
+    let idle: u64 = 0
+    while idle < 300 { if once(desk, mut b) { idle = 0 } else { idle += 1; std.sys.Clock.sleep(std.time.millis(4)) } }
+    0
+}
+
+/// Does one job. False when there is none.
+fn once(desk: u64, mut b: Books) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let j = std.hot.try_with_box_mut<Desk, Option<Job>>(desk, { mut d => { if d.jobs.len() == 0 { return .None }; let q = d.jobs[0].clone(); d.jobs = [d.jobs[i].clone() for i in 1..d.jobs.len()]; .Some(q) } })
+    let .Some(q) = j else { std.sys.Clock.sleep(std.time.nanos(50000)); return true }
+    let .Some(job) = q else { return false }
+    let d: Vec<Done> = [make(job, mut b)]
+    loop {
+        let ok = std.hot.try_with_box_mut<Desk, bool>(desk, { mut t => t.done.append_move(std.mem.replace(mut d, Vec.new<Done>())); true })
+        if ok is .Some(_) { break }
+        std.sys.Clock.sleep(std.time.nanos(50000))
+    }
+    true
+}
+
+fn weight(path: str) -> u64 needs { std.sys.Fs } { let s = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return 0 }; s.len }
+
+fn make(j: Job, mut b: Books) -> Done needs { std.sys.Fs } {
+    match j {
+        .Picture { key, src, path, w, h } => {
+            let d: Vec<u8> = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => Vec.new<u8>() }
+            let gif = d.len() > 6 && d[0] == 'G' && d[1] == 'I' && d[2] == 'F'
+            if gif { return .Picture { key: key.clone(), src: src.clone(), shot: .None, moving: d } }
+            .Picture { key: key.clone(), src: src.clone(), shot: if d.len() > 0 { atrium.pic.load(d, w, h) } else { .None }, moving: [] }
+        },
+        .Plate { film, path, src, page, band, k, tone } => {
+            let stale = if b.book.len() > 0 { b.path != path || b.book[0].moved() } else { true }
+            if stale { b.path = path.clone(); let n = weight(path); b.book = [lens.Book.at(path, n)] }
+            let kd = k.to_f64()
+            if page >= b.book[0].count() { return .Plate { film, src: src.clone(), page, band, k, w: 0, h: 0, px: [], lack: true } }
+            let s = atrium.film.plate(mut b.book[0], mut b.f, page, band, kd)
+            let lack = b.f.need.len() > 0 || b.f.hunger.len() > 0
+            if tone.1 != 0 { atrium.body.tinted(mut s.px, tone.0, tone.1) }
+            .Plate { film, src: src.clone(), page, band, k, w: s.w, h: s.h, px: s.px, lack }
+        },
+    }
+}
