@@ -76,9 +76,9 @@ final class Page extends SurfaceView implements SurfaceHolder.Callback {
 
   private static int mods(int meta) { return ((meta & (KeyEvent.META_CTRL_ON | KeyEvent.META_META_ON)) != 0 ? Core.CTRL : 0) | ((meta & KeyEvent.META_SHIFT_ON) != 0 ? Core.SHIFT : 0) | ((meta & KeyEvent.META_ALT_ON) != 0 ? Core.ALT : 0); }
 
-  private void finger(MotionEvent e, int i, int what) { tell(new Mail().u8(Core.TOUCH).i32(e.getPointerId(i)).u8(what).f32(e.getX(i)).f32(e.getY(i)).f64(e.getEventTime())); }
+  private void finger(MotionEvent e, int i, int what) { tell(new Mail().u8(Core.TOUCH).i32(e.getPointerId(i)).u8(what).f32(e.getX(i)).f32(e.getY(i)).f64(Life.date(e.getEventTime()))); }
 
-  private void mouse(MotionEvent e, int i, int what, int btn) { tell(new Mail().u8(Core.MOUSE).u8(what).u8(btn).f32(e.getX(i)).f32(e.getY(i)).u8(mods(e.getMetaState())).f64(e.getEventTime())); }
+  private void mouse(MotionEvent e, int i, int what, int btn) { tell(new Mail().u8(Core.MOUSE).u8(what).u8(btn).f32(e.getX(i)).f32(e.getY(i)).u8(mods(e.getMetaState())).f64(Life.date(e.getEventTime()))); }
 
   private static int button(MotionEvent e) {
     int b = e.getButtonState();
@@ -97,8 +97,8 @@ final class Page extends SurfaceView implements SurfaceHolder.Callback {
       case MotionEvent.ACTION_MOVE: {
         Mail m = new Mail();
         for (int q = 0; q < e.getPointerCount(); q++)
-          if (points(e, q)) m.u8(Core.MOUSE).u8(0).u8(0).f32(e.getX(q)).f32(e.getY(q)).u8(mods(e.getMetaState())).f64(e.getEventTime());
-          else m.u8(Core.TOUCH).i32(e.getPointerId(q)).u8(1).f32(e.getX(q)).f32(e.getY(q)).f64(e.getEventTime());
+          if (points(e, q)) m.u8(Core.MOUSE).u8(0).u8(0).f32(e.getX(q)).f32(e.getY(q)).u8(mods(e.getMetaState())).f64(Life.date(e.getEventTime()));
+          else m.u8(Core.TOUCH).i32(e.getPointerId(q)).u8(1).f32(e.getX(q)).f32(e.getY(q)).f64(Life.date(e.getEventTime()));
         tell(m);
         break;
       }
@@ -119,7 +119,7 @@ final class Page extends SurfaceView implements SurfaceHolder.Callback {
     // Touchpads take steps that are no whole notches.
     if (y != Math.rint(y) || x != Math.rint(x) || (e.getSource() & InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD) q |= Core.FINE;
     if ((q & Core.SHIFT) != 0 && x == 0) { x = -y; y = 0; q &= ~Core.SHIFT; }
-    tell(new Mail().u8(Core.WHEEL).f32(e.getX()).f32(e.getY()).f32(x * 108f).f32(-y * 108f).u8(q).f64(e.getEventTime()));
+    tell(new Mail().u8(Core.WHEEL).f32(e.getX()).f32(e.getY()).f32(x * 108f).f32(-y * 108f).u8(q).f64(Life.date(e.getEventTime())));
     return true;
   }
 
@@ -347,7 +347,7 @@ final class Page extends SurfaceView implements SurfaceHolder.Callback {
 
     @Override public boolean performContextMenuAction(int id) {
       if (id == android.R.id.selectAll) key("A", Core.CTRL); else if (id == android.R.id.cut) key("X", Core.CTRL); else if (id == android.R.id.copy) key("C", Core.CTRL);
-      else if (id == android.R.id.paste || id == android.R.id.pasteAsPlainText) home.paste(); else if (id == android.R.id.undo) key("Z", Core.CTRL); else if (id == android.R.id.redo) key("Y", Core.CTRL); else return false;
+      else if (id == android.R.id.paste || id == android.R.id.pasteAsPlainText) key("V", Core.CTRL); else if (id == android.R.id.undo) key("Z", Core.CTRL); else if (id == android.R.id.redo) key("Y", Core.CTRL); else return false;
       return true;
     }
 

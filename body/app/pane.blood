@@ -12,7 +12,7 @@ pub struct Press { z: atrium.ui.Zone, x0: f32, y0: f32, x: f32, y: f32, t: f64, 
 pub struct Comp { from: u64, to: u64, at: u64, list: Vec<(str, str, str)>, tag: bool }
 
 /// Things that move on their own, drawn last so that nothing else has to be drawn again.
-pub enum Mover { Heart { x: f32, y: f32, h: f32 }, Trace { x: f32, y: f32, w: f32, h: f32, wide: bool }, Drift { x: f32, y: f32, w: f32, h: f32, i: u64 }, Caret { x: f32, y: f32, h: f32 } }
+pub enum Mover { Heart { x: f32, y: f32, h: f32, top: f32, low: f32 }, Trace { x: f32, y: f32, w: f32, h: f32, wide: bool }, Drift { x: f32, y: f32, w: f32, h: f32, i: u64 }, Caret { x: f32, y: f32, h: f32 } }
 
 /// What was found in a page that is being read. `go`: the view has yet to go to the one that is meant;
 /// `met`: it has been there; `from`: words that were picked out when the search began.
@@ -194,13 +194,15 @@ pub fn frame(mut b: Body, w: u64, h: u64) {
             b.movers.push(.Drift { x: 0.0, y: bar, w: ww, h: hh - bar, i: 0 })
             atrium.view.welcome(b.app, mut b.u)
             let (x, y, s) = atrium.view.big_heart(b.app, b.u)
-            if s > 0.0 { b.movers.push(.Heart { x, y, h: s }) }
+            // With the page, when a low window makes that scroll.
+            let i = b.u.scroll_of("welcome")
+            if s > 0.0 { b.movers.push(.Heart { x, y: y - b.u.whole(b.u.scrolls[i].at), h: s, top: bar, low: hh }) }
             atrium.view.title_bar(b.app, mut b.u, b.active)
         },
         .Loading => {
             atrium.view.loading(b.app, mut b.u)
             let (x, y, s) = atrium.view.big_heart(b.app, b.u)
-            b.movers.push(.Heart { x, y, h: s })
+            b.movers.push(.Heart { x, y, h: s, top: 0.0, low: hh })
             atrium.view.title_bar(b.app, mut b.u, b.active)
         },
         .Ready => ready(mut b, bar),
@@ -236,7 +238,11 @@ priv fn move_one(mut b: Body, i: u64, now: f64) {
     let still = atrium.app.pref(b.app, "motion") == "still"
     let speed = pref_f(b.app, "flow_speed") * (if atrium.app.pref(b.app, "motion") == "calm" { 0.55 } else { 1.0 })
     match b.movers[i] {
-        .Heart { x, y, h } => atrium.view.heart(mut b.u, x, y, h, if still { 0.0 } else { atrium.view.squeeze(now, b.app.bpm) }),
+        .Heart { x, y, h, top, low } => if y + h > top && y < low {
+            b.u.l.clip_to(0.0, top, b.u.w, low - top)
+            atrium.view.heart(mut b.u, x, y, h, if still { 0.0 } else { atrium.view.squeeze(now, b.app.bpm) })
+            b.u.l.pop_clip()
+        },
         .Trace { x, y, w, h, wide } => {
             if wide { atrium.flow.trace(mut b.wide, mut b.scene, now, w.to_f64(), h.to_f64(), b.app.bpm, still) } else { atrium.flow.trace(mut b.small, mut b.scene, now, w.to_f64(), h.to_f64(), b.app.bpm, still) }
             atrium.view.scene(mut b.u, b.scene, x, y)
@@ -391,7 +397,12 @@ priv fn ready(mut b: Body, bar: f32) {
         if b.app.left {
             let pw = if b.app.narrow { std.f32.min(w - rib - 40.0, 330.0) } else { lw }
             atrium.view.left_panel(b.app, mut b.u, rib, bar, pw, low - bar, true)
-            if b.app.left_tab == "heart" { b.movers.push(.Heart { x: rib + 18.0, y: bar + (if b.app.touch { 54.0 } else { 44.0 }), h: 74.0 }) }
+            if b.app.left_tab == "heart" {
+                // It goes along when the page is scrolled, and no further up than the page.
+                let top = bar + (if b.app.touch { 48.0 } else { 38.0 })
+                let i = b.u.scroll_of("heart")
+                b.movers.push(.Heart { x: rib + 18.0, y: top + 6.0 - b.u.whole(b.u.scrolls[i].at), h: 74.0, top, low })
+            }
         }
         if b.app.right {
             let pw = if b.app.narrow { std.f32.min(w - 40.0, 330.0) } else { rw }
@@ -405,7 +416,7 @@ priv fn ready(mut b: Body, bar: f32) {
         b.movers.push(.Trace { x: 10.0, y: h - sh + 2.0, w: 98.0, h: sh - 4.0, wide: false })
     }
     atrium.view.title_bar(b.app, mut b.u, b.active)
-    b.movers.push(.Heart { x: 14.0, y: bar / 2.0 - 11.5, h: 23.0 })
+    b.movers.push(.Heart { x: 14.0, y: bar / 2.0 - 11.5, h: 23.0, top: 0.0, low: bar })
     let c = b.u.s.line
     b.u.l.rect(0.0, bar - 1.0, w, 1.0, c)
 }

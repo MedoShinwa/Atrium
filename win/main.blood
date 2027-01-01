@@ -169,7 +169,7 @@ fn got(mut s: Seat, h: u64, m: u32, w: u64, l: i64) -> Option<i64> needs { glass
         0x0231 => { let _ = glass.Win.timer(h, 7, 15, 0) },
         0x0232 => { let _ = glass.Win.untimer(h, 7) },
         0x0113 => { look(mut s, h, t); return .Some(0) },
-        0x0006 | 0x8001 => { hand(mut s, .Active(w & 0xFFFF != 0)); if w & 0xFFFF != 0 { s.look_at = t + 200.0; s.rest_at = 0.0 } else { s.rest_at = t + 2500.0 }; if m == 0x8001 { return .Some(0) } },
+        0x0006 | 0x8001 => { hand(mut s, .Active(w & 0xFFFF != 0)); if w & 0xFFFF != 0 { let z = glass.zone(); if z != s.o.b.app.zone { s.o.d.zone = z; s.o.b.app.zone = z; s.o.b.dirty = true }; s.look_at = t + 200.0; s.rest_at = 0.0 } else { s.rest_at = t + 2500.0 }; if m == 0x8001 { return .Some(0) } },
         0x0200 => {
             if !s.tracking { let k = glass.Track { size: 24, flags: 2, hwnd: h, hover: 0, pad: 0 }; let _ = glass.Win.track(mut k); s.tracking = true }
             let (x, y) = at_of(s, l)
@@ -336,6 +336,7 @@ fn ask(raw: u64, h: u64, f: atrium.app.Fx) needs { glass.Win, glass.Net, Com, st
     match f.name {
         "copy" => if !glass.copy(h, x) { with(raw, { mut s => atrium.body.tell(mut s.o.b, "say", ["Another program is holding the clipboard. Copy once more.", "bad"]) }) },
         "paste" => match glass.paste(h) {
+            .Nothing | .Files(_) | .Picture { .. } if x == "text" => with(raw, { mut s => atrium.body.tell(mut s.o.b, "say", ["There is no text on the clipboard to paste.", "bad"]) }),
             .Nothing => (),
             .Text(t) => with(raw, { mut s => atrium.body.hand(mut s.o.b, .Paste(t.clone())) }),
             .Files(v) => { let (px, py) = with2(raw); for p in v { attach(raw, p, px, py) } },

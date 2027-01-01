@@ -126,6 +126,7 @@ pub fn boot(mut d: Disk, mut b: atrium.body.Body, base: str, docs: str, zone: i6
     atrium.body.tell(mut b, "boot", [text("$base/prefs.json"), text("$base/keys.json"), recents_json(d), "$zone", "1280", if b.app.touch { "1" } else { "" }])
     atrium.body.restyle(mut b)
     atrium.ai.load_list(mut b, text("$base/chats/list.json"))
+    for i in 0..b.ai.list.len() { if b.ai.list[i].at < DAWN { b.ai.list[i].at = stamp("$base/chats/${b.ai.list[i].id}.json").0 } }
 }
 
 fn recall(mut d: Disk) needs { std.sys.Fs } {
@@ -285,11 +286,25 @@ fn bank(d: Disk, mut b: atrium.body.Body, p: str) needs { std.sys.Fs } {
     for i in KEEP..std.num.max(v.len(), KEEP) { let _ = std.sys.Fs.remove("$dir/${v[i].0}.txt") catch { std.sys.IoError { .. } => break } }
 }
 
+/// No moment of this app lies before this one, in 1973. On Android versions 1.2 and 1.3 counted from the
+/// start of the device instead of from 1970, so what they wrote down has to be looked up in the files.
+const DAWN: f64 = 100000000000.0
+
 /// Newest first: the moment, and the size.
 fn stamps(dir: str) -> Vec<(str, u64)> needs { std.sys.Fs } {
     let out: Vec<(str, u64)> = []
     let v: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
-    for e in v { if e.name.ends_with(".txt") { out.push((e.name[0..e.name.len() - 4].clone(), stamp("$dir/${e.name}").1)) } }
+    for e in v {
+        if !e.name.ends_with(".txt") { continue }
+        let n = e.name[0..e.name.len() - 4].clone()
+        let (at, size) = stamp("$dir/${e.name}")
+        let was = std.num.parse_u64(n) ?? 0
+        if was > 0 && was.to_f64() < DAWN && at > DAWN {
+            let to = "${at.to_u64()}"
+            if !(std.sys.Fs.exists("$dir/$to.txt") ?? true) { let ok = true; std.sys.Fs.rename("$dir/${e.name}", "$dir/$to.txt") catch { std.sys.IoError { .. } => ok = false }; if ok { n = to } }
+        }
+        out.push((n, size))
+    }
     out.sort_by { x, y => atrium.txt.natural(y.0, x.0) }
     out
 }

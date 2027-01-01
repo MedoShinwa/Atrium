@@ -1,7 +1,7 @@
 /// The one state of the app and the messages that change it.
 namespace atrium.app
 
-pub const VERSION: str = "1.3.0"
+pub const VERSION: str = "1.3.1"
 
 pub struct Recent { path: str, name: str }
 

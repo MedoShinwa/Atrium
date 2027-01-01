@@ -52,7 +52,7 @@ Use it with `ATRIUM_KEYSTORE` and `ATRIUM_KEYSTORE_PASSWORD` in the environment.
 
 `.github/workflows/release.yml` does the same on GitHub's own machines whenever something is pushed to `main`. It reads the version from `body/app/state.blood` (`VERSION`), and if there is no release of that version yet, it builds one and publishes it with the text in `docs/release.md`. To publish the next version, change `VERSION` and that text, and push.
 
-If a build does not work there, for example because a package has moved, it publishes the files in `dist/` instead, which were built and tried beforehand, and says so in the release. They belong to version 1.3.0; for a later version there is no such net, and the workflow fails. Put the files of that version into `dist/<version>/` if you want one.
+If a build does not work there, for example because a package has moved, it publishes the files in `dist/` instead, which were built and tried beforehand, and says so in the release. They belong to version 1.3.1; for a later version there is no such net, and the workflow fails. Put the files of that version into `dist/<version>/` if you want one.
 
 ## On Windows
 
@@ -60,7 +60,7 @@ With Blood and Microsoft's C++ build tools installed, this should do the same. I
 
 ```
 blood build atrium.win.main -o atrium.exe
-python tools\pack.py atrium.exe Atrium.exe fonts icons 1.3.0
+python tools\pack.py atrium.exe Atrium.exe fonts icons 1.3.1
 blood build autopsy.beside.main --release -o Autopsy.exe
 ```
 
@@ -74,7 +74,7 @@ blood build atrium.drive.main -o drive            # the app without a window, dr
 
 A script is lines such as `goto Start here.md`, `click 300 200`, `type hello`, `key B c`, `wait 500`, `shot page.png`. `haul 360 56 960 400` and `up 960 400` carry something from one place to another, and `plan` prints the panes. `sweep 300 400 120 40 8` turns the wheel 40 times by 120, 8 ms apart, and there and back; `flick 600 700 300 90` throws a page with a finger; `pinch 600 400 2.2 600 0 0` spreads two fingers and `spread` does it on a touchpad. They tell how far a page slipped from under the fingers, whether a list sprang back, and how long the slowest picture took. `set theme rose` sets a setting, `tour 3` shows a welcome card, and `snap now.png` takes a picture in the middle of a movement. `monkey 7 2000` presses 2000 random things, always the same ones for the same first number. Use a copy of a vault for that. Every picture, and every 25th thing pressed, is compared with the window painted anew, so a spot that was not repainted is reported as `STALE`.
 
-The driver starts no other programs. For the search engine, `python3 tools/beside.py <settings folder> <autopsy>` does it beside it: `set ai_web on` switches it on, `plug autopsy` opens its settings, `live 20000` lets real time pass, and `naps 60000` counts how often the app wakes by itself.
+The driver starts no other programs. For the search engine, `python3 tools/beside.py <settings folder> <autopsy>` does it beside it: `set ai_web on` switches it on, `plug autopsy` opens its settings, `onclip` puts something on the clipboard, `keyring` shows the keys that are kept, `live 20000` lets real time pass, and `naps 60000` counts how often the app wakes by itself.
 
 `blood build atrium.press.main -o press` makes a tool that prints pages of a PDF to pictures, for comparing with other readers, and damages files on purpose (`press file.pdf 1 fuzz 0 500`) to see that the reader survives.
 

@@ -97,7 +97,7 @@ public final class Atrium extends Activity implements Life.Face {
 
   @Override public void onWindowFocusChanged(boolean on) { super.onWindowFocusChanged(on); if (on) bars(); }
 
-  @Override protected void onResume() { super.onResume(); tell(new Mail().u8(Core.ACTIVE).u8(1)); if (then != null && Place.free(this)) { Runnable r = then; then = null; r.run(); } }
+  @Override protected void onResume() { super.onResume(); tell(new Mail().u8(Core.ZONE).i32(Life.zone()).u8(Core.ACTIVE).u8(1)); if (then != null && Place.free(this)) { Runnable r = then; then = null; r.run(); } }
 
   /** From here on the system may end the app at any time, so everything typed is written first. */
   @Override protected void onPause() { super.onPause(); life.settle(new Mail().u8(Core.SAVE).u8(Core.ACTIVE).u8(0)); }
@@ -227,7 +227,7 @@ public final class Atrium extends Activity implements Life.Face {
     try {
       switch (what) {
         case "copy": copy(x); break;
-        case "paste": paste(); break;
+        case "paste": paste(x.equals("text")); break;
         case "keyboard": final boolean flip = x.equals("flip"); page.post(new Runnable() { @Override public void run() { page.board(!flip || !typing); } }); break;
         case "window":
           if (x.equals("show")) whole(true, true); else if (x.equals("full")) whole(true, false); else if (x.equals("close")) finish(); else whole(false, false);
@@ -270,10 +270,18 @@ public final class Atrium extends Activity implements Life.Face {
 
   private void copy(String t) { ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Atrium", t)); }
 
-  void paste() {
+  void paste() { paste(false); }
+
+  /** Into a line of text go only words; elsewhere pictures and files can be pasted as well. */
+  private void paste(boolean words) {
     ClipData d = ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE)).getPrimaryClip();
-    if (d == null || d.getItemCount() == 0) return;
+    if (d == null || d.getItemCount() == 0) { if (words) say("There is no text on the clipboard to paste.", true); return; }
     ClipData.Item i = d.getItemAt(0);
+    if (words) {
+      CharSequence t = i.getText() != null ? i.getText() : i.getUri() == null ? i.coerceToText(this) : null;
+      if (t == null || t.toString().trim().isEmpty()) say("There is no text on the clipboard to paste.", true); else tell(new Mail().u8(Core.PASTE).text(t.toString()));
+      return;
+    }
     if (i.getUri() != null && i.getText() == null) {
       String t = getContentResolver().getType(i.getUri());
       if (t != null && t.startsWith("image/") && picture(i.getUri())) return;

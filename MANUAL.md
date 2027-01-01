@@ -156,7 +156,7 @@ Slides are for looking at, not for changing. Animations and transitions aren't p
 Choose who answers in *Settings*, *AI*:
 
 - **Your own server:** the address of llama.cpp's `llama-server`, for example `http://192.168.1.20:8080`. Ollama, LM Studio, vLLM and others that speak the OpenAI API work too, without the parts that only llama.cpp has.
-- **Gemini:** open [aistudio.google.com/api-keys](https://aistudio.google.com/api-keys), sign in, press **Create API key**, copy the key and paste it in the settings or in the welcome card. Then pick a model. There is a free plan with limits, and on it Google may use what you send to improve its products. Older keys begin with `AIza`, newer ones with `AQ.`; both work.
+- **Gemini:** open [aistudio.google.com/api-keys](https://aistudio.google.com/api-keys), sign in, press **Create API key** and copy the key. In *Settings*, *AI*, press **Paste** beside the field, or do it in the welcome card. It is kept at once. Then pick a model. There is a free plan with limits, and on it Google may use what you send to improve its products. Older keys begin with `AIza`, newer ones with `AQ.`; both work.
 - **Claude:** paste a key from platform.claude.com and pick a model. Anthropic charges for use.
 
 With llama.cpp the talk works like llama.cpp's own page, but it is drawn by Atrium and needs no browser.
@@ -322,6 +322,7 @@ Atrium can also speak the language of the body, as its first versions did. *Sett
 - **Android says "App not installed".** An older Atrium from another source is on the device. Your notes are safe in their folder, but the settings go when you remove the old one.
 - **It closed by itself.** The next start tells you where the report is: `crash report.txt`, beside your settings. Your text up to a second or two before is saved.
 - **A file does not show up.** Only folders and files that do not start with a dot are listed.
+- **The date was wrong on Android.** Versions 1.2 and 1.3 thought it was 1970. Daily notes made with them are called `1970-01-01`; rename them, or move their text. Times of talks and earlier versions are put right by themselves.
 - **A model can't be loaded.** The talk says what the server answered. Often another program is using the model that is in memory, or the graphics card has no room.
 - **Autopsy doesn't start.** Its settings say why. In the portable version `Autopsy.exe` has to lie beside `Atrium.exe`. Some virus scanners stop programs they don't know; allow it there.
 - **Searches find nothing.** Press *Try the engines* in the settings of Autopsy. Engines sometimes refuse a connection for a while; those that answer are enough.

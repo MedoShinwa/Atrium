@@ -18,7 +18,7 @@ priv fn entry(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, ke
     let fy = if under { y + h - 12.0 } else { y + 4.0 }
     let fh: f32 = if u.touch { 40.0 } else { 30.0 }
     let has = secret && a.cyb.keyed.contains(key)
-    let iw = fw - (if has { fh } else { 0.0 })
+    let iw = fw - (if has { fh } else { 0.0 }) - (if secret { paste_w(mut u) } else { 0.0 })
     let s = atrium.ui.slot("conf:ai:$key", if secret { "" } else { atrium.app.pref(a, key) }, if has { "A key is set" } else { hint })
     let live = u.input is .Some(i) && i.key == s.key
     s.blur = .Ai { cmd: if secret { "secret" } else { "pref" }, arg: key.clone() }
@@ -26,8 +26,22 @@ priv fn entry(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, ke
     u.l.round(fx, fy, iw, fh, 6.0, u.s.bg)
     u.l.ring(fx, fy, iw, fh, 6.0, 1.0, if live { u.s.art } else { u.s.line })
     u.field(move s, fx + 10.0, fy + 1.0, iw - 20.0, fh - 2.0)
-    if has { u.button("trash", "Forget this key", fx + iw + 2.0, fy + 1.0, fh - 2.0, false, .Ai { cmd: "unkey", arg: key.clone() }) }
+    if secret { paster(mut u, "conf:ai:$key", fx + iw, fy, fh, !has && (key == "claude" || key == "gemini")) }
+    if has { u.button("trash", "Forget this key", fx + fw - fh + 2.0, fy + 1.0, fh - 2.0, false, .Ai { cmd: "unkey", arg: key.clone() }) }
     if under { h + fh } else { h }
+}
+
+/// The button beside a field for a key that pastes one, for hands without a keyboard; and its room.
+priv fn paste_w(mut u: atrium.ui.Ui) -> f32 { u.measure(vein.SOFT_BOLD, 13.0, "Paste") + 32.0 }
+
+priv fn paster(mut u: atrium.ui.Ui, slot: str, x: f32, y: f32, h: f32, main: bool) {
+    let w = paste_w(mut u) - 8.0
+    let hot = u.tap(x + 8.0, y, w, h, .Ai { cmd: "paste-key", arg: slot.clone() })
+    u.tip("Paste the key you copied")
+    // While nobody can answer for want of a key, this is the thing to press.
+    let s = u.s
+    u.l.round(x + 8.0, y, w, h, h / 2.0, if !main { if hot { s.art } else { s.lift } } else if hot { vein.blend(s.art, s.ink, 0.16) } else { s.art })
+    u.word_mid(vein.SOFT_BOLD, 13.0, "Paste", x + 8.0 + w / 2.0, y + h / 2.0, if !main && !hot { s.ink } else { s.on_art })
 }
 
 /// A dot and a line that say how things stand.
@@ -219,6 +233,7 @@ priv fn tool_rows(mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, of: str, v: Vec<(
 
 /// A name with a field beside it that isn't a preference.
 priv fn line_for(mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, key: str, name: str, help: str, val: str, hint: str, move m: atrium.app.Msg) -> f32 {
+    let secret = m is .Ai { cmd, .. } && cmd == "secret"
     let under = w < 460.0
     let fw: f32 = if under { w } else { std.f32.min(w * 0.6, 380.0) }
     let h = label(mut u, x, y, if under { w } else { w - fw - 16.0 }, name, help)
@@ -228,9 +243,11 @@ priv fn line_for(mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, key: str, name: st
     let live = u.input is .Some(i) && i.key == s.key
     s.enter = m.clone()
     s.blur = move m
-    u.l.round(fx, fy, fw, fh, 6.0, u.s.bg)
-    u.l.ring(fx, fy, fw, fh, 6.0, 1.0, if live { u.s.art } else { u.s.line })
-    u.field(move s, fx + 10.0, fy + 1.0, fw - 20.0, fh - 2.0)
+    let iw = fw - (if secret { paste_w(mut u) } else { 0.0 })
+    u.l.round(fx, fy, iw, fh, 6.0, u.s.bg)
+    u.l.ring(fx, fy, iw, fh, 6.0, 1.0, if live { u.s.art } else { u.s.line })
+    u.field(move s, fx + 10.0, fy + 1.0, iw - 20.0, fh - 2.0)
+    if secret { paster(mut u, key, fx + iw, fy, fh, false) }
     if under { h + fh } else { h }
 }
 

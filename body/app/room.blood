@@ -91,7 +91,7 @@ priv fn room_side(mut b: Body, id: str, x: f32, y: f32, w: f32, h: f32, open: bo
         let live = atrium.ai.index(b, l.id) is .Some(i) && !(b.ai.chats[i].busy is .No)
         let dots = hot || (here && b.app.touch)
         let right = x + w - 14.0
-        if dots { let s: f32 = rh - 6.0; b.u.button("more", "More", right - s + 2.0, ry + 2.0, s, false, ai_msg("talk-menu", l.id)); right -= s } else if live { b.movers.push(.Heart { x: right - 13.0, y: ry + rh / 2.0 - 7.0, h: 14.0 }); right -= 18.0 } else if l.pin { b.u.icon("pin", right - 12.0, ry + rh / 2.0 - 6.0, 11.0, sk.faint); right -= 18.0 }
+        if dots { let s: f32 = rh - 6.0; b.u.button("more", "More", right - s + 2.0, ry + 2.0, s, false, ai_msg("talk-menu", l.id)); right -= s } else if live { b.movers.push(.Heart { x: right - 13.0, y: ry + rh / 2.0 - 7.0, h: 14.0, top, low: top + room }); right -= 18.0 } else if l.pin { b.u.icon("pin", right - 12.0, ry + rh / 2.0 - 6.0, 11.0, sk.faint); right -= 18.0 }
         let _ = b.u.word(if here { vein.SOFT_BOLD } else { vein.SOFT }, 13.0, if l.name.is_empty() { "Talk" } else { l.name }, x + 16.0, ry + rh / 2.0 - 0.5, right - x - 22.0, if here { sk.ink } else { sk.soft })
         if !z.1.is_empty() { b.u.l.clip_to(x + 14.0, ry + rh - 5.0, w - 32.0, 35.0); let _ = b.u.para(vein.SOFT, 11.5, z.1, x + 16.0, ry + rh - 4.0, w - 34.0, sk.faint); b.u.l.pop_clip() }
         ry += tall

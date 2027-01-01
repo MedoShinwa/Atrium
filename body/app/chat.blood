@@ -190,7 +190,7 @@ priv fn chat_pen(mut b: Body, i: u64, t: atrium.app.Tab, id: str, pen: u64, live
     }
     if ear {
         let mx = sx - s - 2.0
-        if atrium.ai.writing(b, id) { b.movers.push(.Heart { x: mx + s / 2.0 - 8.0, y: mid + s / 2.0 - 9.0, h: 18.0 }) } else { b.u.button("mic", if mic { "Write down what was said" } else { "Speak" }, mx, mid, s, mic, ai_msg("mic", id)) }
+        if atrium.ai.writing(b, id) { b.movers.push(.Heart { x: mx + s / 2.0 - 8.0, y: mid + s / 2.0 - 9.0, h: 18.0, top: 0.0, low: b.u.h }) } else { b.u.button("mic", if mic { "Write down what was said" } else { "Speak" }, mx, mid, s, mic, ai_msg("mic", id)) }
     }
     // The words themselves; a long question scrolls with its caret.
     let ex = x + s + 16.0
@@ -514,19 +514,19 @@ priv fn talk(mut b: Body, i: u64, t: atrium.app.Tab, id: str, x: f32, y0: f32, w
         for k in 0..v.len() { if v[k].gate == 1 { y += asks_card(mut b, id, k, v[k], x, y + 4.0, w) } }
         // The calls themselves are drawn with their turn; here is only what is still going on.
         let left = [q.job for q in v if !q.done && q.gate != 1].len()
-        if left > 0 { y += pulse_line(mut b, if left == 1 { "At work…" } else { "At work on $left things…" }, x, y) }
+        if left > 0 { y += pulse_line(mut b, if left == 1 { "At work…" } else { "At work on $left things…" }, x, y, top, room) }
     } else if busy is .Meeting {
         let m = atrium.ai.model(b.app)
         let load = if atrium.ai.chosen(b) is .Some(k) && b.ai.models[k].state is .Loading { "Loading ${atrium.llama.name(m).0}… ${(b.ai.models[k].part * 100.0).to_i64()}%" } else { "Getting ready…" }
-        y += pulse_line(mut b, "$load$timed", x, y)
+        y += pulse_line(mut b, "$load$timed", x, y, top, room)
         b.u.wake(1000.0)
     } else if busy is .Asking {
-        y += pulse_line(mut b, "${if far.is_empty() { "Thinking…" } else { "Reading… $far" }}$timed", x, y)
+        y += pulse_line(mut b, "${if far.is_empty() { "Thinking…" } else { "Reading… $far" }}$timed", x, y, top, room)
         b.u.wake(1000.0)
     } else if busy is .Folding {
-        y += pulse_line(mut b, "Making room in its memory: what came before is put into few words…${if far.is_empty() { "" } else { " $far" }}$timed", x, y)
+        y += pulse_line(mut b, "Making room in its memory: what came before is put into few words…${if far.is_empty() { "" } else { " $far" }}$timed", x, y, top, room)
         b.u.wake(1000.0)
-    } else if busy is .Hearing { y += pulse_line(mut b, "", x, y) }
+    } else if busy is .Hearing { y += pulse_line(mut b, "", x, y, top, room) }
     // A question nobody has answered yet, as at the end of a talk that was split there.
     if idle && loaded && n > 0 && b.ai.chats[i].error.is_empty() {
         let q = b.ai.chats[i].turns[n - 1].clone()
@@ -547,7 +547,7 @@ priv fn talk(mut b: Body, i: u64, t: atrium.app.Tab, id: str, x: f32, y0: f32, w
         let _ = b.u.small("Settings", x + 48.0 + bw + sw, y + eh + 20.0, .Vitals("ai"))
         y += all + 10.0
     }
-    if !loaded { y += pulse_line(mut b, "Fetching what was said…", x, y) }
+    if !loaded { y += pulse_line(mut b, "Fetching what was said…", x, y, top, room) }
     y - y0
 }
 
@@ -620,8 +620,8 @@ priv fn linked(b: Body, s: str) -> str {
 }
 
 /// A small heart that beats while something is going on.
-priv fn pulse_line(mut b: Body, say: str, x: f32, y: f32) -> f32 {
-    b.movers.push(.Heart { x, y: y + 5.0, h: 18.0 })
+priv fn pulse_line(mut b: Body, say: str, x: f32, y: f32, top: f32, room: f32) -> f32 {
+    b.movers.push(.Heart { x, y: y + 5.0, h: 18.0, top, low: top + room })
     let c = b.u.s.soft
     if !say.is_empty() { let _ = b.u.word(vein.SOFT, 13.0, say, x + 26.0, y + 14.0, 400.0, c) }
     32.0
@@ -775,7 +775,7 @@ fn ai_do(mut b: Body, cmd: str, arg: str, val: str) needs { std.sys.Fs } {
         "secret" => { if !val.trim().is_empty() { let v = val.trim().clone(); b.ai.keys.insert(arg.clone(), v.clone()); b.asks.push(atrium.app.Fx { name: "secret", args: [arg.clone(), v] }); if arg == "brave" || arg == "marginalia" { () } else if arg.starts_with("srv-") { let s = arg[4..arg.len()].clone(); atrium.ai.change_kin(mut b, s, "", "") } else if arg == "pdf" { atrium.ai.change_kin(mut b, "pdf", "", "") } else { atrium.ai.changed(mut b, "ai_url"); atrium.ai.ask_models(mut b) } }; return },
         // The greeting asks for one key, and that one answers from then on.
         "google" => { if !val.trim().is_empty() { atrium.app.set_pref(mut b.app, "ai_kind", "gemini"); atrium.body.send(mut b, .Ai { cmd: "secret", arg: "gemini" }, val) }; return },
-        "paste-key" => { b.u.want = arg.clone(); b.asks.push(atrium.app.Fx { name: "paste", args: [] }); return },
+        "paste-key" => { b.u.want = arg.clone(); b.asks.push(atrium.app.Fx { name: "paste", args: ["text"] }); return },
         "web" => { b.fs.push(atrium.app.Fx { name: "url", args: [arg.clone()] }); return },
         "unkey" => { let _ = b.ai.keys.remove(arg); b.asks.push(atrium.app.Fx { name: "secret", args: [arg.clone(), ""] }); if arg == "claude" || arg == "gemini" || arg == "open" { atrium.ai.changed(mut b, "ai_url") }; return },
         "pref" => { if atrium.app.pref(b.app, arg) != val.trim() { atrium.app.set_pref(mut b.app, arg, val.trim()); atrium.ai.changed(mut b, arg) }; return },

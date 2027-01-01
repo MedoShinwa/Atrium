@@ -66,6 +66,7 @@ const LOW: u8 = 24
 const GLYPH: u8 = 25
 const GIVEN: u8 = 26
 const WEB: u8 = 27
+const ZONE: u8 = 28
 
 // What Java is told.
 const ASK: u8 = 1
@@ -224,6 +225,8 @@ fn hear(mut s: Seat, mut p: Post, now: f64) needs { std.sys.Fs, std.sys.Clock, a
             GLYPH => borrow(mut s, mut p),
             GIVEN => { let f = p.text(); s.drain(); atrium.disk.given(mut s.o.d, mut s.o.b, f) },
             WEB => { let code = p.int(); let why = p.text(); atrium.ai.web_ended(mut s.o.b, code, why) },
+            // The traveller's new time, or summer time.
+            ZONE => { let z = p.int(); if z != s.o.b.app.zone { s.o.d.zone = z; s.o.b.app.zone = z; s.o.b.dirty = true } },
             // Nothing that is known: what follows can't be read either.
             _ => p.at = p.v.len(),
         }

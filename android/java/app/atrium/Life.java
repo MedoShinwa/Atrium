@@ -78,7 +78,31 @@ final class Life extends Thread implements Net.Ear, Choreographer.FrameCallback 
 
   static synchronized boolean alive() { return one != null && !one.dead; }
 
-  static double now() { return System.nanoTime() / 1.0e6; }
+  // ── Time ──────────────────────────────────────────────────────────────────────────────────
+
+  /**
+   * What lies between the clock of the screen, which begins anew with every start of the device, and the
+   * date. The app knows one clock only: what moves and what is written down with a date are told the same.
+   */
+  private static volatile double apart = System.currentTimeMillis() - mono();
+
+  private static double mono() { return System.nanoTime() / 1.0e6; }
+
+  /** A moment on the clock of the screen, in milliseconds since 1970. */
+  static double date(double mono) { return mono + apart; }
+
+  static double now() { return date(mono()); }
+
+  /** Minutes east of Greenwich, with summer time. */
+  static int zone() { return TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000; }
+
+  /** Looks at the calendar again: the other clock stands still while the device sleeps, and people set the time. */
+  private void align() {
+    double d = System.currentTimeMillis() - mono(), off = d - apart;
+    if (Math.abs(off) < 400) return;
+    apart = d;
+    last += off;
+  }
 
   static File home(Context c) { return new File(c.getFilesDir(), "Atrium"); }
 
@@ -89,7 +113,7 @@ final class Life extends Thread implements Net.Ear, Choreographer.FrameCallback 
     back.post(new Runnable() {
       @Override public void run() {
         beat = Choreographer.getInstance();
-        Mail m = new Mail().text(home(c).getPath()).text(docs(c).getPath()).i32(TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000);
+        Mail m = new Mail().text(home(c).getPath()).text(docs(c).getPath()).i32(zone());
         fonts(m);
         if (first != null) m.add(first);
         last = now();
@@ -130,9 +154,9 @@ final class Life extends Thread implements Net.Ear, Choreographer.FrameCallback 
 
   @Override public int waiting() { return waiting; }
 
-  private final Runnable turner = new Runnable() { @Override public void run() { turn(now()); } };
+  private final Runnable turner = new Runnable() { @Override public void run() { align(); turn(now()); } };
 
-  @Override public void doFrame(long nanos) { framed = false; turn(nanos / 1.0e6); }
+  @Override public void doFrame(long nanos) { framed = false; align(); turn(date(nanos / 1.0e6)); }
 
   /** One turn of the app, and what follows from it. */
   private void turn(double t) {

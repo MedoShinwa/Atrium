@@ -329,6 +329,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Th
                     }
                     continue
                 },
+                // What lies on the clipboard, and which keys are kept.
+                "onclip" => { q.clip = rest; continue },
+                "keyring" => { let o: str = ""; q.o.b.ai.keys.for_each { k, x => o.push(" $k=[$x]") }; say("keys:$o; field ${if q.o.b.u.input is .Some(i) { "${i.key} [${i.text}]" } else { "none" }}\n"); continue },
                 "key-of" => { q.o.b.ai.keys.insert(v[1].clone(), v[2].clone()); continue },
                 "vitals" => atrium.body.send(mut q.o.b, .Vitals(v[1].clone()), ""),
                 "plug" => atrium.body.send(mut q.o.b, .Plug(v[1].clone()), ""),

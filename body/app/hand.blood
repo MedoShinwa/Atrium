@@ -198,7 +198,11 @@ pub fn down(mut b: Body, x: f32, y: f32, btn: u8, clicks: u64, touch: bool, mods
     let p = Press { z: z.clone(), x0: x, y0: y, x, y, t: b.app.now, btn, touch, moved: false, doing: .Wait, trail: [(b.app.now, x, y)], last: b.app.now, mods, clicks }
     // Pressing anywhere else finishes what was being typed.
     let same = if z.hit is .Slot(i) { b.u.input is .Some(n) && i < b.u.slots.len() && n.key == b.u.slots[i].key } else { false }
-    if !same && !(z.hit is .Tap(.Do(d)) && d.starts_with("find-")) { commit(mut b) }
+    // The menu of a field is part of it: what is chosen there is meant for the field, which would
+    // otherwise be gone by then. So is the button that pastes into it.
+    let own_menu = b.app.menu is .Some(_)
+    let own_paste = z.hit is .Tap(.Ai { cmd, arg }) && cmd == "paste-key" && b.u.input is .Some(n) && n.key == arg
+    if !same && !own_menu && !own_paste && !(z.hit is .Tap(.Do(d)) && d.starts_with("find-")) { commit(mut b) }
     if !(z.hit is .Tap(.Do(d)) && d.starts_with("comp:")) { b.comp = .None }
     focus_group(mut b, x, y)
     if btn == 2 {
@@ -828,7 +832,7 @@ pub fn key(mut b: Body, k: str, mods: u8) needs { std.sys.Fs } {
         match k {
             "C" => { copy(mut b, false); return },
             "X" => { copy(mut b, true); return },
-            "V" => { b.asks.push(atrium.app.Fx { name: "paste", args: [] }); return },
+            "V" => { ask_paste(mut b); return },
             "A" => { select_all(mut b); return },
             "Z" => { if b.u.input is .None { undo(mut b, true) }; return },
             "Y" => { if b.u.input is .None { undo(mut b, false) }; return },
@@ -1072,7 +1076,7 @@ priv fn own(mut b: Body, id: str, val: str) -> bool needs { std.sys.Fs } {
     match id {
         "cut" => { b.app.menu = .None; copy(mut b, true) },
         "copy" => { b.app.menu = .None; copy(mut b, false) },
-        "paste" => { b.app.menu = .None; b.asks.push(atrium.app.Fx { name: "paste", args: [] }) },
+        "paste" => { b.app.menu = .None; ask_paste(mut b) },
         "all" => { b.app.menu = .None; select_all(mut b) },
         "copy-read" => { b.app.menu = .None; copy_read(mut b) },
         "copy-whole" => { b.app.menu = .None; let was = b.pick.clone(); pick_whole(mut b); copy_read(mut b); b.pick = was },
@@ -1165,17 +1169,33 @@ priv fn copy(mut b: Body, cut: bool) needs { std.sys.Fs } {
     if !t.is_empty() { b.asks.push(atrium.app.Fx { name: "copy", args: [t] }) }
 }
 
+/// Asks for what lies on the clipboard. Into a line of text only words can go.
+pub fn ask_paste(mut b: Body) { b.asks.push(atrium.app.Fx { name: "paste", args: if b.u.input is .Some(_) { ["text"] } else { [] } }) }
+
+/// Whether a field takes a key, which is never shown again.
+priv fn secretive(s: atrium.ui.Slot) -> bool { s.blur is .Ai { cmd, .. } && (cmd == "secret" || cmd == "google") }
+
+/// A key as it is meant, without what came along when it was copied. Several headers stay apart.
+priv fn bare_key(t: str, lines: bool) -> str {
+    let s = t.replace("\u{200b}", "").replace("\u{feff}", "").replace("\u{a0}", " ").trim().clone()
+    if lines { std.text.join([l.trim().clone() for l in s.split("\n") if !l.trim().is_empty()], "; ") } else { s.replace("\n", "").replace("\t", "") }
+}
+
 pub fn pasted(mut b: Body, t0: str) needs { std.sys.Fs } {
     let t = t0.replace("\r\n", "\n").replace("\r", "\n")
     if t.is_empty() { return }
     b.dirty = true
     if b.u.input is .Some(q) {
-        // A key that was pasted is complete, so it is kept at once.
-        let key = q.key == "tour:key"
-        put_field(mut b, if key { t.trim().clone() } else { t })
-        if key { commit(mut b) }
+        // A key that was pasted is complete, so it is kept at once, unless it was put into the middle
+        // of something.
+        let key = secretive(q.slot)
+        let whole = std.num.min(q.a, q.b) == 0 && std.num.max(q.a, q.b) >= q.text.len()
+        put_field(mut b, if key { bare_key(t, q.key.starts_with("kin:key:")) } else { t })
+        if key && whole { commit(mut b) }
         return
     }
+    // With a window of the app open and no field in it chosen, nothing may slip into the page below.
+    if b.app.modal is .Some(_) || b.app.pal is .Some(_) { return }
     if b.card is .Some(e0) { let e = e0.clone(); e.insert(t, b.app.now); b.card = .Some(e); return }
     if chat_long(mut b, t) { return }
     let .Some(i) = ed_here(mut b) else { return }
@@ -1326,6 +1346,15 @@ priv fn one(mut b: Body, f: atrium.app.Fx) needs { std.sys.Fs } {
 
 /// Timers that are due, and everything else that waits for a moment.
 pub fn tide(mut b: Body, now: f64) needs { std.sys.Fs } {
+    // Someone has set the clock back: what waits for a moment doesn't wait the longer for it.
+    if now < b.app.now - 1000.0 {
+        let d = b.app.now - now
+        for i in 0..b.timers.len() { b.timers[i].0 -= d; b.timers[i].2 -= d }
+        b.tip_at = 0.0
+        b.last_key = std.f64.min(b.last_key, now)
+        // A new picture finds new moments for everything that moves.
+        b.dirty = true
+    }
     b.app.now = now
     b.u.now = now
     if b.tip_at > 0.0 && now >= b.tip_at { rest(mut b) }
@@ -1446,4 +1475,9 @@ pub fn sheet(mut b: Body, path: str, w: u64, h: u64, k: f32, at: f32) -> (Vec<u3
     for p in doc.puts { last = std.f32.max(last, p.y + p.h) }
     for q in doc.backs { last = std.f32.max(last, q.y + q.h) }
     (s.px, if cut >= std.f32.min(doc.h, last - 1.0) { -1.0 } else { cut })
+}
+
+test "a pasted key loses what came along with it" {
+    assert bare_key(" AQ.abc-1\n", false) == "AQ.abc-1" && bare_key("AIza\nSy\t1\u{200b}", false) == "AIzaSy1"
+    assert bare_key("X-Key: 1\n\n Authorization: Token t \n", true) == "X-Key: 1; Authorization: Token t"
 }
