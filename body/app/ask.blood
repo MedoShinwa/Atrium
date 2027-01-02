@@ -1,0 +1,663 @@
+/// The star beside the number of the page: one asks about the page one is looking at. The question is
+/// put in a small window that hangs from the star, or in a panel beside the pages. Only the question
+/// and the answer stand there. Underneath it is a talk like any other: its pages, its tools and what
+/// they gave are in the list of talks.
+namespace atrium.body
+
+/// One such window, kept for each tab: what it is about, which talk it goes on with, and how far it is
+/// open. `t0` is when it began to open or to close, 0 when it is at rest. `from` is the first turn of
+/// the talk whose pictures still show the file as it is, `NEVER` when none does; `due` says that it was
+/// shut before the answer was there.
+pub struct Star { tab: u64, path: str, id: str, open: bool, t0: f64, follow: bool, rest: f32, at: (f32, f32, f32), hung: u64, box: (f32, f32, f32, f32), drawn: u64, from: u64, due: bool }
+
+const NEVER: u64 = 1 << 50
+
+/// The page to write on in such a window has this number and that of its tab.
+const STARS: u64 = 1 << 40
+
+const OPENS: f64 = 380.0
+const SHUTS: f64 = 190.0
+
+/// Whether the panel beside the pages is wanted instead of the small window.
+priv fn docked(b: Body) -> bool { atrium.app.pref(b.app, "ai_place") == "side" }
+
+/// The colour of the other mind, whatever the theme.
+priv fn violet(b: Body) -> u32 { if b.u.s.dark { 0xFF9B7BFF } else { 0xFF7347E8 } }
+
+priv fn star_of(b: Body, tab: u64) -> Option<u64> { b.stars.find_index { q => q.tab == tab } }
+
+/// The one that gets what is typed: it belongs to the tab in front, and its page has the caret.
+priv fn star_here(b: Body) -> Option<u64> {
+    if b.stars.len() == 0 { return .None }
+    let .Some(t) = atrium.app.tab_of(b.app) else { return .None }
+    let id = t.id
+    let .Some(k) = b.stars.find_index({ q => q.open && q.tab == id }) else { return .None }
+    if !(t.at is .File(p) && p == b.stars[k].path) { return .None }
+    if b.eds.find_index({ e => e.id == STARS + id && e.focused }) is .Some(_) { .Some(k) } else { .None }
+}
+
+/// Whether a talk is open beside some page.
+pub fn star_shows(b: Body, id: str) -> bool { b.stars.find_index({ q => q.open && q.id == id && q.drawn + 2 >= b.u.frame }) is .Some(_) }
+
+/// Whether any is.
+pub fn star_out(b: Body) -> bool { b.stars.find_index({ q => q.open }) is .Some(_) }
+
+/// AI was switched off: no star, no window.
+pub fn stars_gone(mut b: Body) { b.stars = []; b.dirty = true }
+
+// ── Opening and closing ─────────────────────────────────────────────────────────────────────
+
+/// The talk about a file goes on where it was, as long as the app runs.
+priv fn star_talk(mut b: Body, path: str) -> str {
+    if b.starred.get_cloned_str(path) is .Some(v) { return v }
+    let n = atrium.app.chat_id(mut b.app)
+    b.starred.insert(path.clone(), n.clone())
+    n
+}
+
+priv fn star_make(mut b: Body, tab: u64, path: str) -> u64 {
+    if star_of(b, tab) is .Some(k) {
+        if b.stars[k].path != path { let id = star_talk(mut b, path); b.stars[k].path = path.clone(); b.stars[k].id = id; b.stars[k].follow = true; b.stars[k].from = NEVER; b.stars[k].due = false }
+        return k
+    }
+    let id = star_talk(mut b, path)
+    b.stars.push(Star { tab, path: path.clone(), id, open: false, t0: 0.0, follow: true, rest: 0.0, at: (0.0, 0.0, 0.0), hung: 0, box: (0.0, 0.0, 0.0, 0.0), drawn: 0, from: 0, due: false })
+    b.stars.len() - 1
+}
+
+/// The star was pressed, or its key.
+fn star_flip(mut b: Body, tab: u64) needs { std.sys.Fs } {
+    if !atrium.ai.on(b.app) { return }
+    let .Some(q) = atrium.app.where_tab(b.app, tab) else { return }
+    let .File(p0) = b.app.groups[q.0].tabs[q.1].at else { return }
+    let p = p0.clone()
+    if !atrium.md.paged(atrium.app.ext_of(p)) { return }
+    let k = star_make(mut b, tab, p)
+    if b.stars[k].open { star_shut(mut b, k) } else { star_open(mut b, k) }
+}
+
+priv fn star_open(mut b: Body, k: u64) needs { std.sys.Fs } {
+    // There is one window; panels stay with their pages.
+    if !docked(b) { for i in 0..b.stars.len() { if i != k && b.stars[i].open { star_shut(mut b, i) } } }
+    commit(mut b)
+    b.dirty = true
+    b.pick = .None
+    b.stars[k].open = true
+    b.stars[k].t0 = b.app.now
+    b.stars[k].follow = true
+    b.stars[k].due = false
+    let (tab, id) = (b.stars[k].tab, b.stars[k].id.clone())
+    let _ = atrium.ai.chat_of(mut b, id)
+    let e = pen_of(mut b, STARS + tab, id)
+    b.eds[e].focused = true
+    b.last_key = b.app.now
+    atrium.ai.ask_models(mut b)
+    atrium.ai.befriend(mut b, false)
+    if b.app.droid { b.asks.push(atrium.app.Fx { name: "keyboard", args: ["on"] }) }
+}
+
+priv fn star_shut(mut b: Body, k: u64) {
+    if !b.stars[k].open { return }
+    b.dirty = true
+    b.stars[k].open = false
+    b.stars[k].t0 = b.app.now
+    b.stars[k].due = star_busy(b, k)
+    star_rest(mut b, k)
+}
+
+/// Whether an answer is on its way.
+priv fn star_busy(b: Body, k: u64) -> bool { let id = b.stars[k].id.clone(); if atrium.ai.index(b, id) is .Some(i) { !(b.ai.chats[i].busy is .No) || b.ai.chats[i].queue.len() > 0 && b.ai.chats[i].error.is_empty() } else { false } }
+
+/// A file has changed: pictures of its pages that a model has seen are old.
+pub fn star_stale(mut b: Body, path: str) { for k in 0..b.stars.len() { if b.stars[k].path == path { b.stars[k].from = NEVER } } }
+
+/// Its page no longer has the caret, and once it is shut nobody is listened to.
+priv fn star_rest(mut b: Body, k: u64) {
+    let (pen, id) = (STARS + b.stars[k].tab, b.stars[k].id.clone())
+    if !b.stars[k].open && atrium.ai.live_on(b, id) { atrium.ai.live_stop(mut b) }
+    if !b.stars[k].open { b.eds.retain { e => e.id != pen || !e.text.trim().is_empty() }; b.pens.retain { p => p.0 != pen } }
+    for e in 0..b.eds.len() { if b.eds[e].id == pen { b.eds[e].focused = false } }
+}
+
+/// From the window to the panel, or back. What was open stays open, in its new place.
+priv fn star_place(mut b: Body) needs { std.sys.Fs } {
+    let side = !docked(b)
+    b.app.menu = .None
+    atrium.app.set_pref(mut b.app, "ai_place", if side { "side" } else { "window" })
+    let .Some(t) = atrium.app.tab_of(b.app) else { return }
+    let id = t.id
+    for k in 0..b.stars.len() { b.stars[k].t0 = 0.0; if b.stars[k].open { if b.stars[k].tab == id { b.stars[k].t0 = b.app.now } else { b.stars[k].open = false } } }
+    if side && !(star_of(b, id) is .Some(k) && b.stars[k].open) { star_flip(mut b, id) }
+}
+
+/// Tabs that were closed take their window along.
+priv fn stars_kept(mut b: Body) {
+    if b.stars.len() == 0 { return }
+    let alive: Vec<u64> = []
+    for g in b.app.groups { for t in g.tabs { alive.push(t.id) } }
+    for k in 0..b.stars.len() { if !alive.contains(b.stars[k].tab) { b.stars[k].open = false; star_rest(mut b, k) } }
+    b.stars.retain { q => alive.contains(q.tab) }
+}
+
+/// How far it is out: 0 shut, 1 open. On its way out it goes a little too far and comes back.
+priv fn star_pose(mut b: Body, k: u64) -> f32 {
+    let (open, t0) = (b.stars[k].open, b.stars[k].t0)
+    if t0 == 0.0 { return if open { 1.0 } else { 0.0 } }
+    let e = ((b.app.now - t0) / (if open { OPENS } else { SHUTS })).to_f32()
+    if e >= 1.0 || e < 0.0 || atrium.app.pref(b.app, "motion") == "still" { b.stars[k].t0 = 0.0; return if open { 1.0 } else { 0.0 } }
+    b.u.led = b.app.now
+    b.u.wake(1.0)
+    if open { let q = e - 1.0; 1.0 + q * q * (2.1 * q + 1.1) } else { 1.0 - e * e * (3.0 - 2.0 * e) }
+}
+
+// ── Presses, the wheel, keys ────────────────────────────────────────────────────────────────
+
+/// What lies on top of everything takes presses and the wheel for itself.
+priv fn star_under(b: Body) -> bool { b.app.modal is .Some(_) || b.app.menu is .Some(_) || b.app.pal is .Some(_) }
+
+priv fn star_at(b: Body, x: f32, y: f32) -> Option<u64> {
+    if star_under(b) { return .None }
+    b.stars.find_index { q => q.open && q.drawn + 1 >= b.u.frame && x >= q.box.0 && y >= q.box.1 && x < q.box.0 + q.box.2 && y < q.box.1 + q.box.3 }
+}
+
+/// What a finger or the wheel moves at a point. Over a window that is its talk, never the pages below.
+priv fn scroll_under(b: Body, x: f32, y: f32) -> Option<u64> {
+    if star_at(b, x, y) is .Some(k) { let key = "star:${b.stars[k].tab}"; return b.u.scrolls.find_index { s => s.key == key && s.seen == b.u.frame } }
+    b.u.scroll_at(x, y)
+}
+
+/// Whether a press lies outside of the small window. It goes when that turns out to have been a click;
+/// whoever scrolls or marks something there keeps it.
+priv fn star_away(b: Body, hit: Option<atrium.ui.Hit>, x: f32, y: f32) -> bool {
+    if docked(b) || star_under(b) || !star_out(b) || star_at(b, x, y) is .Some(_) { return false }
+    match hit {
+        .Some(.Tap(.Ai { cmd, .. })) => cmd != "star",
+        .Some(.Tap(.Do(d))) => !d.starts_with("comp:"),
+        .Some(.Bar(_) | .Win(_) | .Caption) => false,
+        _ => true,
+    }
+}
+
+priv fn stars_shut(mut b: Body) { for k in 0..b.stars.len() { if b.stars[k].open && !docked(b) { star_shut(mut b, k) } } }
+
+/// Beside the pages it stays open, but a press on a page takes the keys back to that page.
+priv fn star_leave(mut b: Body, x: f32, y: f32) {
+    if !docked(b) || star_at(b, x, y) is .Some(_) { return }
+    if star_here(b) is .Some(k) { star_rest(mut b, k); b.dirty = true }
+}
+
+priv fn star_escape(mut b: Body) -> bool {
+    if star_under(b) { return false }
+    if star_here(b) is .Some(k) {
+        if atrium.ai.live_on(b, b.stars[k].id) { atrium.ai.live_stop(mut b); return true }
+        if docked(b) { star_rest(mut b, k); b.dirty = true; return true }
+    }
+    if docked(b) || !star_out(b) { return false }
+    stars_shut(mut b)
+    true
+}
+
+/// The button that leads back shuts it too, wherever it stands.
+priv fn star_back(mut b: Body) -> bool {
+    let .Some(t) = atrium.app.tab_of(b.app) else { return false }
+    let id = t.id
+    for k in 0..b.stars.len() { if b.stars[k].open && (b.stars[k].tab == id || !docked(b)) { star_shut(mut b, k); return true } }
+    false
+}
+
+/// Which page is in front in a tab, counted from 1.
+priv fn star_page(b: Body, tab: u64) -> u64 { if b.films.find_index({ f => f.id == tab }) is .Some(f) { b.films[f].page + 1 } else { 1 } }
+
+// ── Asking ──────────────────────────────────────────────────────────────────────────────────
+
+/// Sends what stands there, with the page as it is seen and the name of its file.
+priv fn star_send(mut b: Body, k: u64) needs { std.sys.Fs } {
+    let (tab, id, path) = (b.stars[k].tab, b.stars[k].id.clone(), b.stars[k].path.clone())
+    let .Some(e) = b.eds.find_index({ q => q.id == STARS + tab }) else { return }
+    let t = b.eds[e].text.trim().clone()
+    if t.is_empty() || !atrium.ai.lacks(b).is_empty() { return }
+    if atrium.ai.live_on(b, id) { atrium.ai.live_drop(mut b) }
+    let i = atrium.ai.chat_of(mut b, id)
+    if !b.ai.chats[i].loaded { return }
+    if b.ai.chats[i].pins.find_index({ p => !p.ready }) is .Some(_) { atrium.app.drip(mut b.app, "What is attached is still being read.", false); return }
+    let page = star_page(b, tab)
+    let name = if atrium.index.find(b.app.ix, path) is .Some(f) { atrium.index.link_text(b.app.ix, f, "") } else { path.clone() }
+    let word = if atrium.tools.kind_of(path) == "slides" { "slide" } else { "page" }
+    if b.stars[k].from == NEVER { b.stars[k].from = b.ai.chats[i].turns.len() }
+    atrium.ai.say_at(mut b, i, "$word $page of [[$name]] $t", path, "$page", b.stars[k].from)
+    b.stars[k].follow = true
+    let n = atrium.ed.Ed.new(STARS + tab, pen_name(STARS + tab, id), "")
+    n.source = true
+    n.focused = true
+    b.eds[e] = n
+    b.dirty = true
+}
+
+/// What the buttons of the window do.
+priv fn star_do(mut b: Body, cmd: str, arg: str) -> bool needs { std.sys.Fs } {
+    if cmd == "star-place" { star_place(mut b); return true }
+    let tab: u64 = std.num.parse_u64(arg) ?? 0
+    if cmd == "star" { star_flip(mut b, tab); return true }
+    let .Some(k) = star_of(b, tab) else { return true }
+    let id = b.stars[k].id.clone()
+    match cmd {
+        "star-shut" => star_shut(mut b, k),
+        "star-send" => star_send(mut b, k),
+        // Nothing is asked about what was said before.
+        "star-new" => {
+            if atrium.ai.live_on(b, id) { atrium.ai.live_drop(mut b) }
+            let n = atrium.app.chat_id(mut b.app)
+            b.starred.insert(b.stars[k].path.clone(), n.clone())
+            b.stars[k].id = n.clone()
+            b.stars[k].follow = true
+            b.stars[k].from = 0
+            let _ = atrium.ai.chat_of(mut b, n)
+            let e = pen_of(mut b, STARS + tab, n)
+            b.eds[e].focused = true
+        },
+        "star-talk" => { if !docked(b) { star_shut(mut b, k) }; atrium.app.show_chat(mut b.app, id) },
+        "star-end" => b.stars[k].follow = true,
+        "star-stop" => if atrium.ai.index(b, id) is .Some(i) { b.ai.chats[i].queue = []; atrium.ai.stop(mut b, i) },
+        "star-again" => if atrium.ai.index(b, id) is .Some(i) { b.stars[k].follow = true; atrium.ai.retry(mut b, i) },
+        _ => return false,
+    }
+    true
+}
+
+// ── The bar ─────────────────────────────────────────────────────────────────────────────────
+
+/// The star itself.
+priv fn star_button(mut b: Body, tab: u64, p: str, x: f32, y: f32, s: f32) {
+    let sk = b.u.s
+    let mind = violet(b)
+    // The tab has gone on to another document: that one has a talk of its own.
+    if star_of(b, tab) is .Some(k) { if b.stars[k].path != p && !docked(b) { if b.stars[k].open { b.stars[k].open = false; star_rest(mut b, k) }; b.stars[k].t0 = 0.0; b.stars[k].due = false } }
+    let (on, pop): (bool, f32) = if star_of(b, tab) is .Some(k) {
+        b.stars[k].at = (x, y, s)
+        b.stars[k].hung = b.u.frame
+        let e = if b.stars[k].t0 > 0.0 { vein.within32(((b.app.now - b.stars[k].t0) / OPENS).to_f32(), 0.0, 1.0) } else { 1.0 }
+        (b.stars[k].open, if b.stars[k].open && atrium.app.pref(b.app, "motion") != "still" { std.f32.sin(e * 3.14159) * 4.0 } else { 0.0 })
+    } else { (false, 0.0) }
+    let hot = b.u.tap(x, y, s, s, ai_msg("star", "$tab"))
+    b.u.tip("Ask AI about this page")
+    b.u.l.round(x + 1.0, y + 1.0, s - 2.0, s - 2.0, 8.0, if on { vein.blend(sk.bg, mind, 0.22) } else { b.u.lit(false, hot) })
+    if on { b.u.l.ring(x + 1.0, y + 1.0, s - 2.0, s - 2.0, 8.0, 1.5, mind) }
+    let g: f32 = (if s > 34.0 { 20.0 } else { 17.0 }) + pop
+    let (ix, iy) = (x + (s - g) / 2.0, y + (s - g) / 2.0)
+    // Shut before the answer came, it says when that is there.
+    let due = !on && star_of(b, tab) is .Some(k) && b.stars[k].due
+    if on { b.u.solid("star", ix, iy, g, sk.ink) } else if due {
+        b.u.solid("star", ix, iy, g, vein.blend(sk.bg, mind, 0.45))
+        b.u.icon("star", ix, iy, g, mind)
+        if star_of(b, tab) is .Some(k) { if !star_busy(b, k) { b.u.l.round(x + s - 11.0, y + 3.0, 8.0, 8.0, 4.0, mind) } }
+    } else { b.u.icon("star", ix, iy, g, if hot { sk.ink } else { sk.soft }) }
+}
+
+// ── Where it stands ─────────────────────────────────────────────────────────────────────────
+
+/// Room that the panel takes from the pages of a tab: at the right, or below them where it is narrow.
+priv fn star_room(mut b: Body, t: atrium.app.Tab, p: str, w: f32, h: f32) -> (f32, f32) {
+    if b.stars.len() == 0 || !docked(b) || !atrium.ai.on(b.app) { return (0.0, 0.0) }
+    let .Some(k) = star_of(b, t.id) else { return (0.0, 0.0) }
+    // The panel stays when the tab goes on to another document.
+    if b.stars[k].open && b.stars[k].path != p { let live = star_pen_live(b, k); let _ = star_make(mut b, t.id, p); let id = b.stars[k].id.clone(); let e = pen_of(mut b, STARS + t.id, id); b.eds[e].focused = live }
+    if !b.stars[k].open { return (0.0, 0.0) }
+    star_size(w, h)
+}
+
+priv fn star_pen_live(b: Body, k: u64) -> bool { let id = STARS + b.stars[k].tab; b.eds.find_index({ e => e.id == id && e.focused }) is .Some(_) }
+
+priv fn star_size(w: f32, h: f32) -> (f32, f32) { if w >= 620.0 { (vein.within32(w * 0.34, 300.0, 430.0), 0.0) } else { (0.0, vein.within32(h * 0.46, std.f32.min(200.0, h * 0.6), 400.0)) } }
+
+/// The panel, at the edge of the pane. It comes from that edge and goes back there.
+priv fn star_panel(mut b: Body, t: atrium.app.Tab, x: f32, y: f32, w: f32, h: f32) {
+    if b.stars.len() == 0 || !docked(b) { return }
+    let .Some(k) = star_of(b, t.id) else { return }
+    if !b.stars[k].open && b.stars[k].t0 == 0.0 { return }
+    let e = std.f32.min(star_pose(mut b, k), 1.0)
+    if e <= 0.0 { return }
+    let (sw, sh) = star_size(w, h)
+    let side = sw > 0.0
+    let (bx, by, bw, bh) = if side { (x + w - sw + (1.0 - e) * (sw + 4.0), y + 5.0, sw - 6.0, h - 10.0) } else { (x + 5.0, y + h - sh + (1.0 - e) * (sh + 4.0), w - 10.0, sh - 5.0) }
+    let sk = b.u.s
+    let mind = violet(b)
+    let card = vein.blend(sk.side, mind, 0.05)
+    b.u.l.round(bx, by, bw, bh, 12.0, card)
+    b.u.l.ring(bx, by, bw, bh, 12.0, 1.2, vein.blend(sk.line, mind, 0.7))
+    let _ = b.u.zone(bx, by, bw, bh, .Block)
+    b.stars[k].box = (bx, by, bw, bh)
+    b.stars[k].drawn = b.u.frame
+    b.u.l.clip_to(bx + 1.0, by + 1.0, bw - 2.0, bh - 2.0)
+    star_inside(mut b, k, bx, by, bw, bh, card, true)
+    b.u.l.pop_clip()
+}
+
+/// The small window, over everything of the page. It grows out of the star it hangs from.
+fn star_window(mut b: Body) {
+    stars_kept(mut b)
+    if docked(b) { return }
+    for k in 0..b.stars.len() { if b.stars[k].open || b.stars[k].t0 > 0.0 { star_window_of(mut b, k) } }
+}
+
+priv fn star_window_of(mut b: Body, k: u64) {
+    let e = star_pose(mut b, k)
+    // Without its star nothing holds it: another tab is in front, or the page alone fills the window.
+    if b.stars[k].hung != b.u.frame || b.app.narrow && (b.app.left || b.app.right) { b.stars[k].t0 = 0.0; if b.stars[k].open { b.stars[k].open = false; star_rest(mut b, k) }; return }
+    if e <= 0.0 && !b.stars[k].open { return }
+    let sk = b.u.s
+    let mind = violet(b)
+    let (sx, sy, ss) = b.stars[k].at
+    let mid = sx + ss / 2.0
+    let w = std.f32.min(b.u.w - 16.0, 410.0)
+    let x = vein.within32(mid - w * 0.18, 8.0, std.f32.max(b.u.w - w - 8.0, 8.0))
+    let y = sy + ss + 9.0
+    let h = star_tall(mut b, k, w, std.f32.min(b.u.h - y - 12.0, 600.0))
+    // Its box on the way from the star to where it belongs.
+    let go = std.f32.min(e, 1.0)
+    let past = std.f32.max(e - 1.0, 0.0)
+    let (ww, hh) = (40.0 + (w - 40.0) * go + std.f32.min(w * past, 10.0), 14.0 + (h - 14.0) * go + std.f32.min(h * past, 14.0))
+    let (bx, by) = (mid - 20.0 + (x - mid + 20.0) * go - std.f32.min(w * past, 10.0) / 2.0, y - 4.0 * (1.0 - go))
+    let card = vein.blend(sk.side, mind, if sk.dark { 0.07 } else { 0.04 })
+    let edge = vein.blend(sk.line, mind, 0.85)
+    let a = (255.0 * vein.within32(e * 3.0, 0.0, 1.0)).to_u32()
+    let dark: u32 = if sk.dark { 0x000000 } else { 0x200008 }
+    for q in [(7.0f32, 0x1Au32), (4.0, 0x22), (2.0, 0x26)] { b.u.l.round(bx - q.0, by - q.0 + 4.0, ww + 2.0 * q.0, hh + 2.0 * q.0, 14.0 + q.0, dark | ((q.1 * a / 255) << 24)) }
+    b.u.l.round(bx - 2.0, by - 2.0, ww + 4.0, hh + 4.0, 16.0, vein.fade(mind, 60 * a / 255))
+    b.u.l.round(bx, by, ww, hh, 14.0, card)
+    b.u.l.ring(bx, by, ww, hh, 14.0, 1.5, edge)
+    // The corner that points at the star.
+    let px = vein.within32(mid, bx + 20.0, bx + ww - 20.0)
+    let from = b.u.l.mark()
+    b.u.l.path.point(px - 8.0, by + 2.0)
+    b.u.l.path.point(px, by - 6.5)
+    b.u.l.path.point(px + 8.0, by + 2.0)
+    b.u.l.path.end(true)
+    b.u.l.shape(from, card)
+    b.u.l.line(px - 7.5, by + 0.7, px, by - 6.5, 1.5, edge)
+    b.u.l.line(px, by - 6.5, px + 7.5, by + 0.7, 1.5, edge)
+    let _ = b.u.zone(bx, by, ww, hh, .Block)
+    b.stars[k].box = (bx, by, ww, hh)
+    b.stars[k].drawn = b.u.frame
+    b.u.l.clip_to(bx + 1.5, by + 1.5, ww - 3.0, hh - 3.0)
+    star_inside(mut b, k, x, y - 14.0 * (1.0 - e), w, h, card, false)
+    b.u.l.pop_clip()
+    // What is in it comes into view as it grows.
+    if e < 1.0 { b.u.l.round(bx + 1.5, by + 1.5, ww - 3.0, hh - 3.0, 12.5, vein.fade(card, (255.0 * (1.0 - e)).to_u32())) }
+}
+
+// ── What is in it ───────────────────────────────────────────────────────────────────────────
+
+priv fn star_head(b: Body) -> f32 { if b.app.touch { 48.0 } else { 42.0 } }
+
+/// How the page to write on is laid out: height of its words, and of all of it with what is attached.
+priv fn star_pen_size(mut b: Body, k: u64, w: f32) -> (f32, f32) {
+    let (tab, id) = (b.stars[k].tab, b.stars[k].id.clone())
+    let i = atrium.ai.chat_of(mut b, id)
+    let pen = pen_of(mut b, STARS + tab, id)
+    let st = style(b)
+    st.size = 14.5
+    let e = std.mem.replace(mut b.eds[pen], atrium.ed.Ed.new(0, "", ""))
+    e.source = true
+    let _ = e.layout(mut b.u.f, st, star_line(b, w), 0.0, 100000.0)
+    let th = std.f32.min(std.f32.max(e.all, 21.0), 116.0)
+    b.eds[pen] = e
+    let s = star_unit(b)
+    let rows = b.ai.chats[i].pins.len().to_f32()
+    (th, std.f32.max(th + 18.0, s + 4.0) + rows * ((if b.app.touch { 40.0 } else { 30.0 }) + 5.0) + 12.0)
+}
+
+priv fn star_unit(b: Body) -> f32 { if b.app.touch { 42.0 } else { 36.0 } }
+priv fn star_ears(b: Body) -> bool { atrium.ai.live_ok(b) || !atrium.ai.ear(b).is_empty() }
+/// Width of a written line.
+priv fn star_line(b: Body, w: f32) -> f32 { let s = star_unit(b); w - 24.0 - s - 8.0 - 40.0 - (if star_ears(b) { s } else { 10.0 }) }
+
+/// How tall the window wants to be, at most `most`. What is in it was measured when it was last drawn;
+/// if that turns out wrong it is drawn again before anyone sees it.
+priv fn star_tall(mut b: Body, k: u64, w: f32, most: f32) -> f32 {
+    let (_, ph) = star_pen_size(mut b, k, w)
+    let si = b.u.scroll_of("star:${b.stars[k].tab}")
+    std.f32.min(star_head(b) + b.u.scrolls[si].all + ph, std.f32.max(most, 150.0))
+}
+
+priv fn star_inside(mut b: Body, k: u64, x: f32, y: f32, w: f32, h: f32, card: u32, side: bool) {
+    let sk = b.u.s
+    let mind = violet(b)
+    let (tab, id) = (b.stars[k].tab, b.stars[k].id.clone())
+    let i = atrium.ai.chat_of(mut b, id)
+    let head = star_head(b)
+    let s = b.u.unit()
+    let cy = y + head / 2.0 + 1.0
+    if side { b.u.solid("spark", x + 14.0, cy - 9.0, 18.0, mind) } else { b.u.solid("star", x + 15.0, cy - 8.5, 17.0, sk.ink) }
+    let _ = b.u.word(vein.SOFT_BOLD, 14.5, "Ask AI", x + 41.0, cy, w - 100.0, sk.ink)
+    let bx = x + w - s - 8.0
+    b.u.button("x", "Close", bx, cy - s / 2.0, s, false, ai_msg("star-shut", "$tab"))
+    let empty = b.ai.chats[i].turns.len() == 0 && b.ai.chats[i].queue.len() == 0 && b.ai.chats[i].busy is .No
+    if !empty {
+        bx -= s
+        b.u.button("chat-new", "Ask something new: what was said here is left behind", bx, cy - s / 2.0, s, false, ai_msg("star-new", "$tab"))
+        bx -= s
+        b.u.button("cyborg", "Show the whole talk, with every step", bx, cy - s / 2.0, s, false, ai_msg("star-talk", "$tab"))
+    }
+    let (th, ph) = star_pen_size(mut b, k, w)
+    let key = "star:$tab"
+    let top = y + head
+    let room = std.f32.max(h - head - ph, 10.0)
+    let si = b.u.scroll_of(key)
+    let was = b.u.scrolls[si].all
+    if b.stars[k].follow { b.u.scrolls[si].at = std.f32.max(was - room, 0.0) }
+    let at = b.u.open(key, x, top, w - 3.0, room)
+    // Beside the pages a short talk stands at the bottom, by the line one writes on.
+    let low = if side && !empty { std.f32.max(room - was, 0.0) } else { 0.0 }
+    let all = star_said(mut b, k, i, x + 14.0, top - at + low, w - 28.0, top, room, card, side)
+    b.u.close(key, all)
+    if std.f32.abs(all - was) > 0.5 { b.u.again = true; b.u.wake(1.0) }
+    if b.stars[k].follow { b.u.scrolls[si].at = std.f32.max(all - room, 0.0) }
+    b.stars[k].rest = b.u.scrolls[si].at
+    if !b.stars[k].follow && all - room - b.u.scrolls[si].at > 40.0 {
+        let g: f32 = if b.app.touch { 38.0 } else { 30.0 }
+        let (gx, gy) = (x + w / 2.0 - g / 2.0, top + room - g - 6.0)
+        let hot = b.u.tap(gx, gy, g, g, ai_msg("star-end", "$tab"))
+        b.u.tip("To the last words")
+        b.u.l.round(gx, gy, g, g, g / 2.0, if hot { mind } else { sk.lift })
+        b.u.l.ring(gx, gy, g, g, g / 2.0, 1.0, sk.line)
+        b.u.icon("down", gx + g / 2.0 - 7.0, gy + g / 2.0 - 7.0, 14.0, if hot { 0xFFFFFFFF } else { sk.ink })
+    }
+    star_pen(mut b, k, i, x + 12.0, y + h - ph, w - 24.0, th, ph - 12.0, card)
+}
+
+/// Whether the view is at the end is a person's choice, as in any talk.
+priv fn star_scrolled(mut b: Body) {
+    for k in 0..b.stars.len() {
+        if !b.stars[k].open { continue }
+        let key = "star:${b.stars[k].tab}"
+        let .Some(s) = b.u.scrolls.find_index({ q => q.key == key }) else { continue }
+        let v = b.u.scrolls[s]
+        if v.at < b.stars[k].rest - 0.5 { b.stars[k].follow = false } else if v.at > b.stars[k].rest + 0.5 && v.at >= v.all - v.h - 20.0 { b.stars[k].follow = true }
+    }
+}
+
+/// One thing that was said, on a sheet beside who said it.
+priv fn star_bubble(mut b: Body, key: str, text: str, mine: bool, x: f32, y: f32, w: f32, top: f32, room: f32, card: u32, tab: u64) -> f32 {
+    let sk = b.u.s
+    let mind = violet(b)
+    let size: f32 = 14.5
+    let tw = w - 38.0 - 26.0
+    let h = if b.tall.get_cloned_str(key) is .Some(z) && z.0 == talk_sig(b, text, tw, size) { z.1 } else { let l = sheet_for(mut b, key, text, tw, size); b.leaves[l].doc.h }
+    star_face(mut b, mine, x, y + 4.0)
+    let bx = x + 38.0
+    b.u.l.round(bx, y, w - 38.0, h + 20.0, 11.0, if mine { vein.blend(card, mind, 0.2) } else { vein.blend(card, sk.ink, if sk.dark { 0.09 } else { 0.06 }) })
+    if mine { b.u.l.ring(bx, y, w - 38.0, h + 20.0, 11.0, 1.0, vein.blend(card, mind, 0.38)) }
+    let _ = said(mut b, key, text, bx + 13.0, y + 10.0, tw, size, top, room, STARS + tab)
+    h + 32.0
+}
+
+/// Who speaks: the person, or the model.
+priv fn star_face(mut b: Body, mine: bool, x: f32, y: f32) {
+    let sk = b.u.s
+    let c = if mine { sk.lift } else { violet(b) }
+    b.u.l.round(x, y, 28.0, 28.0, 14.0, c)
+    if mine { b.u.solid("person", x + 6.0, y + 6.0, 16.0, sk.soft) } else { b.u.solid("spark", x + 5.0, y + 5.0, 18.0, 0xFFFFFFFF) }
+}
+
+/// Three dots that say: in a moment.
+priv fn star_dots(mut b: Body, say: str, x: f32, y: f32, w: f32, card: u32) -> f32 {
+    let sk = b.u.s
+    let mind = violet(b)
+    star_face(mut b, false, x, y + 4.0)
+    let bx = x + 38.0
+    let bw = std.f32.min((if say.is_empty() { 0.0 } else { b.u.measure(vein.SOFT, 13.0, say) + 10.0 }) + 62.0, w - 38.0)
+    b.u.l.round(bx, y, bw, 36.0, 11.0, vein.blend(card, sk.ink, if sk.dark { 0.09 } else { 0.06 }))
+    let still = atrium.app.pref(b.app, "motion") == "still"
+    for i in 0..3u64 {
+        let u = if still { 0.6 } else { 0.5 + 0.5 * std.f64.sin(b.app.now / 190.0 - i.to_f64() * 0.9) }
+        let r = 2.4 + 1.5 * u.to_f32()
+        b.u.l.round(bx + 18.0 + i.to_f32() * 12.0 - r, y + 18.0 - r, 2.0 * r, 2.0 * r, r, vein.fade(mind, 110 + (145.0 * u).to_u32()))
+    }
+    if !still { b.u.wake(66.0) }
+    if !say.is_empty() { let _ = b.u.word(vein.SOFT, 13.0, say, bx + 56.0, y + 18.0, bw - 62.0, sk.soft) }
+    48.0
+}
+
+/// Everything above the line one writes on. Only what was asked and what was answered: the steps on the
+/// way there are in the talk itself.
+priv fn star_said(mut b: Body, k: u64, i: u64, x: f32, y0: f32, w: f32, top: f32, room: f32, card: u32, side: bool) -> f32 {
+    let sk = b.u.s
+    let (tab, id) = (b.stars[k].tab, b.stars[k].id.clone())
+    let y = y0 + 4.0
+    let lacks = atrium.ai.lacks(b)
+    if !lacks.is_empty() {
+        y += b.u.para(vein.SOFT, 13.5, "$lacks It takes a minute, and a key from Google is free.", x + 2.0, y, w - 4.0, sk.soft) + 12.0
+        let _ = b.u.words("Set it up", x + 2.0, y, true, .Vitals("ai"))
+        return y + (if b.app.touch { 42.0 } else { 34.0 }) + 12.0 - y0
+    }
+    if !b.ai.chats[i].loaded { return y + star_dots(mut b, "", x, y, w, card) - y0 }
+    let turns = std.mem.replace(mut b.ai.chats[i].turns, Vec.new<atrium.talk.Turn>())
+    let n = turns.len()
+    // The page a question was about is named when it was another than before.
+    let last = ""
+    for t in 0..n {
+        if atrium.talk.is_fold(turns[t]) || atrium.talk.brings(turns[t]) { continue }
+        let more = turns[t].bits.find_index({ q => q is .Call { .. } }) is .Some(_)
+        for q in 0..turns[t].bits.len() {
+            let .Text(z) = turns[t].bits[q] else { continue }
+            if z.trim().is_empty() { continue }
+            let key = "star:$id:$t:$q"
+            if turns[t].mine {
+                let (page, words) = atrium.ai.page_words(z)
+                if !last.is_empty() && !page.is_empty() && page != last { let _ = b.u.word(vein.SOFT, 11.5, star_cap(page), x + 40.0, y + 7.0, w - 40.0, sk.faint); y += 18.0 }
+                if !page.is_empty() { last = page }
+                y += star_bubble(mut b, key, words, true, x, y, w, top, room, card, tab)
+            } else if !more || z.len() > 260 { y += star_bubble(mut b, key, with_links(mut b, key, z), false, x, y, w, top, room, card, tab) }
+        }
+    }
+    b.ai.chats[i].turns = turns
+    for q in 0..b.ai.chats[i].queue.len() { let (_, words) = atrium.ai.page_words(b.ai.chats[i].queue[q].text); y += star_bubble(mut b, "star:$id:next:$q", words, true, x, y, w, top, room, card, tab) }
+    // What is coming in right now, as soon as it is the answer itself.
+    let busy = b.ai.chats[i].busy
+    let (told, done, of): (bool, u64, u64) = (false, 0, 0)
+    if std.mem.replace(mut b.ai.chats[i].live, .None) is .Some(l) {
+        done = l.done
+        of = l.of
+        let calls = l.bits.find_index({ v => v.what != 't' && v.what != 'h' }) is .Some(_)
+        if !calls && !(busy is .Folding) { for q in 0..l.bits.len() { if l.bits[q].what == 't' && !l.bits[q].text.trim().is_empty() { let key = "star:$id:live:$q"; let z = with_links(mut b, key, l.bits[q].text); y += star_bubble(mut b, key, z, false, x, y, w, top, room, card, tab); told = true } } }
+        b.ai.chats[i].live = .Some(l)
+    }
+    let far = if of > 0 && done < of { "Reading… ${done * 100 / of}%" } else { "" }
+    if busy is .Using {
+        let v = b.ai.chats[i].waits.clone()
+        let asks = false
+        for q in 0..v.len() { if v[q].gate == 1 { asks = true; y += asks_card(mut b, id, q, v[q], x, y, w) } }
+        if !asks { y += star_dots(mut b, "Working on it…", x, y, w, card) }
+    } else if busy is .Meeting {
+        let say = if atrium.ai.chosen(b) is .Some(m) && b.ai.models[m].state is .Loading { "Loading the model… ${(b.ai.models[m].part * 100.0).to_i64()}%" } else { "" }
+        y += star_dots(mut b, say, x, y, w, card)
+    } else if busy is .Folding { y += star_dots(mut b, "Making room in its memory…", x, y, w, card) } else if busy is .Asking | .Hearing { if !told { y += star_dots(mut b, far, x, y, w, card) } } else if b.ai.chats[i].queue.len() > 0 && b.ai.chats[i].error.is_empty() { y += star_dots(mut b, "Looking at the page…", x, y, w, card) }
+    if !b.ai.chats[i].error.is_empty() {
+        let e = b.ai.chats[i].error.clone()
+        let eh = std.f32.max(b.u.para(vein.SOFT, 13.0, e, -9000.0, 0.0, w - 54.0, sk.ink), 18.0)
+        let bh: f32 = if b.app.touch { 34.0 } else { 24.0 }
+        b.u.l.round(x, y, w, eh + bh + 32.0, 11.0, vein.blend(card, sk.warn, 0.13))
+        b.u.l.ring(x, y, w, eh + bh + 32.0, 11.0, 1.0, sk.warn)
+        b.u.icon("c-warning", x + 13.0, y + 12.0, 15.0, sk.warn)
+        let _ = b.u.para(vein.SOFT, 13.0, e, x + 38.0, y + 10.0, w - 54.0, sk.ink)
+        let aw = b.u.measure(vein.SOFT_BOLD, 12.0, "Try again") + 20.0
+        let _ = b.u.small("Try again", x + 38.0 + aw, y + eh + 20.0, ai_msg("star-again", "$tab"))
+        let sw = b.u.measure(vein.SOFT_BOLD, 12.0, b.u.say("Settings")) + 20.0
+        let _ = b.u.small("Settings", x + 46.0 + aw + sw, y + eh + 20.0, .Vitals("ai"))
+        y += eh + bh + 44.0
+    }
+    if n == 0 && y == y0 + 4.0 { if !side { return 0.0 }; let say = if atrium.app.pref(b.app, "ai_web") == "on" { "It sees the page you are on, and can read the rest of the file, your notes and the web." } else { "It sees the page you are on, and can read the rest of the file and your notes." }; y += b.u.para(vein.SOFT, 13.0, b.u.say(say), x + 2.0, y, w - 4.0, sk.faint) + 8.0 }
+    y - y0
+}
+
+priv fn star_cap(s: str) -> str { if s.is_empty() { "" } else { "${std.text.upper(s[0..1].clone())}${s[1..s.len()]}" } }
+
+/// The line one writes on, with what goes along above it and the button that sends at its right.
+priv fn star_pen(mut b: Body, k: u64, i: u64, x: f32, y0: f32, w: f32, th: f32, h0: f32, card: u32) {
+    let sk = b.u.s
+    let mind = violet(b)
+    let (tab, id) = (b.stars[k].tab, b.stars[k].id.clone())
+    let me = STARS + tab
+    let (y, h) = (y0, h0)
+    let pins = b.ai.chats[i].pins.clone()
+    let rh: f32 = if b.app.touch { 40.0 } else { 30.0 }
+    for q in 0..pins.len() { let cw = pin_width(mut b, pins[q], w); pin_chip(mut b, id, q, pins[q], x, y, cw, rh); y += rh + 5.0; h -= rh + 5.0 }
+    let pen = pen_of(mut b, me, id)
+    let s = star_unit(b)
+    let front = atrium.app.tab_of(b.app) is .Some(t) && t.id == tab
+    let live = b.eds[pen].focused && front && b.u.input is .None && !star_under(b)
+    let fw = w - s - 8.0
+    b.u.l.round(x, y, fw, h, 12.0, vein.blend(card, sk.bg, 0.55))
+    b.u.l.ring(x, y, fw, h, 12.0, if live { 1.5 } else { 1.0 }, if live { vein.blend(sk.line, mind, 0.75) } else { sk.line })
+    b.u.solid("spark", x + 11.0, y + h / 2.0 - 9.0, 18.0, mind)
+    let e = std.mem.replace(mut b.eds[pen], atrium.ed.Ed.new(0, "", ""))
+    let tw = star_line(b, w + 24.0)
+    let ex = x + 38.0
+    let ey = y + (h - th) / 2.0
+    let off: f32 = 0.0
+    if e.caret() is .Some(q) { if q.1 + q.2 > th { off = q.1 + q.2 - th } }
+    b.u.l.clip_to(ex - 4.0, ey - 2.0, tw + 8.0, th + 4.0)
+    let n0 = b.u.zones.len()
+    let q = atrium.leaf.editor(mut b.u, mut b.g, e, ex, ey - off)
+    b.u.zones.truncate(n0)
+    let page = star_page(b, tab)
+    let kind = if atrium.tools.kind_of(b.stars[k].path) == "slides" { "slide" } else { "page" }
+    if e.text.is_empty() { let long = "Ask about $kind $page…"; let say = if b.u.measure(vein.SOFT, 14.5, long) <= tw { long } else { "Ask…" }; let _ = b.u.word(vein.SOFT, 14.5, say, ex, ey + th / 2.0, tw, sk.faint) }
+    b.u.l.pop_clip()
+    let _ = b.u.zone(x, y, ex + tw + 6.0 - x, h, .Edit(me))
+    if live { if q is .Some(c) { if c.1 + c.2 > ey && c.1 < ey + th { atrium.ui.caret(mut b.u, c.0, c.1 + (c.2 - e.size * 1.36) / 2.0, e.size * 1.36) } } }
+    b.pens.retain { p => p.0 != me }
+    b.pens.push((me, ex, ey - off))
+    let blank = e.text.trim().is_empty()
+    b.eds[pen] = e
+    if star_ears(b) {
+        let mx = x + fw - s - 1.0
+        let my = y + h - s - 1.0
+        if atrium.ai.live_ok(b) || atrium.ai.live_on(b, id) { voice_button(mut b, id, mx, my, s) } else { let on = b.ai.mic.on && b.ai.mic.chat == id; b.u.button("mic", if on { "Write down what was said" } else { "Speak" }, mx, my, s, on, ai_msg("mic", id)) }
+    }
+    let busy = !(b.ai.chats[i].busy is .No) || b.ai.chats[i].queue.len() > 0 && b.ai.chats[i].error.is_empty()
+    let (bx, by) = (x + w - s, y + h - s - 0.5)
+    // While it is at work the button stops it, unless there is something new to ask.
+    if busy && blank {
+        let hot = b.u.tap(bx, by, s, s, ai_msg("star-stop", "$tab"))
+        b.u.tip("Stop")
+        b.u.l.round(bx, by, s, s, s / 2.0, if hot { sk.lift } else { card })
+        b.u.l.ring(bx, by, s, s, s / 2.0, 1.5, mind)
+        b.u.l.round(bx + s / 2.0 - 5.0, by + s / 2.0 - 5.0, 10.0, 10.0, 2.0, mind)
+    } else {
+        let can = !blank && atrium.ai.lacks(b).is_empty()
+        let hot = b.u.tap(bx, by, s, s, ai_msg("star-send", "$tab"))
+        b.u.tip(if atrium.app.pref(b.app, "ai_enter") == "on" { "Send (Enter)" } else { "Send (Ctrl + Enter)" })
+        b.u.l.round(bx, by, s, s, s / 2.0, if can { if hot { vein.blend(mind, sk.ink, 0.16) } else { mind } } else { sk.lift })
+        b.u.solid("plane", bx + s / 2.0 - 8.0, by + s / 2.0 - 8.5, 17.0, if can { 0xFFFFFFFF } else { sk.faint })
+    }
+}
+
+test "what a question says about its page is found again" {
+    assert atrium.ai.page_words("page 5 of [[L8. Disorders.pdf]] what hormone?") == ("page 5", "what hormone?")
+    assert atrium.ai.page_words("slide 12 of [[a/b.pptx]] why") == ("slide 12", "why")
+    assert atrium.ai.page_words("page of history") == ("", "page of history")
+    assert atrium.ai.page_words("page 5 of the book") == ("", "page 5 of the book")
+    assert atrium.ai.page_words("page 5 of [[x.pdf") == ("", "page 5 of [[x.pdf")
+    assert atrium.ai.page_words("") == ("", "")
+}

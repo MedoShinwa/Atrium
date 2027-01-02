@@ -7,7 +7,7 @@ priv fn cm(id: str, name: str, icon: str, key: str, obsidian: str) -> Cmd { Cmd 
 
 /// `key` follows the brief; `obsidian` is what a hand trained on Obsidian expects.
 /// Whether a command makes sense with what is switched on.
-pub fn offered(a: App, c: Cmd) -> bool { !(c.id.starts_with("hand-") && !hand_on(a)) && !(c.id == "chat" && pref(a, "ai") != "on") }
+pub fn offered(a: App, c: Cmd) -> bool { !(c.id.starts_with("hand-") && !hand_on(a)) && !(c.id == "chat" && pref(a, "ai") != "on") && !(c.id == "star" && (pref(a, "ai") != "on" || !atrium.md.paged(ext_of(here(a))))) }
 
 pub fn commands() -> Vec<Cmd> {
     [
@@ -22,6 +22,7 @@ pub fn commands() -> Vec<Cmd> {
         cm("stem", "Stem cells: insert a template", "stem", "Mod+Shift+N", ""),
         cm("map", "Circulation: graph of every link", "map", "Mod+G", "Mod+G"),
         cm("chat", "Chat with cyborgs", "cyborg", "Mod+J", "Mod+J"),
+        cm("star", "Ask AI about this page", "star", "Mod+Shift+J", "Mod+Shift+J"),
         cm("assay", "Assay: search every cell", "search", "Mod+Shift+A", "Mod+Shift+F"),
         cm("tree", "Vascular tree: files", "tree", "Mod+Shift+E", ""),
         cm("markers", "Markers: tags", "marker", "", ""),
@@ -152,6 +153,7 @@ pub fn run(mut a: App, id: str) {
         "stem" => palette(mut a, .Stem),
         "map" => show(mut a, .Map, HERE),
         "chat" => chat(mut a),
+        "star" => fx(mut a, "star", []),
         "talks" => palette(mut a, .Talks),
         "assay" => { left(mut a, "assay"); fx(mut a, "focus", ["assay"]) },
         "tree" => left(mut a, "tree"),

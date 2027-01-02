@@ -13,6 +13,8 @@ Earlier talks stand at the left. Under the writing you choose the model, load it
 
 Files that an answer names are links: click one and it opens.
 
+**From a PDF.** The star beside the page number asks about the page you are looking at, in a small window or at the side. See [[Reading PDFs]].
+
 **Type by voice.** With a key for Gemini there is a microphone beside the writing. Press it and speak, in Arabic, English or both at once. The words appear while you speak, and nothing is sent until you send it.
 
 **Search the web.** In *Settings*, *Plugins*, switch on **Autopsy**. It is a search engine that runs on this device, and the model uses it when it needs to, or when you say *Look it up*. Words it searches for go to engines such as Google and Bing; the arrow beside it lets you choose which.

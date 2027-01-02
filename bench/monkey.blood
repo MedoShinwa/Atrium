@@ -12,7 +12,7 @@ const TALKS: str = "new new check words pages pin-file add-from send send send s
 const WITH: str = "models memory asks 0 1 2 3 0|once 0|all 0|no 1|once 1|0 1|1 Qwen3.5-9B Loyal-27B low off auto ask free search_notes echo"
 const SHOWS: str = "arrow black clear end eraser first grid grid ink laser last marker next next next next page pen prev white"
 const BITS: [str; 34] = ["a", "word ", "\n", "\n\n", "# ", "- ", "- [ ] ", "[[", "]]", "#tag ", "**", "`", "```\n", "$$x^2$$", "> ", "| a | b |\n|---|---|\n| 1 | 2 |\n", "القلب ", "عبر الأوردة", "é", "👩‍⚕️", "한글", "漢字", "\t", "![[", "[a](b)", "<b>", "---\n", "1. ", "==x==", "^1", "\\", "$$\\frac{a}{b}$$", "%%c%%", "👍🏽 "]
-const SETS: str = "theme=oxblood theme=chalk theme=arterial theme=venous theme=plasma theme=clot theme=hemoglobin motion=full motion=calm motion=still flow=off flow=calm flow=rich font=soft font=book font=mono size=13 size=24 width=40 width=110 lines=on lines=off props=show props=hide touchbar=off touchbar=auto pdf=paper pdf=film sort=name zoom=1 zoom=1.5 zoom=0.8 mode=live mode=source names=plain names=blood follow=on follow=off hand=on hand=off ai=on ai=on ai=on ai=off mcp=on mcp=off ai_kind=open ai_kind=claude ai_write=on ai_write=off ai_read=image ai_read=text ai_tools=on ai_tools=off ai_kind=gemini ai_kind=gemini alive=on alive=off beat=on beat=off rail=open rail=shut news=on news=off pdf_design=bold pdf_design= toured= turn=none"
+const SETS: str = "ai_place=side ai_place=window ai_place=side ai_place=window theme=oxblood theme=chalk theme=arterial theme=venous theme=plasma theme=clot theme=hemoglobin motion=full motion=calm motion=still flow=off flow=calm flow=rich font=soft font=book font=mono size=13 size=24 width=40 width=110 lines=on lines=off props=show props=hide touchbar=off touchbar=auto pdf=paper pdf=film sort=name zoom=1 zoom=1.5 zoom=0.8 mode=live mode=source names=plain names=blood follow=on follow=off hand=on hand=off ai=on ai=on ai=on ai=off mcp=on mcp=off ai_kind=open ai_kind=claude ai_write=on ai_write=off ai_read=image ai_read=text ai_tools=on ai_tools=off ai_kind=gemini ai_kind=gemini alive=on alive=off beat=on beat=off rail=open rail=shut news=on news=off pdf_design=bold pdf_design= toured= turn=none"
 
 pub fn monkey(mut q: Seat, mut net: Wired, seed: u64, count: u64, loud: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, std.sys.Stdio, std.sys.Net, atrium.disk.Walk } {
     let d = Dice { r: seed * 7919 + 12345 }
@@ -95,6 +95,23 @@ pub fn monkey(mut q: Seat, mut net: Wired, seed: u64, count: u64, loud: bool) ne
                 if d.roll(3) == 0 { pump(mut q, 520.0) }
                 for i in 1..5u64 { let k = i.to_f32() / 4.0; atrium.body.hand(mut q.o.b, .Move { x: x0 + (x - x0) * k, y: y0 + (y - y0) * k }); pump(mut q, 17.0) }
                 if d.roll(12) == 0 { atrium.body.hand(mut q.o.b, .Cancel) } else { atrium.body.hand(mut q.o.b, .Up { x, y, mods: 0 }) }
+            }
+        }
+        // The star above a document, and what is asked there.
+        if d.roll(9) == 0 && q.o.b.app.stage is .Ready && q.o.b.app.modal is .None {
+            let paged: Vec<u64> = []
+            for g in q.o.b.app.groups { for t in g.tabs { if t.at is .File(p) && atrium.md.paged(atrium.app.ext_of(p)) { paged.push(t.id) } } }
+            if paged.len() > 0 {
+                let t = paged[d.roll(paged.len())]
+                let c = ["star", "star", "star", "ask", "ask", "ask", "ask", "star-place", "star-new", "star-talk", "star-stop", "star-again", "star-end", "star-shut"][d.roll(14)].clone()
+                if loud { say("$step star $c $t\n") }
+                if c == "ask" {
+                    if atrium.app.where_tab(q.o.b.app, t) is .Some(at) { atrium.body.send(mut q.o.b, .ShowTab { g: at.0, i: at.1 }, ""); pump(mut q, 17.0) }
+                    if q.o.b.stars.find_index({ z => z.tab == t && z.open }) is .None { atrium.body.send(mut q.o.b, .Ai { cmd: "star", arg: "$t" }, ""); pump(mut q, 17.0) }
+                    let w = ["what hormone is it", "a table please", "quick", "quota", "a picture from there", "يا ترى quick", "long"][d.roll(7)].clone()
+                    atrium.body.hand(mut q.o.b, .Text(w))
+                    if d.roll(3) == 0 { atrium.body.hand(mut q.o.b, .Key { name: "Enter", mods: 0 }) } else { atrium.body.send(mut q.o.b, .Ai { cmd: "star-send", arg: "$t" }, "") }
+                } else { atrium.body.send(mut q.o.b, .Ai { cmd: c, arg: "$t" }, "") }
             }
         }
         // What holds the panes together, looked at after everything.

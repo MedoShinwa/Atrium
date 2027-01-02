@@ -99,6 +99,32 @@ pub fn Film.page_at(f: Film, y: f32) -> u64 {
     if n > 0 { n - 1 } else { 0 }
 }
 
+/// The page one is on: the one that fills most of a view `h` high that begins at `at`.
+pub fn Film.fullest(f: Film, first: u64, at: f32, h: f32) -> u64 {
+    if f.book.len() == 0 { return 0 }
+    let v: Vec<f32> = []
+    let y = f.top(first)
+    for i in first..f.count() { if y >= at + h { break }; let t = f.size(i).1; v.push(std.f32.min(y + t, at + h) - std.f32.max(y, at)); y += t + GAP }
+    first + fullest_of(v, first + v.len() == f.count())
+}
+
+/// Of pages that are seen equally well it is the first, and at the end of the film the last.
+priv fn fullest_of(v: [f32], end: bool) -> u64 {
+    let best: u64 = 0
+    for i in 0..v.len() { if v[i] > v[best] * 1.02 + 1.0 { best = i } }
+    if end && v.len() > 0 && v[v.len() - 1] >= v[best] * 0.98 - 1.0 { v.len() - 1 } else { best }
+}
+
+test "the page one is on is the one that fills the view" {
+    assert fullest_of([300.0, 460.0], false) == 1
+    assert fullest_of([500.0, 260.0], false) == 0
+    assert fullest_of([300.0, 300.0, 100.0], false) == 0
+    assert fullest_of([20.0, 300.0, 300.0], false) == 1
+    assert fullest_of([20.0, 300.0, 300.0], true) == 2
+    assert fullest_of([500.0, 200.0], true) == 0
+    assert fullest_of([], true) == 0
+}
+
 pub fn Film.ask(mut f: Film, what: u8, p: u64) { if f.wish.find_index({ q => q.0 == what && q.1 == p }) is .None { f.wish.push((what, p)) } }
 
 /// Fetches one thing that was missed. False when nothing was.

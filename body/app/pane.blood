@@ -6,7 +6,7 @@ pub struct Leaf { key: str, sig: u64, doc: atrium.doc.Doc, seen: u64 }
 /// A held pointer and what it is doing.
 pub enum Doing { Wait, Deal, Pan(u64), Field, Slide, Grip(u8), Bar { i: u64, grab: f32 }, Wall(u64), Write, Words, Handle(u8), Map(u8), Dish, Drag, Film, Read, Held, Dead }
 
-pub struct Press { z: atrium.ui.Zone, x0: f32, y0: f32, x: f32, y: f32, t: f64, btn: u8, touch: bool, moved: bool, doing: Doing, trail: Vec<(f64, f32, f32)>, last: f64, mods: u8, clicks: u64 }
+pub struct Press { z: atrium.ui.Zone, x0: f32, y0: f32, x: f32, y: f32, t: f64, btn: u8, touch: bool, moved: bool, doing: Doing, trail: Vec<(f64, f32, f32)>, last: f64, mods: u8, clicks: u64, away: bool = false }
 
 /// What completes the word being typed: a cell after `[[`, a marker after `#`.
 pub struct Comp { from: u64, to: u64, at: u64, list: Vec<(str, str, str)>, tag: bool }
@@ -104,6 +104,9 @@ pub struct Body {
     ai: atrium.ai.Ai
     /// Where a tab's page for questions was drawn, and the pieces of its talk with their heights.
     pens: Vec<(u64, f32, f32)>
+    /// Windows that hang from a star above a document, and the talk about each file.
+    stars: Vec<Star>
+    starred: Map<str, str>
     lays: Vec<Lay>
     tall: Map<str, (u64, f32)>
 }
@@ -121,7 +124,7 @@ pub fn Body.new() -> Body {
         swell: .None, grow: 0.0, was: [], dark: atrium.dark.Room.new(), found: Found { key: "", sig: 0, q: "", cased: false, hits: [], go: false, met: false, from: .None }, sought: "",
         app: atrium.app.App.new(), u: atrium.ui.Ui.new(), g: atrium.leaf.Gallery.new(), eds: [], card: .None, leaves: [], folds: Map.new(), timers: [], fs: [], asks: [], scene: atrium.graph.Scene.new(),
         small: atrium.flow.Stream.new(), wide: atrium.flow.Stream.new(), drifts: [], movers: [], press: .None, comp: .None, pick: .None, active: true, dirty: true, tip_at: 0.0, tip: .None, tick: 0.0, marks: [], films: [], show: .None, guests_at: (0, 0.0), kept: [],
-        base: "", seen: Map.new(), banked: Map.new(), menu_at: -1, last_key: 0.0, quit: false, goto: .None, top_line: 0, looked: "", win: (0, 0), panes: [], walls: [], knobs: [], mapped: 0, wire: atrium.wire.Wire.new(), shelf: [], ai: atrium.ai.Ai.new(), pens: [], lays: [], tall: Map.new(),
+        base: "", seen: Map.new(), banked: Map.new(), menu_at: -1, last_key: 0.0, quit: false, goto: .None, top_line: 0, looked: "", win: (0, 0), panes: [], walls: [], knobs: [], mapped: 0, wire: atrium.wire.Wire.new(), shelf: [], ai: atrium.ai.Ai.new(), pens: [], stars: [], starred: Map.new(), lays: [], tall: Map.new(),
     }
 }
 
@@ -167,6 +170,7 @@ pub fn frame(mut b: Body, w: u64, h: u64) {
     let now = b.app.now
     b.u.now = now
     let narrow = w.to_f32() / b.u.k < 900.0
+    b.app.slim = w.to_f32() / b.u.k < 680.0
     if narrow != b.app.narrow {
         b.app.narrow = narrow
         if narrow { b.app.left = false; b.app.right = false } else if b.app.stage is .Ready { b.app.left = true }
@@ -180,6 +184,7 @@ pub fn frame(mut b: Body, w: u64, h: u64) {
     if b.app.modal is .Some(.Vitals(t)) && (t.starts_with("ai") || t == "pros") || b.app.modal is .Some(.Tour(_)) || b.app.pal is .Some(_) { atrium.ai.face(mut b) }
     b.lays.clear()
     chat_scrolled(mut b)
+    star_scrolled(mut b)
     b.u.begin(w, h)
     b.movers.clear()
     if b.show is .Some(_) {
@@ -218,6 +223,7 @@ pub fn frame(mut b: Body, w: u64, h: u64) {
     if live { b.u.l.hold() }
     for i in 0..b.movers.len() { move_one(mut b, i, now) }
     if live { b.u.l.cap() }
+    star_window(mut b)
     if b.app.modal is .None { room_panel(mut b) }
     atrium.view.overlays(b.app, mut b.u)
     if b.app.pal is .None && b.app.menu is .None && b.app.modal is .None { completions(mut b) }
@@ -463,13 +469,21 @@ priv fn pane(mut b: Body, g: u64, k: u64, x: f32, y0: f32, w: f32, h0: f32) {
             .Map => map_pane(mut b, x, y, w, h),
             .Chat(c) => chat(mut b, g, t, c, x, y, w, h),
             .File(p) => {
+                // Who asks beside the pages has a part of the pane for it.
+                let paged = atrium.md.paged(atrium.app.ext_of(p))
+                let (sw, sh) = if paged { star_room(mut b, t, p, w, h) } else { (0.0f32, 0.0f32) }
                 let top = y
-                if !b.app.focus { top += crumbs(mut b, g, t, p, x, y, w) }
+                if !b.app.focus { top += crumbs(mut b, g, t, p, x, y, w - sw) }
                 let hh = h - (top - y)
                 match atrium.md.media_of(atrium.app.ext_of(p)) {
                     .Note => note(mut b, g, k, t, p, x, top, w, hh),
                     .Canvas => dish(mut b, p, x, top, w, hh),
-                    .Pdf | .Slides => film(mut b, t, p, x, top, w, hh),
+                    .Pdf | .Slides => {
+                        if sw + sh > 0.0 { b.u.l.clip_to(x, y, w - sw, h - sh) }
+                        film(mut b, t, p, x, top, w - sw, hh - sh)
+                        if sw + sh > 0.0 { b.u.l.pop_clip() }
+                        star_panel(mut b, t, x, y, w, h)
+                    },
                     .Image => photo(mut b, p, x, top, w, hh),
                     .Video | .Audio => outside(mut b, p, x, top, w, hh, "Sounds and films play in their own app."),
                     .Other => outside(mut b, p, x, top, w, hh, "Atrium can't show ${atrium.txt.base(p)}. Another app may be able to."),
@@ -481,6 +495,8 @@ priv fn pane(mut b: Body, g: u64, k: u64, x: f32, y0: f32, w: f32, h0: f32) {
 }
 
 priv fn backdrop(mut b: Body, x: f32, y: f32, w: f32, h: f32, k: u64) {
+    // Nothing swims over a panel that lies on the page.
+    if b.app.narrow && (b.app.left || b.app.right) { return }
     if k < 4 && atrium.app.flows(b.app) { b.movers.push(.Drift { x, y, w, h, i: k * 2 }) }
 }
 
@@ -567,7 +583,7 @@ priv fn tabs(mut b: Body, g0: u64, x: f32, y: f32, w: f32, h: f32) {
 
 priv fn crumbs(mut b: Body, g: u64, t: atrium.app.Tab, p: str, x: f32, y: f32, w: f32) -> f32 {
     let h: f32 = if b.app.touch { 46.0 } else { 36.0 }
-    if atrium.md.paged(atrium.app.ext_of(p)) { film_top(mut b, p, x, y, w, h); return h }
+    if atrium.md.paged(atrium.app.ext_of(p)) { film_top(mut b, t, p, x, y, w, h); return h }
     let s = b.u.unit()
     let by = y + (h - s) / 2.0
     // A thin pane keeps what has no other place; going back also has its keys.
@@ -608,6 +624,7 @@ pub fn ed_of(mut b: Body, id: u64, p: str) -> Option<u64> {
 
 /// The editor with the caret, when the open tab has one.
 pub fn ed_here(mut b: Body) -> Option<u64> {
+    if star_here(b) is .Some(k) { let (id, c) = (STARS + b.stars[k].tab, b.stars[k].id.clone()); return .Some(pen_of(mut b, id, c)) }
     let g = b.app.groups[b.app.active].at
     if g >= b.app.groups[b.app.active].tabs.len() { return .None }
     let t = b.app.groups[b.app.active].tabs[g].clone()

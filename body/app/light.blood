@@ -44,6 +44,7 @@ pub fn film_end(mut b: Body, path: str) {
 
 /// The file changed on disk: read it again, and stay on the page.
 pub fn film_stale(mut b: Body, path: str) {
+    star_stale(mut b, path)
     for i in 0..b.films.len() { if b.films[i].path == path { b.films[i].asked = false; b.films[i].book = []; b.films[i].go = .Some(b.films[i].here); film_drop(mut b, i); b.dirty = true } }
 }
 
@@ -155,7 +156,7 @@ priv fn film(mut b: Body, t: atrium.app.Tab, p: str, x0: f32, y0: f32, w0: f32, 
     b.films[i].sx = vein.within32(b.films[i].sx, 0.0, std.f32.max(long - w, 0.0))
     // Which page this is, for the page field, the links and the next visit.
     let first = b.films[i].page_at(at)
-    let main = b.films[i].page_at(at + h * 0.35)
+    let main = b.films[i].fullest(first, at, h)
     b.films[i].here = (first, (at - b.films[i].top(first)) / z)
     let told = atrium.app.pdf_of(b.app, p)
     if b.films[i].page != main || told.pages != n || std.f64.abs(told.scale - z.to_f64()) > 0.001 { b.films[i].page = main; atrium.app.host(mut b.app, "pdfat", [p.clone(), "${main + 1}", "$n", "$z"]) }
@@ -383,20 +384,31 @@ pub fn tinted(mut px: Vec<u32>, bg: u32, ink: u32) {
 
 /// The bar above a PDF or a presentation: which page it is, the pen (or the screen to present on), the
 /// search, and the rest behind three dots.
-priv fn film_top(mut b: Body, p: str, x: f32, y: f32, w: f32, h: f32) {
+priv fn film_top(mut b: Body, t: atrium.app.Tab, p: str, x: f32, y: f32, w: f32, h: f32) {
     let s = b.u.unit()
     let by = y + (h - s) / 2.0
     let a = atrium.app.pdf_of(b.app, p)
+    // The way one came, as above a cell.
+    if t.back.len() > 0 { b.u.button("back", "Back", x + 6.0, by, s, false, .Back) } else { b.u.idle_button("back", x + 6.0, by, s) }
+    if t.fore.len() > 0 { b.u.button("fore", "Forward", x + 6.0 + s, by, s, false, .Fore) } else { b.u.idle_button("fore", x + 6.0 + s, by, s) }
+    let left = x + 6.0 + 2.0 * s
+    // The page, and the star at its right, if there is anyone to ask.
+    let of = if a.pages == 0 { "" } else { "of ${a.pages}" }
+    let fw = std.f32.max(b.u.measure(vein.SOFT_BOLD, 13.0, "${a.pages}"), 16.0) + 22.0
+    let pw = if a.pages == 0 { 0.0 } else { fw + 8.0 + b.u.measure(vein.SOFT, 13.0, of) }
+    let star = atrium.ai.on(b.app)
+    let all = pw + (if star { s + 8.0 } else { 0.0 })
     let deck = atrium.md.media_of(atrium.app.ext_of(p)) is .Slides
     let soft = b.u.s.soft
     let right = x + w - 8.0 - s
     b.u.button("more", "More", right, by, s, false, .MenuPdf(p.clone()))
-    right -= s
-    b.u.button("find", if deck { "Find in these slides" } else { "Find in this PDF" }, right, by, s, false, .Pdf("find"))
+    // On a small screen the search gives way; it is behind the dots too.
+    if right - 2.0 * s - 4.0 - left >= all + 6.0 { right -= s; b.u.button("find", if deck { "Find in these slides" } else { "Find in this PDF" }, right, by, s, false, .Pdf("find")) }
     // What one does most has its name beside it, where there is room.
     let what: Option<(str, str, str, atrium.app.Msg)> = if deck { .Some(("present", "Present", "Present on the whole screen (F5)", .Present(p.clone()))) } else if atrium.app.hand_on(b.app) { .Some(("pen", "Annotate", "Annotate: open in the default app", .OpenOut(p.clone()))) } else { .None }
     if what is .Some(q) {
-        let bw = if w > 420.0 { b.u.measure(vein.SOFT_BOLD, 13.0, q.1) + 42.0 } else { s }
+        let bw = b.u.measure(vein.SOFT_BOLD, 13.0, q.1) + 42.0
+        if w <= 420.0 || right - bw - 4.0 - left < all + 14.0 { bw = s }
         right -= bw + 4.0
         if bw > s {
             let hot = b.u.tap(right, by, bw, s, q.3.clone())
@@ -408,19 +420,17 @@ priv fn film_top(mut b: Body, p: str, x: f32, y: f32, w: f32, h: f32) {
             let _ = b.u.word(vein.SOFT_BOLD, 13.0, q.1, right + 33.0, by + s / 2.0, bw, ink)
         } else { b.u.button(q.0, q.2, right, by, s, false, q.3.clone()) }
     }
-    if a.pages == 0 { return }
     // The page stands in the middle, unless the buttons reach that far.
-    let of = "of ${a.pages}"
-    let fw = std.f32.max(b.u.measure(vein.SOFT_BOLD, 13.0, "${a.pages}"), 16.0) + 22.0
-    let all = fw + 8.0 + b.u.measure(vein.SOFT, 13.0, of)
-    let px = std.f32.max(std.f32.min(x + (w - all) / 2.0, right - all - 12.0), x + 10.0)
+    let px = std.f32.max(std.f32.min(x + (w - all) / 2.0, right - all - 6.0), left + 4.0)
+    if star { star_button(mut b, t.id, p, px + all - s, by, s) }
+    if a.pages == 0 { return }
     let q = atrium.ui.slot("filmpage", "${a.page}", "")
     q.enter = .Pdf("page")
     q.size = 13.0
     b.u.l.round(px, by + 2.0, fw, s - 4.0, 6.0, b.u.s.lift)
     b.u.field(move q, px + 11.0, by + 2.0, fw - 14.0, s - 4.0)
     b.u.tip("Go to a page")
-    let _ = b.u.word(vein.SOFT, 13.0, of, px + fw + 8.0, by + s / 2.0, all, soft)
+    let _ = b.u.word(vein.SOFT, 13.0, of, px + fw + 8.0, by + s / 2.0, pw, soft)
 }
 
 priv fn film_strip(mut b: Body, i: u64, x: f32, y: f32, w: f32, h: f32) {

@@ -30,7 +30,7 @@ Obsidian 1.16.2 and Chrome 159 ran on Linux, Atrium's Windows program ran on the
 
 **Reading.** PDFs with highlights that are saved as Markdown, search and thumbnails. PowerPoint files can be read, searched and presented on the whole screen with laser, pen and overview. Handwritten notes on PDFs go through the PDF app of your choice.
 
-**Asking.** A chat that can look things up in your notes and PDFs, file them, and write new notes and PDFs. The PDFs come in eleven designs, with charts, maps of ideas, comparisons, timelines and questions. With a key for Gemini you can type by voice, in several languages at once. It works with `llama.cpp` the way its own page does, with Gemini, Claude, and other servers. [Autopsy](autopsy/README.md), a search engine that runs beside it on your own device, lets a model look things up on the web. Any number of MCP servers can be added as tools, and Atrium is an MCP server itself, so a model elsewhere can use your notes. One switch turns all of it off.
+**Asking.** A chat that can look things up in your notes and PDFs, file them, and write new notes and PDFs. In a PDF, a star beside the page number asks about the page you are looking at, without leaving it. The PDFs come in eleven designs, with charts, maps of ideas, comparisons, timelines and questions. With a key for Gemini you can type by voice, in several languages at once. It works with `llama.cpp` the way its own page does, with Gemini, Claude, and other servers. [Autopsy](autopsy/README.md), a search engine that runs beside it on your own device, lets a model look things up on the web. Any number of MCP servers can be added as tools, and Atrium is an MCP server itself, so a model elsewhere can use your notes. One switch turns all of it off.
 
 **Looking.** Nine themes, two of them in pink, and a new one arrives in its own way: poured, as petals, with a heartbeat, or plainly, as you like. Names can be everyday ones or those of the body, where a note is a cell and a folder a vessel.
 
@@ -42,14 +42,14 @@ Obsidian 1.16.2 and Chrome 159 ran on Linux, Atrium's Windows program ran on the
 
 | | |
 | --- | --- |
-| ![Chat](docs/chat.png) | ![Some of the designs for PDFs](docs/pdfs.png) |
-| ![PDF viewer](docs/pdf.png) | ![Canvas](docs/canvas.png) |
+| ![Chat](docs/chat.png) | ![Asking about the page one is on](docs/star.png) |
+| ![PDF viewer](docs/pdf.png) | ![Some of the designs for PDFs](docs/pdfs.png) |
 | ![The cards at the first start](docs/welcome.png) | ![Themes on their way in](docs/turns.png) |
 | ![Themes](docs/looks.png) | ![On a phone](docs/phone.png) |
 | ![Web search for the AI](docs/plugin.png) | ![A link while it is typed](docs/links.png) |
-| ![Map of links](docs/map.png) | |
+| ![Map of links](docs/map.png) | ![Canvas](docs/canvas.png) |
 
-These are the sample notes that come with Atrium; the answer in the chat is an example. The [manual](MANUAL.md) explains everything.
+These are the sample notes that come with Atrium; the answers of the AI are examples. The [manual](MANUAL.md) explains everything.
 
 ## Install
 

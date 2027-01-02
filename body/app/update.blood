@@ -406,14 +406,17 @@ priv fn pdf_menu(mut a: App, p: str, at: str) {
         it("Fit to the width", "width", .Pdf("fit")),
         it(if deck { "Show the whole slide" } else { "Show the whole page" }, "whole", .Pdf("whole")),
     ]
+    // Where the bar has no room for it.
+    if a.narrow { v.push(bar(it(if deck { "Find in these slides" } else { "Find in this PDF" }, "find", .Pdf("find")))) }
     if deck { v.push(bar(it("Open in default app", "out", .OpenOut(p.clone())))) } else {
         v.push(bar(it("Present on the whole screen", "present", .Present(p.clone()))))
         if hand_on(a) { v.push(it("Add a page", "leaf-plus", .HandPage(p.clone()))) }
     }
     if !a.narrow { v.push(it("Open in a second column", "split", .Split)) }
-    if tab_of(a) is .Some(t) {
-        if t.back.len() > 0 { v.push(bar(it("Back", "back", .Back))) }
-        if t.fore.len() > 0 { v.push(it("Forward", "fore", .Fore)) }
+    if pref(a, "ai") == "on" {
+        let q = bar(it(if a.slim { "Ask AI below the page" } else { "Ask AI at the side" }, if a.slim { "split-down" } else { "panel-right" }, .Ai { cmd: "star-place", arg: "" }))
+        q.on = pref(a, "ai_place") == "side"
+        v.push(q)
     }
     v.push(bar(it("More for this file…", "more", .MenuFile(p.clone()))))
     menu(mut a, at, "${atrium.txt.base(p)}, ${(x.scale * 100.0 / 1.3333 + 0.5).to_i64()} %", move v)

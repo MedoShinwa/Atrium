@@ -26,6 +26,10 @@ def conv(svg):
             p=re.split(r'[ ,]+',a['points'].strip()); o.append('M'+' '.join(p)+('z' if tag=='polygon' else ''))
     return ''.join(o)
 own={
+ # Made to be filled: a large and a small light, the one who asks, and a question on its way.
+ 'spark':'M10 2.500c1 5 2.500 6.500 7.500 7.500c-5 1-6.500 2.500-7.500 7.500c-1-5-2.500-6.500-7.500-7.500c5-1 6.500-2.500 7.500-7.500zM18.500 14c.5 2.600 1.400 3.500 4 4c-2.600.5-3.500 1.400-4 4c-.5-2.600-1.400-3.500-4-4c2.600-.5 3.500-1.400 4-4z',
+ 'person':'M12 12.200a4.600 4.600 0 1 0 0-9.200a4.600 4.600 0 0 0 0 9.200zM3.500 21c0-4 3.800-6.800 8.500-6.800s8.500 2.800 8.500 6.800z',
+ 'plane':'M3.400 3.300L21.500 11.300a.8.8 0 0 1 0 1.400L3.400 20.700a.8.8 0 0 1-1.100-1L5 13.200L13.500 12L5 10.800L2.300 4.300a.8.8 0 0 1 1.100-1z',
  # A red cell seen from above; a dish; a spine. A vessel is drawn as the folder it is, shut and open.
  'cell':arc(12,12,8.5,8.5)+'M8.8 11.2c.6-1.700 1.800-2.500 3.400-2.500',
  'cell-plus':'M20.300 10.200A8.500 8.500 0 1 0 13.500 20.400M19 15v6M16 18h6M8.600 11.200c.6-1.700 1.800-2.500 3.400-2.500',

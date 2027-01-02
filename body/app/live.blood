@@ -46,7 +46,7 @@ pub fn live_start(mut b: atrium.body.Body, id: str) {
     b.dirty = true
 }
 
-fn pen(b: atrium.body.Body, id: str) -> Option<u64> { b.eds.find_index({ e => e.path == "chat:$id" }) }
+fn pen(b: atrium.body.Body, id: str) -> Option<u64> { atrium.body.pen_heard(b, id) }
 
 fn google(b: atrium.body.Body) -> str { let s = atrium.app.pref(b.app, "ai_google").trim().clone(); while s.ends_with("/") { s = s[0..s.len() - 1].clone() }; if s.is_empty() { GEMINI } else { s } }
 
@@ -270,7 +270,7 @@ fn live_tide(mut b: atrium.body.Body) {
     let now = b.app.now
     let (stage, chat) = (l.stage, l.chat.clone())
     // Whoever has left the talk doesn't want to be listened to.
-    if stage != ENDING && b.app.groups.find_index({ g => g.at < g.tabs.len() && g.tabs[g.at].at is .Chat(c) && c == chat }) is .None { live_stop(mut b); return }
+    if stage != ENDING && !atrium.body.star_shows(b, chat) && b.app.groups.find_index({ g => g.at < g.tabs.len() && g.tabs[g.at].at is .Chat(c) && c == chat }) is .None { live_stop(mut b); return }
     if stage == ENDING {
         let (e, s) = (l.ended, l.settled)
         if now - e > (if l.ready == 0.0 { 8000.0 } else if l.a == l.b { 1600.0 } else { 3000.0 }) || (s > 0.0 && now - s > 350.0 && now - e > 500.0) { live_drop(mut b) }

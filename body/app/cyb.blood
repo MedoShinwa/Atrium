@@ -106,6 +106,8 @@ fn cyborgs(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f3
     let lh = label(mut u, x, cy, w - ow - 16.0, "Your own instructions", if own { "Every talk begins with what is written in ${c.own}." } else { "A cell with what every cyborg should know or keep to: your subjects, how you like your summaries." })
     let _ = u.small(ol, x + w, cy + 4.0, .Ai { cmd: "words", arg: "" })
     cy += lh
+    cy += part(mut u, "star", "Beside a PDF", x, cy + 4.0, w) + 4.0
+    cy += choice(a, mut u, x, cy, w, "ai_place", "Ask AI opens", "The star beside the page number asks about the page you are on. On a phone the side is below the page.", [("window", "In a small window"), ("side", "At the side")])
     cy += part(mut u, "squeeze", "What it keeps in mind", x, cy + 4.0, w) + 4.0
     cy += state(mut u, x, cy, w, if c.ctx > 0 { 1 } else { 0 }, if c.ctx > 0 { "The model can keep ${atrium.txt.group(c.ctx)} tokens in mind${if claude || gemini { "" } else { ", as it was set where it runs" }}." } else { "How much the model can keep in mind is asked when it is loaded." }) + 14.0
     cy += choice(a, mut u, x, cy, w, "ai_fold", "Make room by itself", "When a talk fills the memory, the model puts what came before into few words and goes on. You still see all of it.", [("on", "On"), ("off", "Off")])

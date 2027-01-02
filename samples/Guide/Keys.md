@@ -13,6 +13,7 @@ There are two sets. Choose one in *Vitals* under *Keys*, where you can also chan
 | Stem cells: insert a template | Ctrl + Shift + N |  |
 | Circulation: graph of every link | Ctrl + G | Ctrl + G |
 | Chat with cyborgs | Ctrl + J | Ctrl + J |
+| Ask AI about this page | Ctrl + Shift + J | Ctrl + Shift + J |
 | Assay: search every cell | Ctrl + Shift + A | Ctrl + Shift + F |
 | Vascular tree: files | Ctrl + Shift + E |  |
 | Bloodwork: properties of this cell |  | Ctrl + ; |

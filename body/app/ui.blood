@@ -236,6 +236,15 @@ pub fn Ui.icon(mut u: Ui, name: str, x: f32, y: f32, size: f32, c: u32) {
     u.l.icon(d, x, y, size, if size < 15.0 { 1.3 } else { 1.55 }, c)
 }
 
+/// The same as a filled shape, for those that are closed.
+pub fn Ui.solid(mut u: Ui, name: str, x: f32, y: f32, size: f32, c: u32) {
+    let d = atrium.icon.path(name)
+    if d.is_empty() { return }
+    let from = u.l.mark()
+    u.l.path.svg(d, size / 24.0, x, y)
+    u.l.shape(from, c)
+}
+
 /// What stands on the four organs, as fine lines, and what has a colour of its own.
 priv fn lines_on(name: str) -> str {
     match name {

@@ -60,7 +60,7 @@ With Blood and Microsoft's C++ build tools installed, this should do the same. I
 
 ```
 blood build atrium.win.main -o atrium.exe
-python tools\pack.py atrium.exe Atrium.exe fonts icons 1.4.0
+python tools\pack.py atrium.exe Atrium.exe fonts icons 1.5.0
 blood build autopsy.beside.main --release -o Autopsy.exe
 ```
 

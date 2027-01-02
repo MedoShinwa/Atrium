@@ -116,6 +116,7 @@ pub fn back(mut b: Body) -> bool needs { std.sys.Fs } {
     if b.u.input is .Some(_) { key(mut b, "Escape", 0); return true }
     if !(b.app.stage is .Ready) { return false }
     if b.app.narrow && (b.app.left || b.app.right) { b.app.left = false; b.app.right = false; return true }
+    if star_back(mut b) { return true }
     if b.app.focus { tell(mut b, "escape", []); return true }
     if ed_behind(mut b) is .Some(i) { if b.eds[i].find is .Some(_) { b.eds[i].find = .None; return true } }
     let g = b.app.active

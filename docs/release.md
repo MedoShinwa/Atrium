@@ -1,25 +1,18 @@
-What people who use Atrium asked for.
+Ask about the page you are reading.
 
 ### New
 
-- **Cards you can throw.** The cards at the first start are swiped away to the side like real ones, and pulled back the same way. They say far less than before, the way to a free key for Gemini is hard to miss, and a saved key is confirmed with a large green tick before the next card comes.
-- **Type by voice.** With a key for Gemini there is a microphone in the chat. The words appear while you speak, in Arabic, English or both in one sentence. You can type at the same time, and nothing is sent until you send it. Your voice goes to Google with your own key.
-- **Better PDFs from the AI.** Eleven designs instead of one: lecture, magazine, bold, clean, notebook, cards, report, paper, cheatsheet, night and classic, each in many colours. New in them: charts, maps of ideas, cards, large numbers, comparisons, timelines, lists of terms, questions with answers at the end, and two pictures side by side. The AI picks what suits the document and doesn't pick the same twice in a row; *Settings*, *AI* can fix one.
-- **Updates.** Each time Atrium opens it looks here for a newer version. If there is one, a small arrow appears at the bottom left: one press brings it, checks it and starts it. *Settings*, *About and updates* switches this off or looks at once. When it can't check, only the log knows.
+- **The star.** Beside the page number of a PDF, and of slides, there is now a star. Press it and a small window opens where you ask the AI. It sees the page you are on as a picture, with its drawings and handwriting, and knows the name of the file, so it can read the rest of it, look in your notes or search the web before it answers. The window shows only your question and the answer.
+- **Everything else is in the chat.** Each of these talks stands under *Recent talks* as *page 5 of [[lecture.pdf]] what hormone is this?*, with every step the AI took below it. One button in the window goes there.
+- **It stays out of the way.** The window grows out of the star, and a click anywhere else puts it away. Scrolling doesn't: read on with the window open, and the next question is about the page you have come to. If you close it before the answer is there, the star tells you when it is.
+- **Or at the side.** *Ask AI at the side* in the **…** menu, or in *Settings*, *AI*, puts the chat beside the pages, where it stays. On a phone it is below the page.
+- **Ctrl + Shift + J** opens and closes it. With a key for Gemini you can speak your question here too.
+- **Back and forward** are above PDFs and slides again.
 
-### Simpler
+### Changed
 
-- **The strip at the left** is always there and holds only files and the chat; an arrow unfolds the rest. Trash and settings are at the bottom. Files have a folder as their sign, settings a gear.
-- **Above a PDF** are only the page number, *Annotate* and the search. Everything else is in the **…** menu.
-- **No window of the heart** any more: the name at the top left shows your files.
-- **The pulse can be switched off**, with everything else that moves, in *Heartbeat and drops*. Whoever chooses everyday names starts without it.
-
-### Repaired
-
-- What the AI looked at (*Looked at the files*) scrolls with a finger, on Windows and Android, and shows more of it.
-- Two quick presses on the icon no longer open two windows.
-
-There is also something small for those who name a file after an organ.
+- The number above a PDF is that of the page that fills most of the window. Before, it could still be the one before.
+- On a phone, blood cells no longer drift over the open list of files.
 
 ### Files
 
@@ -27,6 +20,6 @@ There is also something small for those who name a file after an organ.
 - **Atrium-Portable.zip** runs from any folder or stick. Unpack it and start `Atrium.exe`. To update an older one by hand, replace `Atrium.exe` and `Autopsy.exe`, and keep the folder `Atrium data`.
 - **Atrium-Android.apk** is for Android 9 or later on 64-bit ARM. Open it on the device and allow your browser or file app to install it. It goes over the version you have.
 
-This version has to be fetched by hand once more. From here on Atrium does it itself.
+If you have version 1.4, Atrium finds this one by itself: press the arrow at the bottom left. Older versions have to be updated by hand once.
 
 Windows warns when you start it, because the program is not signed with a paid certificate: *More info*, then *Run anyway*. Android warns because it doesn't come from the Play Store.

@@ -6,9 +6,20 @@ pub struct Lay { key: str, x: f32, y: f32, w: f32 }
 
 priv fn ai_msg(cmd: str, arg: str) -> atrium.app.Msg { .Ai { cmd: cmd.clone(), arg: arg.clone() } }
 
+/// What the page to write on is filed under. A talk that is open in its tab and beside a page at once has two.
+priv fn pen_name(tab: u64, id: str) -> str { if tab >= STARS { "chat:$id/star" } else { "chat:$id" } }
+
+/// The page on which spoken words appear: the one with the caret.
+pub fn pen_heard(b: Body, id: str) -> Option<u64> {
+    let (a, z) = (b.eds.find_index({ e => e.path == "chat:$id" }), b.eds.find_index({ e => e.path == "chat:$id/star" }))
+    let star = b.stars.find_index({ q => q.open && q.id == id }) is .Some(_)
+    if z is .Some(k) { if star && (b.eds[k].focused || a is .None) { return z } }
+    if a is .Some(_) { a } else if star { z } else { .None }
+}
+
 /// The editor a question is written in: one for each tab.
 priv fn pen_of(mut b: Body, tab: u64, id: str) -> u64 {
-    let p = "chat:$id"
+    let p = pen_name(tab, id)
     if b.eds.find_index({ e => e.id == tab }) is .Some(i) { if b.eds[i].path == p { return i }; let e = atrium.ed.Ed.new(tab, p, ""); e.source = true; e.focused = true; b.eds[i] = e; return i }
     let e = atrium.ed.Ed.new(tab, p, "")
     e.source = true
@@ -18,7 +29,7 @@ priv fn pen_of(mut b: Body, tab: u64, id: str) -> u64 {
 }
 
 /// The conversation in the tab that has the keys.
-priv fn chat_here(b: Body) -> Option<(u64, str)> { if atrium.app.tab_of(b.app) is .Some(t) { if t.at is .Chat(c) { return .Some((t.id, c.clone())) } }; .None }
+priv fn chat_here(b: Body) -> Option<(u64, str)> { if star_here(b) is .Some(k) { return .Some((STARS + b.stars[k].tab, b.stars[k].id.clone())) }; if atrium.app.tab_of(b.app) is .Some(t) { if t.at is .Chat(c) { return .Some((t.id, c.clone())) } }; .None }
 
 priv fn chat(mut b: Body, g: u64, t: atrium.app.Tab, id: str, x0: f32, y0: f32, w0: f32, h0: f32) {
     let i = atrium.ai.chat_of(mut b, id)
@@ -687,6 +698,26 @@ priv fn result(mut b: Body, key: str, tool: str, args: str, pieces: Vec<atrium.m
     h1 + h2 + h3 + 30.0
 }
 
+/// "page 5 of [[Typhoid.pdf]] …" as it is shown: the link goes to that page.
+priv fn to_page(s: str) -> str {
+    let (page, _) = atrium.ai.page_words(s)
+    if page.is_empty() { return s.clone() }
+    let a = page.len() + 6
+    let z = atrium.http.spot(s, "]]") ?? s.len()
+    let name = s[a..z]
+    if name.contains("|") || name.contains("#") { return s.clone() }
+    let n = page[(atrium.http.spot(page, " ") ?? 0) + 1..page.len()]
+    // A question that is written from the right has a line of its own.
+    let rest = s[std.num.min(z + 2, s.len())..s.len()].trim()
+    "${s[0..z]}#page=$n|$name]]${if vein.is_rtl(rest) { "\n\n" } else { " " }}$rest"
+}
+
+test "a question from a page links to that page" {
+    assert to_page("page 5 of [[a b.pdf]] what is it?") == "page 5 of [[a b.pdf#page=5|a b.pdf]] what is it?"
+    assert to_page("slide 12 of [[x/y.pptx]] why") == "slide 12 of [[x/y.pptx#page=12|x/y.pptx]] why"
+    assert to_page("page one") == "page one"
+}
+
 /// What the person said stands to the right, on a sheet of its own.
 priv fn own_words(mut b: Body, t: atrium.talk.Turn, key: str, x: f32, y0: f32, w: f32, size: f32, top: f32, room: f32, tab: u64) -> f32 {
     let sk = b.u.s
@@ -702,7 +733,8 @@ priv fn own_words(mut b: Body, t: atrium.talk.Turn, key: str, x: f32, y0: f32, w
                 y += 34.0
                 y += shots(mut b, pieces, x, y, w, 130.0, true, 6)
             },
-            .Text(s) => {
+            .Text(s0) => {
+                let s = to_page(s0)
                 let k = "$key:$q"
                 // As wide as the words need, up to most of the column.
                 let most = w * 0.86 - 28.0
@@ -726,7 +758,8 @@ priv fn own_words(mut b: Body, t: atrium.talk.Turn, key: str, x: f32, y0: f32, w
 
 /// A link in a talk: a file that is open is shown where it is. Another opens in the other pane when
 /// there is one, else in a tab of its own, so that the talk is still there.
-priv fn talk_link(mut b: Body, tab: u64, to: str, how: str) needs { std.sys.Fs } {
+priv fn talk_link(mut b: Body, tab0: u64, to: str, how: str) needs { std.sys.Fs } {
+    let tab = if tab0 >= STARS { tab0 - STARS } else { tab0 }
     let .Some(q) = atrium.app.where_tab(b.app, tab) else { return }
     let h = std.text.find(to, "#") ?? to.len()
     let name = to[0..h].trim().clone()
@@ -749,6 +782,7 @@ priv fn talk_link(mut b: Body, tab: u64, to: str, how: str) needs { std.sys.Fs }
 /// Carries out something for the cyborgs. `val` is what a field holds or where a menu hangs.
 fn ai_do(mut b: Body, cmd: str, arg: str, val: str) needs { std.sys.Fs } {
     b.dirty = true
+    if cmd.starts_with("star") { if star_do(mut b, cmd, arg) { return } }
     let bar = atrium.http.spot(arg, "|") ?? arg.len()
     let id = arg[0..bar].clone()
     let rest = if bar < arg.len() { arg[bar + 1..arg.len()].clone() } else { "" }
@@ -857,7 +891,7 @@ priv fn fill_pen(mut b: Body, id: str, t: str) { for e in 0..b.eds.len() { if b.
 
 /// Words that were spoken go where the caret is.
 pub fn dictated(mut b: Body, id: str, t: str) {
-    for e in 0..b.eds.len() { if b.eds[e].path == "chat:$id" {
+    if pen_heard(b, id) is .Some(e) {
         let old = b.eds[e].text.clone()
         let at = std.num.min(b.eds[e].b, old.len())
         let gap = if at > 0 && !old[0..at].ends_with(" ") && !old[0..at].ends_with("\n") { " " } else { "" }
@@ -865,7 +899,7 @@ pub fn dictated(mut b: Body, id: str, t: str) {
         b.eds[e].load("${old[0..at]}$s${old[at..old.len()]}", b.app.now)
         b.eds[e].go(at + s.len(), false)
         b.eds[e].focused = true
-    } }
+    }
     b.dirty = true
 }
 
@@ -917,13 +951,15 @@ priv fn chat_key(mut b: Body, k: str, mods: u8) -> bool needs { std.sys.Fs } {
             let send = if atrium.app.pref(b.app, "ai_enter") == "on" { mods & SHIFT == 0 } else { mods & CTRL != 0 }
             if !send { return false }
             if b.ai.mic.on && !atrium.ai.live_on(b, c.1) { atrium.ai.hush(mut b, true); return true }
-            ai_do(mut b, "send", c.1, "")
+            if c.0 >= STARS { ai_do(mut b, "star-send", "${c.0 - STARS}", "") } else { ai_do(mut b, "send", c.1, "") }
             true
         },
         "Escape" => if atrium.ai.live_on(b, c.1) { atrium.ai.live_stop(mut b); true } else if b.ai.mic.on { atrium.ai.hush(mut b, false); true } else if atrium.ai.index(b, c.1) is .Some(i) {
             if !(b.ai.chats[i].busy is .No) { atrium.ai.stop(mut b, i); true } else if b.ai.chats[i].changing is .Some(_) { ai_do(mut b, "unchange", c.1, ""); true } else { false }
         } else { false },
         "PageUp" | "PageDown" => {
+            // Beside a page they turn the pages, as they do without it.
+            if c.0 >= STARS { page_keys(mut b, k); return true }
             if b.u.scrolls.find_index({ s => s.key == "chat:${c.0}" }) is .Some(s) { let h = b.u.scrolls[s].h - 60.0; b.u.wheel(s, if k == "PageUp" { -h } else { h }, false); if k == "PageUp" { if atrium.ai.index(b, c.1) is .Some(i) { b.ai.chats[i].follow = false } } }
             true
         },

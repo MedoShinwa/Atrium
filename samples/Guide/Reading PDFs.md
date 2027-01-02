@@ -4,8 +4,14 @@ tags: [guide]
 Open [[Circulation.pdf]] and try it there.
 
 - Turn the wheel to scroll, hold **Ctrl** and turn it to zoom, or use two fingers on the touchpad or the screen.
-- Above the page are its number, **Annotate** and the search. The **…** beside them has the rest, such as the side strip with small pages, the table of contents and your highlights.
+- Above the page are its number, the star, **Annotate** and the search. The **…** beside them has the rest, such as the side strip with small pages, the table of contents and your highlights.
 - **Ctrl + F** searches the PDF.
+
+## Ask about the page
+
+Press the **star** beside the page number and ask. The AI sees the page you are on as a picture, and reads more of the file, looks in your notes or on the web if it has to. The window shows only the answer; every step is in the chat, under *Recent talks*. Click anywhere else to close it.
+
+If you would rather have it beside the page all the time, choose *Ask AI at the side* in the **…** menu.
 
 ## Highlights
 

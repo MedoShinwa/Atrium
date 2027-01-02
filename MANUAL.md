@@ -104,7 +104,7 @@ Double-click an empty place for a new card and drag files in from the tree. Clic
 ## PDFs
 
 - Scroll with the wheel, zoom with **Ctrl** and the wheel, or with two fingers on the touchpad or the screen.
-- Above the page are its number, **Annotate** and the search. The **…** beside them has everything else: the side strip with small pages, the table of contents and your highlights, the size of the pages, printing, and opening the file elsewhere.
+- Above the page are the arrows back and forward, the page number, the star, **Annotate** and the search. The **…** beside them has everything else: the side strip with small pages, the table of contents and your highlights, the size of the pages, printing, and opening the file elsewhere. On a phone the search may be in there too.
 - Type a page number in the field and press Enter to go there.
 - Pick words and choose a colour to **highlight** them. The words are saved as a quote with a link in a note beside the PDF, called *name highlights*. The PDF is never changed. Write what you like under the quote; delete the quote and the highlight is gone.
 - The two buttons beside the colours copy the words, or copy them as a quote with a link to the page.
@@ -112,6 +112,19 @@ Double-click an empty place for a new card and drag files in from the tree. Clic
 - *Settings*, *Appearance*, **Match the theme** turns white paper dark.
 
 A page of a PDF can stand in a note: `![[lecture.pdf#page=3]]`.
+
+### Asking about the page: the star
+
+The **star** beside the page number, or **Ctrl + Shift + J**, opens a small window in which you ask the AI about the page you are on. It works for slides as well. An AI has to be set up first, see [AI](#ai).
+
+- The AI gets a picture of that page, so it sees drawings, tables and handwriting too, and the name of the file, so it can read the rest of it if it has to. All its tools are there: your notes, the web if Autopsy is on, and the servers you connected.
+- The window shows your questions and the answers, nothing else. Everything in between is in the chat under *Recent talks*, where the question stands as *page 5 of [[lecture.pdf]] what hormone is this?* and below it every step, as always. The round face at the top of the window goes there.
+- Scroll on while it is open, or go to another page: the next question is about that one. Links to a page in an answer take you to it.
+- A click anywhere else, **Esc** or the star closes it. An answer that is still coming goes on; the star turns violet and gets a dot when it is there.
+- Each file has its own talk while Atrium is open. The sheet with the plus begins a new one.
+- *Ask AI at the side* in the **…** menu, or *Settings*, *AI*, *Beside a PDF*, puts it beside the pages instead, where it stays open while you read. On a phone it stands below the page.
+
+A model that can't see pictures gets the words of the page instead.
 
 ### Writing on PDFs
 
