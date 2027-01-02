@@ -95,6 +95,7 @@ pub fn open(env: u64, _cls: u64, now: f64, data: u64) -> u64 {
         s.o.b.app.droid = true
         atrium.disk.boot(mut s.o.d, mut s.o.b, base, docs, zone)
         s.o.b.app.touch = true
+        s.o.b.app.fresh.file = "Atrium-Android.apk"
         hear(mut s, mut p, now)
         for i in 0..3u8 { let (d, _) = letters(s, i); s.o.font(i, d) }
         // Where one was last, if it can be reached.

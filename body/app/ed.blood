@@ -24,7 +24,7 @@ pub struct Row {
     bar: u32
 }
 
-pub struct Step { at: u64, old: str, put: str, a0: u64, b0: u64, a1: u64, b1: u64, t: f64, typed: bool }
+pub struct Step { at: u64, old: str, put: str, a0: u64, b0: u64, a1: u64, b1: u64, t: f64, typed: bool, spoken: bool = false }
 
 pub struct Find { q: str, rep: str, at: u64, hits: Vec<u64>, cased: bool, open_rep: bool }
 
@@ -144,6 +144,24 @@ pub fn Ed.change(mut e: Ed, c: atrium.edit.Change, now: f64) { e.replace(c.from,
 pub fn Ed.insert(mut e: Ed, s: str, now: f64) {
     let (a, b) = e.span()
     e.replace(a, b, s, a + s.len(), a + s.len(), now, a == b)
+}
+
+/// Words that come while someone speaks: the same stretch is written over and over, and all of it is one
+/// step to undo. The caret stays where the person left it, or goes along at the end.
+pub fn Ed.spoken(mut e: Ed, from: u64, to: u64, put: str, now: f64) {
+    let (a, b, n) = (carry(e.a, from, to, put.len()), carry(e.b, from, to, put.len()), e.undo.len())
+    let (at, end) = if e.a == to && e.b == to { (from + put.len(), from + put.len()) } else { (a, b) }
+    if n > 0 && e.undo[n - 1].spoken && e.undo[n - 1].at <= from && e.undo[n - 1].at + e.undo[n - 1].put.len() == to {
+        let s = e.undo[n - 1].at
+        e.undo[n - 1].put = "${e.undo[n - 1].put[0..from - s]}$put"
+        e.undo[n - 1].a1 = at
+        e.undo[n - 1].b1 = end
+    } else { e.undo.push(Step { at: from, old: e.text[from..to].clone(), put: put.clone(), a0: e.a, b0: e.b, a1: at, b1: end, t: now, typed: false, spoken: true }) }
+    e.redo.clear()
+    splice(mut e, from, to, put)
+    e.a = std.num.min(at, e.text.len())
+    e.b = std.num.min(end, e.text.len())
+    e.show = true
 }
 
 /// Undo or redo. False when there is nothing left.

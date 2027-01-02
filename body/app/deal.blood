@@ -1,0 +1,164 @@
+/// The cards of the greeting lie on a pile. The one on top follows the finger, leans as a real one
+/// does, and is thrown off to the side; what lies under it is the next one, or the app itself.
+namespace atrium.body
+
+/// What the card does: it is held, flies off, falls back into place, comes back from the side where it
+/// went, or shows by itself that it can be moved.
+const HELD: u8 = 1
+const FLIES: u8 = 2
+const RETURNS: u8 = 3
+const COMES: u8 = 4
+const NUDGES: u8 = 5
+
+/// A card on its way from number `from` to number `to`; `CARDS` stands for no card at all. `fresh` until
+/// the pictures of both are taken. Places are in units, from where the card lies at rest.
+pub struct Deal { from: u64, to: u64, stage: u8, fresh: bool, x: f32, y: f32, x0: f32, y0: f32, v0: f32, grip: f32, t0: f64, was_t: f64, wheel: f64, out: f32 }
+
+/// How the card lies at a moment.
+@derive(Copy, Eq)
+pub struct Pose { x: f32, y: f32, a: f32, lift: f32 }
+
+priv fn lively(b: Body) -> bool { atrium.app.pref(b.app, "motion") != "still" && b.win.0 > 0 && b.show is .None }
+
+/// Shows card `n` beneath, without all that a change of cards brings with it.
+priv fn lay_open(mut b: Body, n: u64, t: f64) { b.app.modal = if n >= atrium.view.CARDS { .None } else { .Some(.Tour(n)) }; b.app.tour_t = t; b.dirty = true }
+
+/// The card was changed by a button or a key: it is thrown, or taken back.
+priv fn deal_by(mut b: Body, from: u64, to: u64) {
+    if !lively(b) { return }
+    let out = atrium.view.card_out(b.u)
+    let back = to < from
+    b.deal = .Some(Deal { from, to, stage: if back { COMES } else { FLIES }, fresh: true, x: if back { -out } else { 0.0 }, y: 0.0, x0: if back { -out } else { 0.0 }, y0: 0.0, v0: -700.0, grip: 0.8, t0: -1.0, was_t: b.app.tour_t, wheel: 0.0, out })
+}
+
+/// A finger, or a mouse, begins to move the card. `y` is where it was touched.
+priv fn deal_grab(mut b: Body, y: f32, stage: u8) -> bool needs { std.sys.Fs } {
+    let .Some(.Tour(n)) = b.app.modal else { return false }
+    if !lively(b) { return false }
+    let q = atrium.view.card_box(b.u)
+    let g = vein.within32((q.1 + q.3 / 2.0 - y) / (q.3 / 2.0), -1.0, 1.0)
+    let was = b.app.tour_t
+    // What stands in a field of this card counts before the card goes.
+    commit(mut b)
+    b.u.want = ""
+    lay_open(mut b, n + 1, -1.0)
+    b.deal = .Some(Deal { from: n, to: n + 1, stage, fresh: true, x: 0.0, y: 0.0, x0: 0.0, y0: 0.0, v0: 0.0, grip: g * 0.6 + (if g < 0.0 { -0.35 } else { 0.35 }), t0: -1.0, was_t: was, wheel: 0.0, out: atrium.view.card_out(b.u) })
+    true
+}
+
+/// Lets go: fast enough, or far enough out, and it flies.
+priv fn deal_drop(mut b: Body, v: f32) {
+    let .Some(d0) = b.deal else { return }
+    if d0.stage != HELD { return }
+    let d = d0.clone()
+    let w = atrium.view.card_box(b.u).2
+    let far = std.f32.abs(d.x) > std.f32.min(w * 0.26, 190.0)
+    let quick = std.f32.abs(v) > 420.0 && std.f32.abs(d.x) > 14.0 && (v > 0.0) == (d.x > 0.0)
+    // Who pulls it back at the last moment has changed their mind.
+    let back = std.f32.abs(v) > 260.0 && (v > 0.0) != (d.x > 0.0)
+    b.deal = .Some(Deal { stage: if (far && !back) || quick { FLIES } else { RETURNS }, x0: d.x, y0: d.y, v0: v, t0: -1.0, wheel: 0.0, ..d })
+    b.dirty = true
+}
+
+pub fn Deal.comes(d: Deal) -> bool { d.stage == COMES }
+pub fn Deal.held(d: Deal) -> bool { d.stage == HELD }
+
+/// Where it is now. True when it has arrived.
+pub fn Deal.step(mut d: Deal, now: f64) -> (Pose, bool) {
+    if d.t0 < 0.0 { d.t0 = now }
+    let t = ((now - d.t0) / 1000.0).to_f32()
+    let over = false
+    match d.stage {
+        HELD => (),
+        FLIES => {
+            let way: f32 = if d.x0 == 0.0 { if d.v0 > 0.0 { 1.0 } else { -1.0 } } else if d.x0 > 0.0 { 1.0 } else { -1.0 }
+            // From rest it starts gently; from the hand it goes on as fast as the hand was.
+            let v = if d.x0 == 0.0 { 500.0 } else { std.f32.min(std.f32.max(std.f32.abs(d.v0), 1300.0), 4200.0) }
+            d.x = d.x0 + way * (v * t + 3200.0 * t * t)
+            d.y = d.y0 * (1.0 + t) + 90.0 * t * t
+            over = std.f32.abs(d.x) >= d.out
+        },
+        RETURNS => {
+            let (f, q): (f32, f32) = (12.0, 15.0)
+            let e = std.f32.exp(-f * t)
+            let (c, s) = (std.f32.cos(q * t), std.f32.sin(q * t))
+            d.x = e * (d.x0 * c + (vein.within32(d.v0, -1500.0, 1500.0) + f * d.x0) / q * s)
+            d.y = e * d.y0 * (c + f / q * s)
+            over = t > 0.5 || (t > 0.12 && std.f32.abs(d.x) < 0.3 && std.f32.abs(d.y) < 0.3 && e < 0.05)
+        },
+        COMES => { let q = std.f32.min(t / 0.40, 1.0); d.x = d.x0 * (1.0 - q) * (1.0 - q) * (1.0 - q); over = q >= 1.0 },
+        _ => { let q = std.f32.min(t / 1.05, 1.0); let s = std.f32.sin(q * 3.1415927); d.x = -46.0 * s * s * (1.0 - 0.25 * q); over = q >= 1.0 },
+    }
+    if over && d.stage != FLIES { d.x = 0.0; d.y = 0.0 }
+    let a = vein.within32(d.grip * d.x / std.f32.max(d.out, 1.0) * 0.34, -0.29, 0.29)
+    (Pose { x: d.x, y: d.y, a, lift: std.f32.min((std.f32.abs(d.x) + std.f32.abs(d.y)) / 70.0, 1.0) }, over)
+}
+
+/// The card is where it belongs, by itself or because something else is wanted now.
+pub fn deal_end(mut b: Body) {
+    let .Some(d0) = std.mem.replace(mut b.deal, .None) else { return }
+    let d = d0
+    b.dirty = true
+    if d.stage == HELD || d.stage == RETURNS || d.stage == NUDGES {
+        // It is the top one again, and its picture goes on where it was.
+        lay_open(mut b, d.from, d.was_t)
+        return
+    }
+    b.app.tour_t = -1.0
+    if d.to >= atrium.view.CARDS && b.app.modal is .None { atrium.app.on(mut b.app, .TourEnd, "") }
+}
+
+/// Something is pressed while a card still moves: that counts for what lies there in the end.
+priv fn deal_now(mut b: Body) {
+    if b.deal is .None { return }
+    deal_end(mut b)
+    let (w, h) = b.win
+    frame(mut b, w, h)
+    b.dirty = true
+}
+
+/// Two fingers on a touchpad push the card as well. Their last steps come long after they have left.
+priv fn deal_wheel(mut b: Body, y: f32, dx: f32) needs { std.sys.Fs } {
+    let now = b.app.now
+    if now < b.deal_deaf { b.deal_deaf = now + 160.0; return }
+    if b.deal is .None { if !deal_grab(mut b, y, HELD) { return } }
+    if b.deal is .Some(d0) {
+        if d0.stage != HELD { b.deal_deaf = now + 160.0; return }
+        let d = d0.clone()
+        d.x -= dx
+        d.wheel = now
+        let go = std.f32.abs(d.x) > std.f32.min(atrium.view.card_box(b.u).2 * 0.22, 150.0)
+        let v = if d.x > 0.0 { 900.0f32 } else { -900.0f32 }
+        b.deal = .Some(d)
+        b.dirty = true
+        if go { b.deal_deaf = now + 260.0; deal_drop(mut b, v) }
+    }
+}
+
+/// What time brings: a touchpad that has gone quiet lets the card fall back, and the first card shows
+/// once that it can be moved.
+priv fn deal_tide(mut b: Body, now: f64) needs { std.sys.Fs } {
+    if b.deal is .Some(d) { if d.stage == HELD && d.wheel > 0.0 && now - d.wheel > 110.0 { deal_drop(mut b, 0.0) }; return }
+    if nudge_at(b) is .Some(t) { if now >= t { b.nudged = true; let _ = deal_grab(mut b, 0.0, NUDGES) } }
+}
+
+/// When the first card stirs, if it still has to.
+priv fn nudge_at(b: Body) -> Option<f64> { if b.app.modal is .Some(.Tour(0)) && !b.nudged && b.deal is .None && b.press is .None && b.app.tour_t > 0.0 && lively(b) { .Some(b.app.tour_t + 1900.0) } else { .None } }
+
+/// When `deal_tide` has something to do.
+priv fn deal_due(b: Body) -> f64 {
+    if b.deal is .Some(d) { return if d.stage == HELD { if d.wheel > 0.0 { d.wheel + 111.0 } else { 1.0e300 } } else { b.app.now } }
+    nudge_at(b) ?? 1.0e300
+}
+
+test "a card that is thrown leaves, and one that is let go comes to rest" {
+    let d = Deal { from: 0, to: 1, stage: FLIES, fresh: false, x: -120.0, y: 10.0, x0: -120.0, y0: 10.0, v0: -900.0, grip: 0.8, t0: -1.0, was_t: 0.0, wheel: 0.0, out: 1200.0 }
+    let (t, last): (f64, f32) = (1000.0, -119.0)
+    loop { let (p, over) = d.step(t); assert p.x <= last; last = p.x; if over { break }; t += 8.0; assert t < 1700.0 }
+    assert t - 1000.0 > 150.0 && last < -1199.0
+    let e = Deal { stage: RETURNS, x0: 80.0, y0: 30.0, v0: 300.0, t0: -1.0, ..d.clone() }
+    t = 5000.0
+    loop { let (p, over) = e.step(t); assert std.f32.abs(p.x) < 130.0; if over { assert p == Pose { x: 0.0, y: 0.0, a: 0.0, lift: 0.0 }; break }; t += 8.0; assert t < 5600.0 }
+    let c = Deal { stage: COMES, x0: -1200.0, t0: -1.0, ..d.clone() }
+    assert !c.step(0.0).1 && c.step(200.0).0.x > -300.0 && c.step(401.0).1
+}

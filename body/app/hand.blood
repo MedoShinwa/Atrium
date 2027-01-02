@@ -48,7 +48,7 @@ pub fn hand(mut b: Body, move ev: Ev) needs { std.sys.Fs } {
         .Move { x, y } => moved(mut b, x, y),
         .Down { x, y, btn, clicks, touch, mods } => down(mut b, x, y, btn, clicks, touch, mods),
         .Up { x, y, mods } => up(mut b, x, y, mods),
-        .Cancel => { b.press = .None; b.u.dragging = false; b.u.drag = ""; b.dirty = true; let a = b.app.active; let _ = a; tell(mut b, "board", ["cancel"]) },
+        .Cancel => { b.press = .None; deal_drop(mut b, 0.0); b.u.dragging = false; b.u.drag = ""; b.dirty = true; let a = b.app.active; let _ = a; tell(mut b, "board", ["cancel"]) },
         .Wheel { x, y, dx, dy, mods } => wheel(mut b, x, y, dx, dy, mods),
         .Pinch { x, y, by, dx, dy } => pinch(mut b, x, y, by, dx, dy),
         .Pinched => { b.dirty = true; b.grow = 0.0; let_go(mut b) },
@@ -56,7 +56,7 @@ pub fn hand(mut b: Body, move ev: Ev) needs { std.sys.Fs } {
         .Key { name, mods } => key(mut b, name, mods),
         .Text(t) => typed(mut b, t),
         .Paste(t) => pasted(mut b, t),
-        .Active(on) => { b.active = on; b.dirty = true; if !on { b.press = .None; commit(mut b); if b.app.dirty.len() > 0 { tell(mut b, "flush", []) } } },
+        .Active(on) => { b.active = on; b.dirty = true; if on { atrium.fresh.back(mut b) }; if !on { b.press = .None; deal_drop(mut b, 0.0); if b.app.droid { atrium.ai.live_away(mut b) }; commit(mut b); if b.app.dirty.len() > 0 { tell(mut b, "flush", []) } } },
     }
 }
 
@@ -110,6 +110,10 @@ priv fn moved(mut b: Body, x: f32, y: f32) needs { std.sys.Fs } {
     if trail.len() > 24 { trail = [trail[i] for i in trail.len() - 24..trail.len()] }
     trail.push((b.app.now, x, y))
     let q = Press { x, y, last: b.app.now, trail, moved: p.moved || far > (if p.touch { 11.0 } else { 5.0 }), ..p.clone() }
+    // A card of the greeting goes wherever it is pulled, sideways at first: up and down is for its words.
+    if q.moved && q.doing is .Wait && b.app.modal is .Some(.Tour(_)) && std.f32.abs(x - q.x0) > std.f32.abs(y - q.y0) && !(q.z.hit is .Caption | .Win(_)) {
+        if deal_grab(mut b, q.y0, HELD) { q.doing = .Deal; q.x0 = x; q.y0 = y }
+    }
     if q.moved && q.doing is .Wait {
         // A finger that moves scrolls; a mouse that moves carries.
         if q.touch && !q.z.drag.starts_with("tab:") {
@@ -120,6 +124,7 @@ priv fn moved(mut b: Body, x: f32, y: f32) needs { std.sys.Fs } {
     // A finger that rested, and got the menu, but then moves on wanted to carry this after all.
     if q.doing is .Held && far > 26.0 && !q.z.drag.is_empty() && !q.z.drag.starts_with("=") { b.app.menu = .None; q.doing = .Drag; b.u.drag = q.z.drag.clone(); b.u.dragging = true }
     match q.doing {
+        .Deal => if b.deal is .Some(d) { b.deal = .Some(Deal { x: x - q.x0, y: (y - q.y0) * 0.45, ..d.clone() }); b.dirty = true },
         .Pan(i) => { let k = b.u.scrolls[i].key.starts_with("|"); let _ = b.u.scroll_by(i, if k { p.x - x } else { p.y - y }); if b.u.scrolls[i].key.starts_with("film:") { film_shift(mut b, i, p.x - x) }; b.dirty = true; b.u.led = b.app.now },
         .Field => { let at = b.u.field_hit(x); if b.u.input is .Some(n) { b.u.input = .Some(atrium.ui.Input { b: at, ..n.clone() }) }; b.dirty = true },
         .Slide => slide(mut b, q, x),
@@ -189,12 +194,16 @@ pub fn down(mut b: Body, x: f32, y: f32, btn: u8, clicks: u64, touch: bool, mods
     b.menu_at = -1
     b.dirty = true
     b.swell = .None
+    deal_now(mut b)
     for i in 0..b.films.len() { b.films[i].aim = 0.0 }
     let_go(mut b)
     if b.app.touch != touch { b.app.touch = touch }
     for i in 0..b.u.scrolls.len() { b.u.scrolls[i].v = 0.0; b.u.scrolls[i].goal = -1.0 }
-    let .Some(k) = atrium.ui.at(b.u.zones, x, y) else { commit(mut b); return }
-    let z = b.u.zones[k].clone()
+    // Where nothing can be pressed a finger can still scroll what it lies on.
+    let z = if atrium.ui.at(b.u.zones, x, y) is .Some(k) { b.u.zones[k].clone() } else {
+        if !touch || btn != 0 || b.u.scroll_at(x, y) is .None { commit(mut b); return }
+        atrium.ui.Zone { x, y, w: 1.0, h: 1.0, hit: .Block, menu: .Nothing, tip: "", drag: "", drop: .None, order: 0 }
+    }
     let p = Press { z: z.clone(), x0: x, y0: y, x, y, t: b.app.now, btn, touch, moved: false, doing: .Wait, trail: [(b.app.now, x, y)], last: b.app.now, mods, clicks }
     // Pressing anywhere else finishes what was being typed.
     let same = if z.hit is .Slot(i) { b.u.input is .Some(n) && i < b.u.slots.len() && n.key == b.u.slots[i].key } else { false }
@@ -266,6 +275,7 @@ pub fn up(mut b: Body, x: f32, y: f32, mods: u8) needs { std.sys.Fs } {
     b.dirty = true
     let inside = atrium.ui.inside(p.z, x, y)
     match p.doing {
+        .Deal => deal_drop(mut b, if b.app.now - p.last < 60.0 { pace(p, b.app.now).0 } else { 0.0 }),
         .Pan(i) => if b.app.now - p.last < 60.0 { let (vx, vy) = pace(p, b.app.now); let v = if b.u.scrolls[i].key.starts_with("|") { -vx } else { -vy }; if std.f32.abs(v) > 60.0 { b.u.scrolls[i].v = vein.within32(v, -6000.0, 6000.0) } } else { swipe(mut b, p, x) },
         .Grip(s) => { send(mut b, .Set { key: if s == 0 { "lw" } else { "rw" }, val: "${(if s == 0 { b.u.lw } else { b.u.rw }).to_i64()}" }, "") },
         .Wall(_) => { atrium.app.remember(mut b.app); settle(mut b) },
@@ -627,6 +637,7 @@ priv fn wheel(mut b: Body, x: f32, y: f32, dx: f32, dy: f32, mods: u8) needs { s
     b.u.px = x
     b.u.py = y
     b.tip = .None
+    if std.f32.abs(dx) > std.f32.abs(dy) && (b.app.modal is .Some(.Tour(_)) || b.deal is .Some(_)) || b.app.now < b.deal_deaf { if dx != 0.0 { deal_wheel(mut b, y, dx) }; return }
     let k = atrium.ui.at(b.u.zones, x, y)
     if k is .Some(i) {
         let z = b.u.zones[i].clone()
@@ -799,6 +810,7 @@ pub fn key(mut b: Body, k: str, mods: u8) needs { std.sys.Fs } {
         return
     }
     if b.app.menu is .Some(m) { menu_key(mut b, k, m.items.len()); return }
+    if b.deal is .Some(_) { deal_now(mut b) }
     if b.app.modal is .Some(.Tour(n)) {
         if b.u.input is .None {
             let i = b.u.scroll_of("tour$n")
@@ -1314,6 +1326,7 @@ priv fn one(mut b: Body, f: atrium.app.Fx) needs { std.sys.Fs } {
         },
         "look" => restyle(mut b),
         "turn" => { b.dirty = true; if moving(b) { let n = b.app.now.to_u64(); let k = atrium.veil.pick(atrium.app.pref(b.app, "turn"), b.worn, n); if k != "none" { b.turn = .Some((k, true)) } } },
+        "deal" => deal_by(mut b, std.num.parse_u64(a0(f, 0)) ?? 0, std.num.parse_u64(a0(f, 1)) ?? 0),
         "glide" => { b.u.glide(a0(f, 0)); b.dirty = true },
         "poke" => { b.app.tour_hit = (b.app.now, b.u.px, b.u.py); b.dirty = true },
         // In a cell that is read, the same bar looks through the page as it is shown.
@@ -1359,6 +1372,7 @@ pub fn tide(mut b: Body, now: f64) needs { std.sys.Fs } {
     b.u.now = now
     if b.tip_at > 0.0 && now >= b.tip_at { rest(mut b) }
     if b.press is .Some(p) { if p.touch && !p.moved && p.doing is .Wait && now - p.t >= 470.0 { long_press(mut b) } }
+    deal_tide(mut b, now)
     let due: Vec<str> = []
     for t in b.timers { if t.0 <= now { due.push(t.1.clone()) } }
     if due.len() > 0 {
@@ -1383,6 +1397,9 @@ pub fn patience(b: Body) -> f64 {
     // Something is being made in the darkroom.
     if b.dark.busy() { t = std.f64.min(t, b.app.now + 6.0) }
     t = std.f64.min(t, b.wire.due())
+    t = std.f64.min(t, deal_due(b))
+    t = std.f64.min(t, atrium.ai.live_due(b))
+    t = std.f64.min(t, atrium.fresh.due(b))
     t = std.f64.min(t, atrium.ai.web_due_at(b))
     for c in b.ai.chats { if c.busy is .Meeting { t = std.f64.min(t, b.app.now + 250.0) } }
     if t > 1.0e200 { -1.0 } else { std.f64.max(t - b.app.now, 0.0) }

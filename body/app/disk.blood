@@ -358,6 +358,9 @@ fn chore(mut d: Disk, mut b: atrium.body.Body, f: atrium.app.Fx) needs { std.sys
                 if atrium.index.find(b.app.ix, x) is .Some(i) { b.app.ix.files[i].size = s.1 }
             } else { atrium.body.tell(mut b, "unwrote", [x, bad]) }
         },
+        "update" => atrium.fresh.go(mut d, mut b),
+        "update-check" => atrium.fresh.check(mut b),
+        "log" => { if !(std.sys.Fs.exists(atrium.fresh.log_at(d)) ?? false) { atrium.fresh.log(d, b, "Nothing has gone wrong so far.") }; b.asks.push(atrium.app.Fx { name: "outside", args: [atrium.fresh.log_at(d)] }) },
         "mkdir" => mkdirs("$root/$x"),
         "move" => {
             let to = atrium.txt.dir(y)

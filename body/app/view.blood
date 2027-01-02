@@ -109,7 +109,7 @@ priv fn tone(s: atrium.skin.Skin, c: f32, a: f32) -> u32 {
 /// On a phone the bar at the top is there only when it has something to show.
 pub fn bar_h(u: atrium.ui.Ui) -> f32 { if u.bare { 0.0 } else if u.touch { 46.0 } else { 38.0 } }
 pub fn status_h(u: atrium.ui.Ui) -> f32 { if u.touch { 34.0 } else { 26.0 } }
-pub fn rib_w(u: atrium.ui.Ui) -> f32 { if u.touch { 54.0 } else { 46.0 } }
+pub fn rib_w(u: atrium.ui.Ui) -> f32 { if u.touch && u.w > 500.0 { 54.0 } else { 46.0 } }
 pub fn row_h(u: atrium.ui.Ui) -> f32 { if u.touch { 44.0 } else { 28.0 } }
 
 /// Everything in the title bar but the heart, which moves.
@@ -124,8 +124,8 @@ pub fn title_bar(a: atrium.app.App, mut u: atrium.ui.Ui, active: bool) {
     if a.stage is .Ready {
         let name = if a.focus { u.say("Release the tourniquet") } else { a.name.clone() }
         let w = std.f32.min(u.measure(vein.SOFT_BOLD, 13.5, name), 200.0)
-        let hot = u.tap(0.0, 0.0, w + 58.0, h, if a.focus { .Tourniquet } else { .Left("heart") })
-        u.tip("The Heart: this corpus and its pulse")
+        let hot = u.tap(0.0, 0.0, w + 58.0, h, if a.focus { .Tourniquet } else { .Left("tree") })
+        u.tip(if a.focus { "Release the tourniquet" } else { "Vascular tree: files" })
         if hot { u.l.round(4.0, 4.0, w + 50.0, h - 8.0, 6.0, u.lit(false, true)) }
         let _ = u.word(vein.SOFT_BOLD, 13.5, name, 44.0, h / 2.0, 200.0, if active { u.s.ink } else { u.s.soft })
         if !a.focus {
@@ -165,9 +165,11 @@ priv fn win_buttons(a: atrium.app.App, mut u: atrium.ui.Ui, h: f32) {
     }
 }
 
-const RIBBON: [(str, str, str); 12] = [
-    ("tree", "tree", "Vascular tree: files"), ("assay", "search", "Assay: search every cell"), ("markers", "marker", "Markers: tags"), ("pulses", "pulse", "Pulse points: bookmarks"), ("", "", ""),
-    ("map", "map", "Circulation: graph of every link"), ("daily", "drop", "Daily draw: today's cell"), ("dish", "dish", "New Petri dish: canvas"), ("stem", "stem", "Stem cells: insert a template"), ("reflex", "reflex", "Reflexes: every command"), ("hand-new", "pencil", "New handwritten note"), ("chat", "cyborg", "Chat with cyborgs"),
+/// What one needs all the time stands at the top of the strip; the rest folds away behind an arrow.
+const FEW: [(str, str, str); 2] = [("tree", "tree", "Vascular tree: files"), ("chat", "cyborg", "Chat with cyborgs")]
+const MORE: [(str, str, str); 9] = [
+    ("assay", "search", "Assay: search every cell"), ("markers", "marker", "Markers: tags"), ("pulses", "pulse", "Pulse points: bookmarks"), ("map", "map", "Circulation: graph of every link"),
+    ("daily", "drop", "Daily draw: today's cell"), ("dish", "dish", "New Petri dish: canvas"), ("stem", "stem", "Stem cells: insert a template"), ("reflex", "reflex", "Reflexes: every command"), ("hand-new", "pencil", "New handwritten note"),
 ]
 
 pub fn ribbon(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, h: f32) {
@@ -177,32 +179,60 @@ pub fn ribbon(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, h: f32) {
     u.l.rect(x + w - 1.0, y, 1.0, h, u.s.line)
     let map = atrium.app.tab_of(a) is .Some(t) && t.at is .Map
     let talk = atrium.app.tab_of(a) is .Some(t) && t.at is .Chat(_)
+    let open = atrium.app.pref(a, "rail") == "open"
+    let feet: f32 = if a.fresh.stage > 0 { 3.0 } else { 2.0 }
     // Nothing may be missing for want of height: the buttons get lower first, and where even that
     // isn't enough the upper ones scroll.
     let v: Vec<(str, str, str)> = []
-    let lines: f32 = 0.0
-    for r in RIBBON { if r.0 == "hand-new" && !atrium.app.hand_on(a) || r.0 == "chat" && atrium.app.pref(a, "ai") != "on" { continue }; if r.0.is_empty() { lines += 1.0 }; v.push((r.0.clone(), r.1.clone(), r.2.clone())) }
-    let n = v.len().to_f32() - lines
+    for r in FEW { if r.0 != "chat" || atrium.app.pref(a, "ai") == "on" { v.push((r.0.clone(), r.1.clone(), r.2.clone())) } }
+    v.push(("", if open { "down" } else { "chev" }, if open { "Less" } else { "More tools" }))
+    if open { for r in MORE { if r.0 != "hand-new" || atrium.app.hand_on(a) { v.push((r.0.clone(), r.1.clone(), r.2.clone())) } } }
+    let n = v.len().to_f32()
     let least: f32 = if u.touch { 34.0 } else { 28.0 }
-    b = vein.within32((h - 20.0 - lines * 11.0) / (n + 2.0), least, b)
-    let all = n * b + lines * 11.0
-    let room = h - 2.0 * b - 20.0
-    let long = all > room + 0.5
+    b = vein.within32((h - 20.0) / (n + feet), least, b)
+    let room = h - feet * b - 20.0
+    let long = n * b > room + 0.5
     let cy = y + 6.0
     if long { cy -= u.open("ribbon", x, y + 6.0, w, room) }
     for r in v {
-        if r.0.is_empty() { u.l.rect(x + 12.0, cy + 5.0, w - 25.0, 1.0, u.s.line); cy += 11.0; continue }
+        if r.0.is_empty() { rib(mut u, r.1, r.2, x, cy, w, b, false, .Set { key: "rail", val: if open { "shut" } else { "open" } }); cy += b; continue }
         let side = r.0 == "tree" || r.0 == "assay" || r.0 == "markers" || r.0 == "pulses"
         let on = if side { a.left && a.left_tab == r.0 } else { r.0 == "map" && map || r.0 == "chat" && talk }
         rib(mut u, r.1, r.2, x, cy, w, b, on, if side { .Left(r.0.clone()) } else { .Do(r.0.clone()) })
         cy += b
     }
     if long {
-        u.close("ribbon", all)
+        u.close("ribbon", n * b)
         u.l.rect(x + 8.0, y + 6.0 + room, w - 17.0, 1.0, u.s.line)
     }
+    if a.fresh.stage > 0 { newer(a, mut u, x, y + h - 3.0 * b - 6.0, w, b) }
     rib(mut u, "trash", "Spleen: deleted cells", x, y + h - 2.0 * b - 6.0, w, b, false, .Do("spleen"))
     rib(mut u, "vitals", "Vitals: settings", x, y + h - b - 6.0, w, b, false, .Vitals("look"))
+}
+
+/// The arrow that brings a newer version. While that is on its way, a ring around it fills.
+priv fn newer(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, b: f32) {
+    let f = a.fresh
+    let hot = u.tap(x, y, w - 1.0, b, .Do("update"))
+    u.tip_as(match f.stage { 2 => "Getting version ${f.ver}: ${f.part()}%", 3 => "Starting version ${f.ver}", _ => "Update to version ${f.ver}" })
+    let r: f32 = std.f32.min(b, if u.touch { 40.0 } else { 32.0 }) / 2.0 - 3.0
+    let (cx, cy) = (x + (w - 1.0) / 2.0, y + b / 2.0)
+    let (art, on) = (u.s.art, u.s.on_art)
+    if f.stage == 1 { u.l.round(cx - r, cy - r, 2.0 * r, 2.0 * r, r, if hot { vein.blend(art, u.s.ink, 0.16) } else { art }) } else {
+        u.l.ring(cx - r, cy - r, 2.0 * r, 2.0 * r, r, 2.5, u.s.line)
+        arc(mut u, cx, cy, r - 1.25, 0.0, f.part().to_f32() / 100.0, 2.5, art)
+    }
+    u.icon("send", cx - 8.0, cy - 8.0, 16.0, if f.stage == 1 { on } else { art })
+}
+
+/// A part of a circle as a line, from the top with the clock. `from` and `by` are parts of the whole.
+pub fn arc(mut u: atrium.ui.Ui, cx: f32, cy: f32, r: f32, from: f32, by: f32, wide: f32, c: u32) {
+    if by <= 0.001 { return }
+    let n = std.num.max((by * 48.0).to_u64(), 2)
+    let m = u.l.mark()
+    for i in 0..n + 1 { let t = (from + by * i.to_f32() / n.to_f32()) * 6.2831853 - 1.5707963; u.l.path.point(cx + std.f32.cos(t) * r, cy + std.f32.sin(t) * r) }
+    u.l.path.end(false)
+    u.l.stroke(m, wide, 0.0, c)
 }
 
 priv fn rib(mut u: atrium.ui.Ui, ic: str, tip: str, x: f32, y: f32, w: f32, b: f32, on: bool, move m: atrium.app.Msg) {
@@ -230,7 +260,6 @@ pub fn left_panel(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32
     u.l.rect(x + w - 1.0, y, 1.0, h, u.s.line)
     u.l.clip_to(x, y, w - 1.0, h)
     match a.left_tab {
-        "heart" => heart_panel(a, mut u, x, y, w, h),
         "assay" => assay(a, mut u, x, y, w, h),
         "markers" => markers(a, mut u, x, y, w, h),
         "pulses" => pulses(a, mut u, x, y, w, h),
@@ -355,27 +384,7 @@ priv fn tail(a: atrium.app.App, i: u64, depth: u64) -> bool {
     k < a.rows.len()
 }
 
-// ── The Heart ───────────────────────────────────────────────────────────────────────────────
-
-priv fn heart_panel(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y0: f32, w: f32, h0: f32) {
-    let hh = head(mut u, "The Heart", x, y0, w)
-    let y = y0 + hh
-    let at = u.open("heart", x, y, w - 1.0, h0 - hh)
-    let cy = y - at
-    heart(mut u, x + 18.0, cy + 6.0, 74.0, 0.0)
-    let (ink, soft) = (u.s.ink, u.s.soft)
-    let _ = u.word(vein.SOFT_HEAVY, 17.0, a.name, x + 100.0, cy + 32.0, w - 112.0, ink)
-    let _ = u.word(vein.SOFT, 13.0, "${(a.bpm + 0.5).to_u64()} beats a minute", x + 100.0, cy + 54.0, w - 112.0, soft)
-    cy += 96.0
-    let links: u64 = 0
-    for f in a.ix.files { if f.alive { links += f.meta.links.len() } }
-    for r in [("Cells", atrium.txt.group(atrium.index.notes(a.ix))), ("Vessels", atrium.txt.group(a.ix.dirs.len())), ("Links", atrium.txt.group(links)), ("Volume", atrium.txt.bytes(a.ix.bytes))] { cy += fact(mut u, r.0, r.1, x, cy, w) }
-    cy += 14.0
-    cy += calendar(a, mut u, x + 10.0, cy, w - 21.0)
-    cy += 14.0
-    for r in [("Open another corpus", "body", atrium.app.Msg.Pick("open")), ("Show in Explorer", "reveal", atrium.app.Msg.Reveal("")), ("Close this corpus", "x", atrium.app.Msg.Leave)] { cy += line_button(mut u, r.0, r.1, x, cy, w, r.2.clone()) }
-    u.close("heart", cy + at - y + 20.0)
-}
+// ── Rows used by the panels ─────────────────────────────────────────────────────────────────
 
 pub fn fact(mut u: atrium.ui.Ui, k0: str, v: str, x: f32, y: f32, w: f32) -> f32 {
     let k = u.say(k0)
@@ -394,44 +403,6 @@ pub fn line_button(mut u: atrium.ui.Ui, label0: str, ic: str, x: f32, y: f32, w:
     u.icon(ic, x + 15.0, y + h / 2.0 - 8.0, 16.0, soft)
     let _ = u.word(vein.SOFT, 13.5, label, x + 41.0, y + h / 2.0, w - 60.0, ink)
     h
-}
-
-/// A month of daily draws: a filled drop is a day that has a cell.
-priv fn calendar(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32 {
-    let now = atrium.app.clock(a)
-    let m0 = now.year * 12 + now.month.to_i64() - 1 + a.month
-    let yr = m0 / 12
-    let m = (m0 % 12 + 1).to_u64()
-    let first = atrium.clock.days(yr, m, 1)
-    let today = atrium.clock.days(now.year, now.month, now.day)
-    let (ink, soft, faint) = (u.s.ink, u.s.soft, u.s.faint)
-    let b = u.unit()
-    let _ = u.word(vein.SOFT_BOLD, 13.0, "${atrium.clock.MONTHS[m - 1]} $yr", x + 6.0, y + b / 2.0, w - 2.0 * b, ink)
-    u.button("back", "Month before", x + w - 2.0 * b, y, b, false, .Month(-1))
-    u.button("fore", "Month after", x + w - b, y, b, false, .Month(1))
-    let cw = w / 7.0
-    let ch: f32 = if u.touch { 40.0 } else { 27.0 }
-    let top = y + b + 4.0
-    for d in 0..7u64 { u.word_mid(vein.SOFT, 11.0, atrium.clock.DAYS[(d + 1) % 7][0..2].clone(), x + (d.to_f32() + 0.5) * cw, top + 8.0, faint) }
-    top += 18.0
-    let lead = (atrium.clock.weekday(first) + 6) % 7
-    let last: u64 = 0
-    for d in 0..atrium.clock.month_len(yr, m) {
-        let day = first + d.to_i64()
-        let k = lead + d
-        let cx = x + (k % 7).to_f32() * cw
-        let cy = top + (k / 7).to_f32() * ch
-        last = k / 7
-        let p = atrium.app.daily_path(a, atrium.clock.on(now, yr, m, d + 1))
-        let has = atrium.index.find(a.ix, p) is .Some(_)
-        let hot = u.tap(cx, cy, cw, ch, .DrawOn(day))
-        u.tip_as(if has { "Open ${atrium.txt.stem(p)}" } else if u.plain { "New note for ${atrium.txt.stem(p)}" } else { "Draw ${atrium.txt.stem(p)}" })
-        let r = std.f32.min(cw, ch) / 2.0 - 1.0
-        if has { u.l.round(cx + cw / 2.0 - r, cy + ch / 2.0 - r, 2.0 * r, 2.0 * r, r, vein.fade(u.s.art, if hot { 255 } else { 200 })) } else if hot { u.l.round(cx + cw / 2.0 - r, cy + ch / 2.0 - r, 2.0 * r, 2.0 * r, r, u.lit(false, true)) }
-        if day == today { u.l.ring(cx + cw / 2.0 - r, cy + ch / 2.0 - r, 2.0 * r, 2.0 * r, r, 1.5, if has { u.s.ink } else { u.s.art }) }
-        u.word_mid(if day == today { vein.SOFT_BOLD } else { vein.SOFT }, 12.0, "${d + 1}", cx + cw / 2.0, cy + ch / 2.0, if has { u.s.on_art } else { soft })
-    }
-    b + 26.0 + (last + 1).to_f32() * ch
 }
 
 // ── Searching, markers, pulse points ────────────────────────────────────────────────────────
@@ -836,8 +807,8 @@ pub fn status(a: atrium.app.App, mut u: atrium.ui.Ui, y: f32) {
     u.l.rect(0.0, y, u.w, 1.0, u.s.line)
     let (soft, warn) = (u.s.soft, u.s.warn)
     let mid = y + h / 2.0 + 0.5
-    let x: f32 = 118.0
-    x += u.word(vein.SOFT, 12.0, "${(a.bpm + 0.5).to_u64()} bpm", x, mid, 80.0, soft) + 16.0
+    let x: f32 = 14.0
+    if atrium.app.beats(a) { x = 118.0; x += u.word(vein.SOFT, 12.0, "${(a.bpm + 0.5).to_u64()} bpm", x, mid, 80.0, soft) + 16.0 }
     let s = if a.dirty.len() > 0 { "Unsaved" } else if a.saving > 0 { "Saving" } else { "Saved" }
     let _ = u.word(vein.SOFT, 12.0, s, x, mid, 80.0, if a.dirty.len() > 0 { warn } else { soft })
     let b = h - 2.0
@@ -873,8 +844,7 @@ pub fn touch_bar(a: atrium.app.App, mut u: atrium.ui.Ui, y: f32, h: f32) {
         tools(mut u, x, y, h, u.w - b - 14.0 - x)
         return
     }
-    for r in [("tree", "Files", atrium.app.Msg.Left("tree")), ("finder", "Find a cell", atrium.app.Msg.Finder), ("cell-plus", "New cell", atrium.app.Msg.Do("new")), ("reflex", "Commands", atrium.app.Msg.Reflex)] { u.button(r.0, r.1, x, y + 2.0, b, false, r.2.clone()); x += b }
-    if atrium.app.pref(a, "ai") == "on" { let talk = atrium.app.tab_of(a) is .Some(t) && t.at is .Chat(_); u.button("cyborg", "Chat with cyborgs", x, y + 2.0, b, talk, .Do("chat")); x += b }
+    for r in [("finder", "Find a cell", atrium.app.Msg.Finder), ("cell-plus", "New cell", atrium.app.Msg.Do("new")), ("reflex", "Commands", atrium.app.Msg.Reflex)] { u.button(r.0, r.1, x, y + 2.0, b, false, r.2.clone()); x += b }
     let right = u.w - b - 6.0
     u.button("links", "Links in and out", right, y + 2.0, b, false, .Right("links"))
     if write {

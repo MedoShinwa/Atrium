@@ -114,6 +114,67 @@ pub fn Press.show(mut p: Press, i: u64, x: f32, y: f32, w: f32, h: f32) {
     p.cur.push("q ${n(w)} 0 0 ${n(h)} ${n(x)} ${n(p.h - y - h)} cm /P$i Do Q\n")
 }
 
+/// The same with round corners.
+pub fn Press.show_in(mut p: Press, i: u64, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    if r <= 0.0 { p.show(i, x, y, w, h); return }
+    p.mist_to(255)
+    p.cur.push("q ")
+    p.pillow(x, y, w, h, r)
+    p.cur.push("W n ${n(w)} 0 0 ${n(h)} ${n(x)} ${n(p.h - y - h)} cm /P$i Do Q\n")
+}
+
+/// A part of a ring from the angle `a` to `b`, counted from the top with the clock. `r0` is how far the
+/// hole in the middle goes; without one it is a slice.
+pub fn Press.sweep(mut p: Press, cx: f32, cy: f32, r0: f32, r1: f32, a: f32, b: f32, c: u32) {
+    if b <= a { return }
+    p.ink(c)
+    let parts = std.num.max(std.f32.ceil((b - a) / 0.7).to_u64(), 1)
+    let t = (b - a) / parts.to_f32()
+    let k = 4.0 / 3.0 * std.f32.tan(t / 4.0)
+    let (ty, half) = (p.h - cy, [(r1, 1.0f32), (r0, -1.0f32)])
+    for side in half {
+        let (r, way) = side
+        let from = if way > 0.0 { a } else { b }
+        if r <= 0.0 { p.cur.push("${n(cx)} ${n(ty)} l "); continue }
+        p.cur.push("${n(cx + r * std.f32.sin(from))} ${n(ty + r * std.f32.cos(from))} ${if way > 0.0 { "m" } else { "l" }} ")
+        for i in 0..parts {
+            let (u, v) = (from + way * t * i.to_f32(), from + way * t * (i + 1).to_f32())
+            let q = way * k * r
+            p.cur.push("${n(cx + r * std.f32.sin(u) + q * std.f32.cos(u))} ${n(ty + r * std.f32.cos(u) - q * std.f32.sin(u))} ${n(cx + r * std.f32.sin(v) - q * std.f32.cos(v))} ${n(ty + r * std.f32.cos(v) + q * std.f32.sin(v))} ${n(cx + r * std.f32.sin(v))} ${n(ty + r * std.f32.cos(v))} c ")
+        }
+    }
+    p.cur.push("h f\n")
+}
+
+/// A curve from the first point to the last, drawn towards the two between them.
+pub fn Press.bend(mut p: Press, v: [(f32, f32); 4], width: f32, c: u32) {
+    p.nib(c, width, 0.0)
+    p.cur.push("${n(v[0].0)} ${n(p.h - v[0].1)} m ${n(v[1].0)} ${n(p.h - v[1].1)} ${n(v[2].0)} ${n(p.h - v[2].1)} ${n(v[3].0)} ${n(p.h - v[3].1)} c S\n")
+}
+
+/// Fine dots all over the page, `step` apart.
+pub fn Press.dotted(mut p: Press, step: f32, c: u32) {
+    p.cur.push("q ${part(c, 16)} ${part(c, 8)} ${part(c, 0)} RG 1 w [1 ${n(step - 1.0)}] 0 d\n")
+    let y = step
+    while y < p.h { p.cur.push("${n(step - 0.5)} ${n(p.h - y)} m ${n(p.w)} ${n(p.h - y)} l S\n"); y += step }
+    p.cur.push("Q\n")
+}
+
+/// How much is drawn on this page so far.
+fn Press.here(p: Press) -> u64 { p.cur.len() }
+
+/// Lays a box under what was drawn since `at`: how tall it has to be is often known only afterwards.
+fn Press.tuck(mut p: Press, at: u64, x: f32, y: f32, w: f32, h: f32, r: f32, c: u32, edge: u32) {
+    let rest = p.cur[at..p.cur.len()].clone()
+    p.cur = p.cur[0..at].clone()
+    p.cur.push("q /A255 gs ${part(c, 16)} ${part(c, 8)} ${part(c, 0)} rg ")
+    p.pillow(x, y, w, h, r)
+    p.cur.push("f\n")
+    if edge != 0 { p.cur.push("${part(edge, 16)} ${part(edge, 8)} ${part(edge, 0)} RG 0.8 w [] 0 d "); p.pillow(x, y, w, h, r); p.cur.push("S\n") }
+    p.cur.push("Q\n")
+    p.cur.push(rest)
+}
+
 /// Something to click: an address on the web, or `#` with the key of a mark.
 pub fn Press.hop(mut p: Press, x: f32, y: f32, w: f32, h: f32, to: str) { let page = p.at(); p.hops.push(Hop { page, x, y, w, h, to: to.clone() }) }
 

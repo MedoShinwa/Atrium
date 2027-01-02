@@ -1,0 +1,81 @@
+/// Lays out a Markdown file as the AI's PDFs are laid out, to look at designs:
+/// sheet <file.md> <out.pdf> <title> [design] [colour] [sub] [contents] [letters] [across]
+/// Pictures are taken from the folder of the file, as bare JPEGs.
+namespace atrium.sheet
+
+const FILES: [(u8, str); 12] = [(0, "soft-r"), (1, "soft-b"), (2, "soft-x"), (3, "soft-i"), (4, "soft-z"), (5, "book-r"), (6, "book-b"), (7, "book-i"), (8, "book-z"), (9, "mono-r"), (10, "mono-b"), (11, "math")]
+
+fn guests(mut t: vein.Fonts) -> bool needs { std.sys.Fs } {
+    if t.need.len() == 0 { return false }
+    let map = std.text.from_utf8_lossy(std.sys.Fs.read("/tmp/fonts.map") catch { std.sys.IoError { .. } => Vec.new<u8>() })
+    for s in t.need.clone() {
+        let (n, k): (str, u64) = if s >= 20 && s.to_u64() < vein.FACES { (match (s - 20) / 4 { 0 => "arial", 1 => "times new roman", _ => "courier new" }, (s % 4).to_u64()) } else if s == 12 { ("dejavu sans", 0) } else { ("", 0) }
+        let got: Vec<u8> = []
+        for l in map.split("\n") { if l.starts_with("$n|$k|") && got.len() == 0 { got = std.sys.Fs.read(l["$n|$k|".len()..l.len()]) catch { std.sys.IoError { .. } => Vec.new<u8>() } } }
+        if got.len() > 0 { let _ = t.load(s, got) } else { t.missing(s) }
+    }
+    true
+}
+
+fn word(a: Vec<str>, i: u64) -> str { if i < a.len() { a[i].clone() } else { "" } }
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let a = std.os.args()
+    let t = vein.Fonts.new()
+    for x in FILES { let _ = t.load(x.0, std.sys.Fs.read("fonts/${x.1}.ttf")?) }
+    // sheet fuzz <first> <last> <file>...: documents shuffled from the lines of the files, in all designs.
+    if a[0] == "fuzz" {
+        let all: Vec<str> = []
+        for i in 3..a.len() { for l in std.sys.Fs.read_text(a[i])?.split("\n") { all.push(l.clone()) } }
+        let fences = ["flow", "chain", "cards", "stats", "compare", "timeline", "terms", "mindmap", "quiz", "chart", "column", "line", "pie", "donut", "bar", "callout", "tip", "math", "python", "text", ""]
+        let (from, to) = (std.num.parse_u64(a[1]) ?? 0, std.num.parse_u64(a[2]) ?? 0)
+        for seed in from..to {
+            let r = seed * 2654435761 + 12345
+            let doc: str = ""
+            let inside = false
+            let n = 5 + r % 160
+            for _ in 0..n {
+                r = (r % 2147483648 * 1103515245 + 12345) % 2147483648
+                let q = r / 1024
+                if q % 9 == 0 { doc.push("```${if inside { "" } else { fences[q / 9 % fences.len()] }}\n"); inside = !inside }
+                let l = all[q / 3 % all.len()].clone()
+                // Words that are far too long, lines cut in two, and lines far to the right.
+                if q % 23 == 1 { l = l.replace(" ", "") }
+                if q % 17 == 2 && l.len() > 4 { l = l[0..std.text.floor_char_boundary(l, l.len() / 2)].clone() }
+                if q % 11 == 3 { l = "${"         "[0..q % 9]}$l" }
+                if q % 41 == 4 { for _ in 0..3u8 { l = "$l $l" } }
+                doc.push("$l\n")
+            }
+            let t0 = std.perf.now_ns()
+            let small = seed % 7 == 0
+            let p = atrium.press.galley(mut t, atrium.press.Order { title: all[r % all.len()].clone(), text: doc, w: if small { 300.0 } else { 612.0 }, h: if small { 400.0 } else { 792.0 }, kind: (seed % 5).to_u8(), pictures: Map.new(), sub: if seed % 3 == 0 { all[r / 7 % all.len()].clone() } else { "" }, design: atrium.press.DESIGNS[seed % 11].clone(), tone: "", contents: seed % 4 == 0, across: seed % 6 == 0, cols: seed % 13 % 4 })
+            let ms = (std.perf.now_ns() - t0) / 1000000
+            if p.at() > 120 || ms > 1500 { std.sys.Stdio.write_out(std.bytes.of_str("seed $seed: ${p.at()} pages, $ms ms\n")) ?? () }
+            if seed % 50 == 0 { let _ = p.finish(t, "x", "20270102000000") }
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str("done\n")) ?? ()
+        return 0
+    }
+    let text = std.sys.Fs.read_text(a[0])?
+    let pictures: Map<str, atrium.press.Plate> = Map.new()
+    for n in atrium.press.wanted(text) {
+        let d = std.sys.Fs.read("${atrium.txt.dir(a[0])}/$n") catch { std.sys.IoError { .. } => continue }
+        // Only the size is needed: two bytes each in the frame of a JPEG.
+        let i: u64 = 2
+        while i + 9 < d.len() && !(d[i] == 0xFF && (d[i + 1] == 0xC0 || d[i + 1] == 0xC2)) { i += 2 + d[i + 2].to_u64() * 256 + d[i + 3].to_u64() }
+        if i + 9 < d.len() { pictures.insert(n.clone(), atrium.press.Plate { w: d[i + 7].to_u64() * 256 + d[i + 8].to_u64(), h: d[i + 5].to_u64() * 256 + d[i + 6].to_u64(), kind: d[i + 9], data: d }) }
+    }
+    let t0 = std.perf.now_ns()
+    let n: u64 = 0
+    loop {
+        let p = atrium.press.galley(mut t, atrium.press.Order { title: word(a, 2), text: text.clone(), w: 612.0, h: 792.0, kind: (std.num.parse_u64(word(a, 7)) ?? 0).to_u8(), pictures: pictures.clone(), sub: word(a, 5), design: word(a, 3), tone: word(a, 4), contents: word(a, 6) == "1", across: word(a, 8) == "1", when: "2 January 2027" })
+        let ripe = p.ripe(mut t)
+        n += 1
+        if (!ripe || t.need.len() > 0) && n < 10 { let _ = guests(mut t); continue }
+        let pages = p.at()
+        let d = p.finish(t, word(a, 2), "20270102000000")
+        std.sys.Fs.write(a[1], d)?
+        std.sys.Stdio.write_out(std.bytes.of_str("$pages pages, ${d.len()} bytes, $n rounds, ${(std.perf.now_ns() - t0) / 1000000} ms\n")) ?? ()
+        return 0
+    }
+}

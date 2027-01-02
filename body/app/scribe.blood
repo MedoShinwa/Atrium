@@ -4,12 +4,15 @@ namespace atrium.tools
 /// Where the pictures come from: free ones, with their makers' names.
 const COMMONS: str = "https://commons.wikimedia.org"
 
-const MARKUP: str = "The whole text of the document, in Markdown. Don't write a # title, it is added by itself; use ## for main sections, ### and #### below them, never bold text as a heading. **bold**, *italic*, `code`, ==marked==, - bullets, 1. numbers, - [ ] boxes, > quotes, --- for a rule, $$formula$$ and $$$$formula$$$$, | tables | with a |---|---| row, [label](https://…).\nBlocks: ```flow for numbered steps, one \"Title | description\" per line. ```chain for a straight sequence without branches, one short step per line. ```callout for a shaded box: the first line is its title, every other line a point. ```text for trees, ```python and so on for code. No arrows, numbers or Markdown inside flow and chain. For decisions with branches use a table such as | If | Then |.\nPictures stand on a line of their own as ![caption](name){width=60%}. The name is one that fetch_picture gave, a picture of the vault, or a page of a document: ![The chambers](Lecture 3.pdf#page=12).\nWrite any language; Arabic is set from right to left. Don't invent figures, doses, dates or sources."
+const MARKUP: str = "The whole text of the document, in Markdown. Don't write a # title, it is added by itself; use ## for main sections, ### and #### below them, never bold text as a heading. **bold**, *italic*, `code`, ==marked==, - bullets, 1. numbers, - [ ] boxes, > quotes, --- for a rule, $$formula$$ and $$$$formula$$$$, | tables | with a |---|---| row, [label](https://…).\nFences draw what words alone don't show. One thing per line, no arrows, no numbers:\n```flow steps in order: Title | description\n```chain a straight sequence: one short step\n```cards 2 to 6 things side by side: Name | a few words\n```stats numbers worth seeing large: 72 bpm | Resting heart rate\n```compare first line: A | B. Then: a point about A | the same about B\n```timeline When | What | more about it\n```terms Word | meaning\n```mindmap first line the topic, branches below it indented by 2 spaces each, 3 levels at most, a few words each\n```chart first line type: bar, column, line, pie or donut. Then Label | number. title: … and unit: … may come before\n```quiz 1. Question, then a) b) c) d) with * behind the right one, then Why: … The answers are printed at the end\n```key ```tip ```warning ```note ```example ```definition boxes: first line the title, then one point per line\n```text for trees, ```python and so on for code.\nFor decisions use a table such as | If | Then |. Mix the kinds: each main section gets the one or two that fit it, rarely the same kind twice in a row, with whole sentences between them.\nPictures stand on a line of their own as ![caption](name){width=60%}; two with width=45% after each other stand side by side. The name is one that fetch_picture gave, a picture of the vault, or a page of a document: ![The chambers](Lecture 3.pdf#page=12).\nWrite any language; Arabic is set from right to left. Don't invent figures, doses, dates or sources, also not for a chart."
+
+const LOOKS: str = "How it looks. lecture: a handout with numbered sections. magazine: an article to read. bold: colourful, with a large title. clean: calm, much white, headings in the margin. notebook: study notes on dotted paper. cards: each section on a card, for revision. report: with a cover, contents and numbers. paper: two columns, as in a journal. cheatsheet: everything on one or two dense pages, landscape. night: light on dark, for a screen. classic: plain. Choose what suits the document, and not the one you chose last, unless the person wants the same."
+const TONES: str = "Its colour: navy, teal, forest, crimson, plum, indigo, ocean, rust, gold, slate, rose, violet, olive, coffee, black, or #RRGGBB. Choose one that suits the subject, or leave it out."
 
 /// The tools of the scribe.
 fn scribes(mut v: Vec<atrium.mcp.Tool>) {
     v.push(t("make_pdf", "Make a PDF", "Write a PDF and save it in the vault, in one step. Give note to link it there as well: \"## [[name.pdf]]\" is put under the heading, which is made if it isn't there. To change a PDF you made, call it again with the whole new text and replace true. Afterwards tell the person where it is, with links like [[name.pdf]].",
-        "${s("title", "Title at the top of the first page.")},${s("content", MARKUP)},${s("name", "Name of the file, for example \"L1(Heart failure).pdf\". Leave out to use the title.")},${s("folder", "Folder to save it in, for example \"Medicine/Cardiology\". \"/\" is the top. Leave out to use the folder of the note, or \"PDFs\".")},${s("note", "Note (.md) to link it in.")},${s("heading", "Heading in that note, without #, for example \"L1\".")},${b("replace", "Take the place of a file with the same name. Default false.")}", "\"title\",\"content\"", true))
+        "${s("title", "Title at the top of the first page.")},${s("subtitle", "One line under the title: what it is about or for whom. Optional.")},${e("design", LOOKS, std.text.join(["\"$d\"" for d in atrium.press.DESIGNS], ","))},${s("color", TONES)},${s("content", MARKUP)},${b("contents", "List the sections after the title, for long documents. Default false.")},${s("name", "Name of the file, for example \"L1(Heart failure).pdf\". Leave out to use the title.")},${s("folder", "Folder to save it in, for example \"Medicine/Cardiology\". \"/\" is the top. Leave out to use the folder of the note, or \"PDFs\".")},${s("note", "Note (.md) to link it in.")},${s("heading", "Heading in that note, without #, for example \"L1\".")},${b("replace", "Take the place of a file with the same name. Default false.")}", "\"title\",\"content\"", true))
     v.push(t("find_pictures", "Look for pictures", "Look for free pictures (anatomy, diagrams, photos, maps) on Wikimedia Commons. Use a few plain English words. Pass the image_url of the one that fits to fetch_picture.",
         "${s("query", "What it should show, for example \"heart chambers diagram\".")},${i("count", "How many to list, 1 to 10. Default 6.")}", "\"query\"", true))
     v.push(t("fetch_picture", "Fetch a picture", "Fetch a picture from the web, so that make_pdf can use it. Look at it before you use it, and use it only if it shows what you need.",
@@ -306,8 +309,9 @@ fn placed(mut j: Job, name: str, move p: Option<atrium.press.Plate>) {
 fn write_pdf(mut d: atrium.disk.Disk, mut b: atrium.body.Body, mut j: Job) needs { std.sys.Fs, atrium.disk.Walk } {
     if j.names.len() > 0 { gather(d, mut b, mut j); return }
     let (w, h): (f32, f32) = if atrium.app.pref(b.app, "pdf_paper") == "a4" { (595.28, 841.89) } else { (612.0, 792.0) }
-    let kind: u8 = match atrium.app.pref(b.app, "pdf_letters") { "soft" => 1, "book" => 2, _ => 0 }
-    let p = atrium.press.galley(mut b.u.f, atrium.press.Order { title: j.q.clone(), text: j.text.clone(), w, h, kind, pictures: j.art.clone() })
+    let kind: u8 = match atrium.app.pref(b.app, "pdf_letters") { "arial" => 1, "soft" => 2, "book" => 3, _ => 0 }
+    let (design, tone) = look_of(b, j)
+    let p = atrium.press.galley(mut b.u.f, atrium.press.Order { title: j.q.clone(), text: j.text.clone(), w, h, kind, pictures: j.art.clone(), sub: first_of(j, ["subtitle", "sub"]).replace("\n", " ").trim().clone(), design: design.clone(), tone: tone.clone(), contents: yes(j, "contents", false), across: yes(j, "landscape", false), cols: number(j, "columns"), when: atrium.clock.format(atrium.app.clock(b.app), "D MMMM YYYY") })
     let ripe = p.ripe(mut b.u.f)
     if (!ripe || b.u.f.need.len() > 0 || b.u.f.hunger.len() > 0) && j.shown < 10 { j.shown += 1; b.u.f.deep = false; return }
     let n = p.at()
@@ -326,7 +330,27 @@ fn write_pdf(mut d: atrium.disk.Disk, mut b: atrium.body.Body, mut j: Job) needs
     }
     let lost_ = std.text.join(j.miss, ", ")
     put_away(mut d, mut b, mut j, name, "pdf", dir, "${atrium.txt.plural(n, "page", "pages")}, ")
+    if !j.bad {
+        // What it looks like is remembered, so that the next one looks different and this one doesn't
+        // change when it is made again.
+        b.ai.looks.retain { x => x.0 != j.q }
+        b.ai.looks.push((j.q.clone(), design.clone(), tone.clone()))
+        if b.ai.looks.len() > 30 { let _ = b.ai.looks.remove(0) catch { _ => ("", "", "") } }
+        if atrium.app.pref(b.app, "pdf_design").is_empty() { j.out.push(.Text("Its design is $design. For a PDF about something else choose another.")) }
+    }
     if !lost_.is_empty() && !j.bad { j.out.push(.Text("These pictures couldn't be found, so the PDF says so in their place: $lost_. Fetch pictures with fetch_picture, use the name it gives, and make the PDF again with replace true.")) }
+}
+
+/// The design of a PDF and its colour: what the person has set, what the model chose, what it had when
+/// it was made before, or one that the last one didn't have.
+fn look_of(b: atrium.body.Body, j: Job) -> (str, str) {
+    let set = atrium.app.pref(b.app, "pdf_design")
+    let (want, tone) = (atrium.press.known_design(first_of(j, ["design", "style", "theme", "template"])), first_of(j, ["color", "colour", "accent"]).trim().clone())
+    let old = b.ai.looks.find_index({ x => x.0 == j.q })
+    if old is .Some(i) { if want.is_empty() { want = b.ai.looks[i].1.clone() }; if tone.is_empty() && want == b.ai.looks[i].1 { tone = b.ai.looks[i].2.clone() } }
+    if !set.is_empty() { want = set }
+    if want.is_empty() { want = atrium.press.pick_design(j.q, if b.ai.looks.len() > 0 { b.ai.looks[b.ai.looks.len() - 1].1.clone() } else { "" }) }
+    (want, tone)
 }
 
 test "names and places of pictures" {

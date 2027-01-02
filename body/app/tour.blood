@@ -1,10 +1,11 @@
-/// The cards that greet someone new: what the app is, where the notes live, what things are called,
-/// how it looks, what the AI may do. Each has a picture that moves, and answers a touch.
+/// The cards that greet someone new. Few words: each asks one thing, has a picture that moves, and is
+/// thrown to the side like a card of paper.
 namespace atrium.view
 
 /// How many cards there are, and which is which.
-pub const CARDS: u64 = 7
-const HOME: u64 = 1
+pub const CARDS: u64 = 6
+pub const HOME_CARD: u64 = 1
+pub const AI_CARD: u64 = 4
 
 /// Raised when the cards have something new to say, so that they come once more after an update.
 pub const TOURED: str = "1"
@@ -91,7 +92,7 @@ priv fn burst(mut u: atrium.ui.Ui, a: atrium.app.App) {
 // ── The pictures ────────────────────────────────────────────────────────────────────────────
 
 /// Notes fly into the heart, and it beats for each.
-priv fn scene_heart(mut u: atrium.ui.Ui, x: f32, y: f32, z: f32, t: f32) {
+priv fn scene_heart(mut u: atrium.ui.Ui, x: f32, y: f32, z: f32, t: f32, beats: bool) {
     let (cx, cy) = (x, y)
     for i in 0..3u64 {
         let q = wrap_at(t / 2.4 + i.to_f32() / 3.0, 1.0)
@@ -110,7 +111,7 @@ priv fn scene_heart(mut u: atrium.ui.Ui, x: f32, y: f32, z: f32, t: f32) {
         let mark = u.s.flesh[i % 3]
         paper(mut u, px, py, 46.0 * z * k, 58.0 * z * k, std.f32.sin(a * 1.3) * 0.5, 1.0, mark)
     }
-    heart(mut u, cx - 52.0 * z, cy - 52.0 * z, 104.0 * z, beat * 1.3)
+    heart(mut u, cx - 52.0 * z, cy - 52.0 * z, 104.0 * z, if beats { beat * 1.3 } else { 0.0 })
 }
 
 /// Files hop into a folder.
@@ -219,55 +220,6 @@ priv fn scene_themes(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, z: 
     }
 }
 
-/// A drop falls, and where it lands the next theme spreads.
-priv fn scene_turn(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, h: f32, z: f32, t: f32) {
-    let hue = std.num.parse_f64(atrium.app.pref(a, "hue")) ?? 355.0
-    let each: f32 = 2.6
-    let k = std.f32.floor(t / each).to_u64()
-    let q = wrap_at(t, each) / each
-    let n = THEMES.len()
-    let order: [u64; 9] = [2, 0, 4, 1, 6, 3, 8, 5, 7]
-    let (from, to) = (atrium.skin.named(THEMES[order[k % n]].0, hue), atrium.skin.named(THEMES[order[(k + 1) % n]].0, hue))
-    let (cx, land) = (x + w / 2.0, y + h * 0.56)
-    u.l.round(x, y, w, h, 14.0, from.bg)
-    leafed(mut u, from, cx, y + h / 2.0, z)
-    let grow = part_of(q, 0.42, 0.98)
-    if grow > 0.0 {
-        let r = grow * grow * (w + h) * 0.62 + 4.0 * z
-        disc(mut u, cx, land, r + 20.0 * z * (1.0 - grow) + 5.0 * z, to.flesh[0])
-        disc(mut u, cx, land, r + 11.0 * z * (1.0 - grow) + 2.0 * z, to.flesh[1])
-        disc(mut u, cx, land, r, to.bg)
-        // The new page rises out of it.
-        if grow > 0.45 { leafed(mut u, to, cx, y + h / 2.0 + 14.0 * z * (1.0 - spring((grow - 0.45) / 0.55)), z) }
-        for i in 0..9u64 {
-            let d = i.to_f32() * 0.6981317 + 0.3
-            let s = part_of(q, 0.42, 0.70)
-            if s < 1.0 { disc(mut u, cx + std.f32.cos(d) * 92.0 * z * s, land - std.f32.sin(d) * std.f32.abs(std.f32.sin(d)) * 40.0 * z * s - 70.0 * z * s * (1.0 - s) * 2.0, (5.0 - 4.0 * s) * z, to.flesh[1]) }
-        }
-    }
-    let fall = part_of(q, 0.14, 0.42)
-    if fall < 1.0 {
-        // It hangs at the top, grows heavy, and lets go.
-        let hang = part_of(q, 0.0, 0.14)
-        let dy = y - 14.0 * z + 22.0 * z * hang + (land - y - 8.0 * z) * fall * fall
-        let from2 = u.l.mark()
-        let k2 = 0.9 * z * (0.35 + 0.65 * hang)
-        u.l.path.svg("M12 1.5C15.5 7 20 11 20 16A8 8 0 0 1 4 16C4 11 8.5 7 12 1.5Z", k2 * 1.5, cx - 18.0 * k2, dy - 20.0 * k2 * (1.0 + fall * 0.2))
-        u.l.shape(from2, to.flesh[1])
-    }
-}
-
-/// A page as it looks in a theme.
-priv fn leafed(mut u: atrium.ui.Ui, s: atrium.skin.Skin, cx: f32, cy: f32, z: f32) {
-    let (w, h) = (168.0 * z, 116.0 * z)
-    let (x, y) = (cx - w / 2.0, cy - h / 2.0)
-    u.l.round(x, y, w, h, 10.0 * z, s.side)
-    u.l.ring(x, y, w, h, 10.0 * z, 1.2, s.line)
-    u.l.round(x + 16.0 * z, y + 18.0 * z, 74.0 * z, 10.0 * z, 5.0 * z, s.ink)
-    for i in 0..4u64 { u.l.round(x + 16.0 * z, y + (42.0 + i.to_f32() * 15.0) * z, (match i { 0 => 132.0, 1 => 118.0, 2 => 128.0, _ => 66.0 }) * z, 5.6 * z, 2.8 * z, if i == 3 { s.art } else { vein.blend(s.line, s.soft, 0.5) }) }
-    u.l.cell(x + w - 24.0 * z, y + 23.0 * z, 8.0 * z, 0.5, s.art)
-}
-
 /// A question goes up, an answer comes back, and a page falls out of it.
 priv fn scene_ai(mut u: atrium.ui.Ui, x: f32, y: f32, z: f32, t0: f32, on: bool) {
     let t = if on { wrap_at(t0, 8.2) } else { 0.0 }
@@ -341,204 +293,199 @@ priv fn scene_done(mut u: atrium.ui.Ui, x: f32, y: f32, z: f32, t: f32) {
     let r = 58.0 * z * spring(part_of(t, 0.0, 0.7))
     disc(mut u, x, y, r + 7.0 * z + 3.0 * z * std.f32.sin(t * 2.6), vein.fade(u.s.art, 60))
     disc(mut u, x, y, r, u.s.art)
-    let go = soft_step(part_of(t, 0.45, 1.25))
-    if go > 0.0 {
-        let pts: [(f32, f32); 3] = [(-25.0, 2.0), (-8.0, 20.0), (27.0, -19.0)]
-        let (l0, l1): (f32, f32) = (24.76, 52.4)
-        let len = go * (l0 + l1)
-        let from = u.l.mark()
-        u.l.path.point(x + pts[0].0 * z, y + pts[0].1 * z)
-        let a = std.f32.min(len / l0, 1.0)
-        u.l.path.point(x + (pts[0].0 + (pts[1].0 - pts[0].0) * a) * z, y + (pts[0].1 + (pts[1].1 - pts[0].1) * a) * z)
-        if len > l0 { let b = (len - l0) / l1; u.l.path.point(x + (pts[1].0 + (pts[2].0 - pts[1].0) * b) * z, y + (pts[1].1 + (pts[2].1 - pts[1].1) * b) * z) }
-        u.l.path.end(false)
-        let c = u.s.on_art
-        u.l.stroke(from, 9.0 * z, 0.0, c)
-    }
+    let c = u.s.on_art
+    tick(mut u, x, y, z, soft_step(part_of(t, 0.45, 1.25)), 9.0, c)
+}
+
+/// A tick, drawn as far as `go` says.
+priv fn tick(mut u: atrium.ui.Ui, x: f32, y: f32, z: f32, go: f32, wide: f32, c: u32) {
+    if go <= 0.0 { return }
+    let pts: [(f32, f32); 3] = [(-25.0, 2.0), (-8.0, 20.0), (27.0, -19.0)]
+    let (l0, l1): (f32, f32) = (24.76, 52.4)
+    let len = go * (l0 + l1)
+    let from = u.l.mark()
+    u.l.path.point(x + pts[0].0 * z, y + pts[0].1 * z)
+    let a = std.f32.min(len / l0, 1.0)
+    u.l.path.point(x + (pts[0].0 + (pts[1].0 - pts[0].0) * a) * z, y + (pts[0].1 + (pts[1].1 - pts[0].1) * a) * z)
+    if len > l0 { let b = (len - l0) / l1; u.l.path.point(x + (pts[1].0 + (pts[2].0 - pts[1].0) * b) * z, y + (pts[1].1 + (pts[2].1 - pts[1].1) * b) * z) }
+    u.l.path.end(false)
+    u.l.stroke(from, wide * z, 0.0, c)
 }
 
 // ── The cards ───────────────────────────────────────────────────────────────────────────────
 
-/// A choice with a line about it. Answers its height.
-priv fn option(mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, on: bool, name: str, about: str, move m: atrium.app.Msg) -> f32 {
-    let (ink, soft, art) = (u.s.ink, u.s.soft, u.s.art)
-    let t = u.l_height(vein.SOFT, 12.5, about, w - 62.0)
-    let h = t + 40.0
-    let hot = u.tap(x, y, w, h, move m)
-    u.l.round(x, y, w, h, 11.0, if on { vein.blend(u.s.side, art, if u.s.dark { 0.16 } else { 0.09 }) } else { u.lit(false, hot) })
-    u.l.ring(x, y, w, h, 11.0, if on { 2.0 } else { 1.0 }, if on { art } else { u.s.line })
-    disc(mut u, x + 23.0, y + 21.0, 8.5, if on { art } else { u.s.line })
-    disc(mut u, x + 23.0, y + 21.0, if on { 3.5 } else { 7.0 }, if on { u.s.on_art } else { u.s.side })
-    let _ = u.word(vein.SOFT_BOLD, 14.5, name, x + 44.0, y + 21.0, w - 56.0, ink)
-    let _ = u.para(vein.SOFT, 12.5, about, x + 44.0, y + 32.0, w - 62.0, soft)
-    h
+/// Where the card on top lies: x, y, width, height, and the radius of its corners.
+pub fn card_box(u: atrium.ui.Ui) -> (f32, f32, f32, f32, f32) {
+    let bar = bar_h(u)
+    let room = u.h - bar
+    // On a phone it takes nearly all there is, but still lies on a pile.
+    if u.w < 720.0 { return (10.0, bar + 8.0, u.w - 20.0, room - 34.0, 22.0) }
+    let (w, h) = (std.f32.min(u.w - 60.0, 860.0), std.f32.min(room - 54.0, 540.0))
+    ((u.w - w) / 2.0, bar + (room - h) / 2.0 - 8.0, w, h, 24.0)
 }
 
-/// One of a few steps that follow each other. Answers its height.
-priv fn stair(mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, n: u64, t: str) -> f32 {
-    let (ink, art, on) = (u.s.ink, u.s.art, u.s.on_art)
-    disc(mut u, x + 11.0, y + 11.0, 11.0, art)
-    u.word_mid(vein.SOFT_BOLD, 12.0, "$n", x + 11.0, y + 11.0, on)
-    std.f32.max(u.para(vein.SOFT, 14.0, t, x + 34.0, y + 1.0, w - 34.0, ink), 22.0) + 9.0
-}
-
-/// Something with a small picture in front. Answers its height.
-priv fn point(mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, ic: str, t: str) -> f32 {
-    let (ink, art) = (u.s.ink, u.s.art)
-    u.icon(ic, x + 1.0, y + 1.0, 17.0, art)
-    std.f32.max(u.para(vein.SOFT, 13.5, t, x + 30.0, y, w - 30.0, ink), 18.0) + 8.0
-}
+/// How far to the side it has to go to be out of sight, whichever way it leans.
+pub fn card_out(u: atrium.ui.Ui) -> f32 { let q = card_box(u); (u.w + q.2) / 2.0 + q.3 * 0.16 + 50.0 }
 
 /// The card `n`, over whatever else there is.
 pub fn tour(a: atrium.app.App, mut u: atrium.ui.Ui, n: u64) {
     let bar = bar_h(u)
     let live = atrium.app.pref(a, "motion") != "still"
     // A picture that doesn't move shows its best moment.
-    let since = ((a.now - a.tour_t) / 1000.0).to_f32()
-    let still: f32 = match n { 1 => 0.5, 4 => 2.2, 5 => 7.0, 6 => 2.0, _ => 1.0 }
+    let since = std.f64.max((a.now - a.tour_t) / 1000.0, 0.0).to_f32()
+    let still: f32 = match n { 1 => 0.5, 4 => 7.0, 5 => 2.0, _ => 1.0 }
     let t = if live { since } else { still }
     if live { u.wake(15.0) }
     u.l.rect(0.0, bar, u.w, u.h - bar, vein.fade(0xFF000000, if u.s.dark { 150 } else { 90 }))
     u.l.rect(0.0, 0.0, u.w, bar, vein.fade(0xFF000000, if u.s.dark { 90 } else { 40 }))
     let _ = u.zone(0.0, bar, u.w, u.h - bar, .Block)
     hold_bar(mut u)
-    let room = u.h - bar
+    let (x, y, w, h, r) = card_box(u)
     let tall = u.w < 720.0
-    let (w, h) = if tall { (u.w, room) } else { (std.f32.min(u.w - 40.0, 940.0), std.f32.min(room - 28.0, 660.0)) }
-    let (x, y) = ((u.w - w) / 2.0, bar + (room - h) / 2.0)
-    if tall { u.l.rect(x, y, w, h, u.s.side) } else { sheet(mut u, x, y, w, h, 20.0) }
-    let (ink, soft, faint, art) = (u.s.ink, u.s.soft, u.s.faint, u.s.art)
+    let (ink, soft, art) = (u.s.ink, u.s.soft, u.s.art)
+    // The pile under it: as many edges as there are cards, and never more than two.
+    for k in 0..2u64 {
+        let d = 2 - k
+        if n + d >= CARDS { continue }
+        let (in_, dn) = (d.to_f32() * (if tall { 9.0 } else { 13.0 }), d.to_f32() * 8.0)
+        u.l.round(x + in_, y + dn, w - 2.0 * in_, h, r, vein.blend(u.s.side, if u.s.dark { 0xFF000000 } else { u.s.line }, d.to_f64() * 0.22))
+        u.l.ring(x + in_, y + dn, w - 2.0 * in_, h, r, 1.0, u.s.line)
+    }
+    u.l.round(x, y, w, h, r, u.s.side)
+    u.l.ring(x, y, w, h, r, 1.0, u.s.line)
+    let _ = u.zone(x, y, w, h, .Block)
     // The picture.
-    let (px, py, pw, ph) = if tall { (x + 12.0, y + 12.0, w - 24.0, vein.within32(room * 0.36, 130.0, 330.0)) } else { (x + 14.0, y + 14.0, (w - 28.0) * 0.44, h - 28.0) }
-    u.l.round(px, py, pw, ph, 14.0, vein.blend(u.s.bg, art, if u.s.dark { 0.10 } else { 0.06 }))
+    let (px, py, pw, ph) = if tall { (x + 10.0, y + 10.0, w - 20.0, vein.within32(h * 0.40, 120.0, 360.0)) } else { (x + 14.0, y + 14.0, (w - 28.0) * 0.46, h - 28.0) }
+    u.l.round(px, py, pw, ph, r - 8.0, vein.blend(u.s.bg, art, if u.s.dark { 0.10 } else { 0.06 }))
     let _ = u.tap(px, py, pw, ph, .TourPoke)
     u.l.clip_to(px, py, pw, ph)
     let z = std.f32.min(std.f32.min(pw / 350.0, ph / 290.0), 1.6)
     let (cx, cy) = (px + pw / 2.0, py + ph / 2.0)
     match n {
-        0 => scene_heart(mut u, cx, cy, z, t),
+        0 => scene_heart(mut u, cx, cy, z, t, atrium.app.beats(a) || atrium.app.pref(a, "toured").is_empty()),
         1 => scene_folder(mut u, cx, cy, z, t),
         2 => scene_names(mut u, cx, cy, z, t, u.plain, if live { ((a.now - std.f64.max(a.tour_set, a.tour_t - 5000.0)) / 1000.0).to_f32() } else { 9.0 }),
         3 => scene_themes(a, mut u, cx, cy, z, t),
-        4 => scene_turn(a, mut u, px, py, pw, ph, z, t),
-        5 => scene_ai(mut u, cx, cy, z, t, atrium.app.pref(a, "ai") == "on"),
+        // On a phone the question keeps clear of the word in the corner.
+        4 => scene_ai(mut u, cx, if tall { cy + 20.0 } else { cy }, if tall { z * 0.88 } else { z }, t, atrium.app.pref(a, "ai") == "on"),
         _ => scene_done(mut u, cx, cy, z, t),
     }
     if live { burst(mut u, a) }
     u.l.pop_clip()
+    let last = n + 1 == CARDS
+    let bh: f32 = if u.touch { 46.0 } else { 38.0 }
+    let foot = y + h - bh - (if tall { 14.0 } else { 20.0 })
     // The words beside it, or under it.
-    let (tx, ty, tw, th) = if tall { (x + 22.0, py + ph + 6.0, w - 44.0, y + h - 66.0 - (py + ph + 6.0)) } else { (px + pw + 28.0, y + 14.0, w - 28.0 - pw - 44.0, h - 28.0 - 56.0) }
-    // They slide in from where the next card lies.
-    let slide = if live { a.tour_dir * 46.0 * std.f32.exp(-since * 11.0) } else { 0.0 }
-    if std.f32.abs(slide) < 0.4 { slide = 0.0 }
+    let (tx, ty, tw) = if tall { (x + 20.0, py + ph + 4.0, w - 40.0) } else { (px + pw + 34.0, y + 14.0, w - 28.0 - pw - 66.0) }
+    let th = foot - 10.0 - ty
+    let title = match n { 0 => "Welcome to Atrium", 1 => "Where are your notes?", 2 => "Which names?", 3 => "Pick a look", 4 => if u.plain { "Add AI" } else { "Add a cyborg" }, _ => "Ready!" }
     let key = "tour$n"
     let at = u.open(key, tx - 8.0, ty, tw + 16.0, th)
-    let bx = tx + slide
-    let cy2 = ty + 12.0 - at
-    let title = match n {
-        0 => "Welcome to Atrium",
-        1 => if u.plain { "Choose your vault" } else { "Choose your corpus" },
-        2 => "What should things be called?",
-        3 => "Pick a look",
-        4 => "How should it change?",
-        5 => if u.plain { "Do you want AI?" } else { "Do you want cyborgs?" },
-        _ => "You're all set",
+    // Short pages stand in the middle of their place.
+    let si = u.scroll_of(key)
+    let was = u.scrolls[si].all
+    let lead = if was > 0.0 && was < th { (th - was) * (if tall { 0.30 } else { 0.42 }) } else { 0.0 }
+    let c0 = ty + 12.0 - at + lead
+    let c = c0
+    c += u.para(vein.SOFT_HEAVY, if tall { 25.0 } else { 29.0 }, title, tx, c, tw, ink) + (if tall { 10.0 } else { 16.0 })
+    c += match n {
+        0 => card_hello(mut u, tx, c, tw, t, live),
+        1 => card_home(a, mut u, tx, c, tw),
+        2 => card_names(a, mut u, tx, c, tw),
+        3 => looks(a, mut u, tx, c, tw, 3, if tall { 62.0 } else { 74.0 }),
+        4 => card_ai(a, mut u, tx, c, tw, t, live),
+        _ => card_last(a, mut u, tx, c, tw),
     }
-    cy2 += u.para(vein.SOFT_HEAVY, if tall { 24.0 } else { 27.0 }, title, bx, cy2, tw, ink) + 10.0
-    cy2 += match n {
-        0 => card_hello(a, mut u, bx, cy2, tw),
-        1 => card_home(a, mut u, bx, cy2, tw),
-        2 => card_names(a, mut u, bx, cy2, tw),
-        3 => card_looks(a, mut u, bx, cy2, tw),
-        4 => card_turns(a, mut u, bx, cy2, tw),
-        5 => card_ai(a, mut u, bx, cy2, tw),
-        _ => card_last(a, mut u, bx, cy2, tw),
-    }
-    let long = cy2 + at - ty + 14.0
+    let long = c - c0 + 24.0
     u.close(key, long)
-    // There is more below: the page fades out, and the button on the right goes there first.
+    if std.f32.abs(long - was) > 1.0 { u.again = true }
     let more = long - th - at > 12.0
-    if more {
-        let side = u.s.side
-        for i in 0..9u64 { u.l.rect(tx - 8.0, ty + th - 36.0 + i.to_f32() * 4.0, tw + 9.0, 4.0, vein.fade(side, 26 + i.to_u32() * 26)) }
-    }
-    // Where one is, and the way on.
-    let fy = y + h - (if tall { 56.0 } else { 58.0 })
-    let bh: f32 = if u.touch { 42.0 } else { 34.0 }
-    for i in 0..CARDS {
-        let q = tx + 8.0 + i.to_f32() * 17.0
-        let hot = u.tap(q - 8.5, fy, 17.0, bh, .Tour(i))
-        disc(mut u, q, fy + bh / 2.0, if i == n { 6.0 + (if live { 0.8 * std.f32.sin(t * 5.0) } else { 0.0 }) } else if hot { 5.0 } else { 3.6 }, if i == n { art } else if i < n { vein.blend(u.s.side, art, 0.55) } else { u.s.line })
-    }
-    let last = n + 1 == CARDS
-    let go = if more { "More" } else if last { "Start" } else if n == 0 { "Let's go" } else { "Next" }
-    // It is as wide for the one word as for the other, so a second press lands on it too.
-    let gw = std.f32.max(u.measure(vein.SOFT_BOLD, 13.5, if last { "Start" } else if n == 0 { "Let's go" } else { "Next" }) + 30.0, if long > th + 12.0 { u.measure(vein.SOFT_BOLD, 13.5, "More") + 52.0 } else { 0.0 })
-    let warm = u.tap(tx + tw - gw, fy, gw, bh, if more { .TourMore } else if last { .TourEnd } else { .Tour(n + 1) })
+    if more { let side = u.s.side; for i in 0..9u64 { u.l.rect(tx - 8.0, ty + th - 36.0 + i.to_f32() * 4.0, tw + 9.0, 4.0, vein.fade(side, 26 + i.to_u32() * 26)) } }
+    // The way back, where one is, and the way on.
+    let go = if more { "More" } else if last { "Start" } else { "Next" }
+    let gw = std.f32.max(u.measure(vein.SOFT_BOLD, 14.5, "Start") + 44.0, if long > th + 12.0 { u.measure(vein.SOFT_BOLD, 14.5, "More") + 62.0 } else { 0.0 })
+    let warm = u.tap(tx + tw - gw, foot, gw, bh, if more { .TourMore } else if last { .TourEnd } else { .Tour(n + 1) })
     let on_it = u.s.on_art
-    u.l.round(tx + tw - gw, fy, gw, bh, bh / 2.0, if warm { vein.blend(art, ink, 0.16) } else { art })
-    u.word_mid(vein.SOFT_BOLD, 13.5, go, tx + tw - gw / 2.0 - (if more { 9.0 } else { 0.0 }), fy + bh / 2.0, on_it)
-    if more { u.icon("down", tx + tw - gw / 2.0 + u.measure(vein.SOFT_BOLD, 13.5, go) / 2.0 - 5.0, fy + bh / 2.0 - 7.5 + (if live { 1.6 * std.f32.sin(t * 4.0) } else { 0.0 }), 15.0, on_it) }
-    if n > 0 { let bw = u.measure(vein.SOFT_BOLD, 13.5, "Back") + 30.0; let _ = u.words("Back", tx + tw - gw - bw - 8.0, fy, false, .Tour(n - 1)) } else {
-        let sw = u.measure(vein.SOFT, 13.5, "Skip") + 24.0
-        let hot = u.tap(tx + tw - gw - sw - 6.0, fy, sw, bh, .TourEnd)
-        let _ = u.word(vein.SOFT, 13.5, "Skip", tx + tw - gw - sw + 6.0, fy + bh / 2.0, sw, if hot { ink } else { faint })
+    u.l.round(tx + tw - gw, foot, gw, bh, bh / 2.0, if warm { vein.blend(art, ink, 0.16) } else { art })
+    u.word_mid(vein.SOFT_BOLD, 14.5, go, tx + tw - gw / 2.0 - (if more { 9.0 } else { 0.0 }), foot + bh / 2.0, on_it)
+    if more { u.icon("down", tx + tw - gw / 2.0 + u.measure(vein.SOFT_BOLD, 14.5, go) / 2.0 - 4.0, foot + bh / 2.0 - 7.5 + (if live { 1.6 * std.f32.sin(t * 4.0) } else { 0.0 }), 15.0, on_it) }
+    if n > 0 { u.button("back", "Back", tx - 8.0, foot, bh, false, .Tour(n - 1)) }
+    let dx = tx + (if n > 0 { bh + 8.0 } else { 6.0 })
+    for i in 0..CARDS {
+        let q = dx + i.to_f32() * 15.0
+        let hot = u.tap(q - 7.5, foot, 15.0, bh, .Tour(i))
+        disc(mut u, q, foot + bh / 2.0, if i == n { 5.5 } else if hot { 5.0 } else { 3.4 }, if i == n { art } else if i < n { vein.blend(u.s.side, art, 0.55) } else { u.s.line })
     }
-    let _ = soft
+    if !last {
+        let sw = u.measure(vein.SOFT_BOLD, 13.0, "Skip") + 24.0
+        let sh: f32 = if u.touch { 36.0 } else { 28.0 }
+        let (sx, sy) = (x + w - sw - 16.0, y + 16.0)
+        let hot = u.tap(sx, sy, sw, sh, .TourEnd)
+        u.l.round(sx, sy, sw, sh, sh / 2.0, if hot { u.s.lift } else if tall { vein.fade(u.s.side, 190) } else { 0 })
+        u.word_mid(vein.SOFT_BOLD, 13.0, "Skip", sx + sw / 2.0, sy + sh / 2.0, if hot { ink } else { soft })
+    }
 }
 
-priv fn card_hello(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32 {
-    let soft = u.s.soft
-    let cy = y
-    let p = u.plain
-    let known = a.stage is .Ready || a.recents.len() > 0
-    cy += u.para(vein.SOFT, 15.0, if known { "This version looks and moves differently, and some things have new names. A few cards show what you can set. Your files stay as they are." } else { "Notes, PDFs, slides and drawings in one place, on your own device. A few cards help you set it up. Nothing here is final: all of it is in the settings too." }, x, cy, w, soft) + 20.0
-    for q in [("file", if p { "Write in Markdown, with links between your notes" } else { "Write in Markdown, with links between your cells" }), ("print", "Read and highlight PDFs, present PowerPoint files"), ("map", "See how everything is connected"), ("cyborg", if p { "Ask an AI about your own notes, if you want one" } else { "Ask a cyborg about your own cells, if you want one" })] { cy += point(mut u, x, cy, w, q.0, q.1) }
-    cy - y
+/// A large choice: a picture and one or two words. Answers its height.
+priv fn tile(mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, h: f32, ic: str, name: str, about: str, on: bool, main: bool, move m: atrium.app.Msg) {
+    let hot = u.tap(x, y, w, h, move m)
+    let art = u.s.art
+    let (ink, soft, face) = if main { (u.s.on_art, u.s.on_art, if hot { vein.blend(art, u.s.ink, 0.16) } else { art }) } else { (u.s.ink, u.s.soft, if on { vein.blend(u.s.side, art, if u.s.dark { 0.18 } else { 0.10 }) } else if hot { u.s.lift } else { u.s.bg }) }
+    u.l.round(x, y, w, h, 14.0, face)
+    if !main { u.l.ring(x, y, w, h, 14.0, if on { 2.0 } else { 1.0 }, if on { art } else { u.s.line }) }
+    u.icon(ic, x + 18.0, y + h / 2.0 - 12.0, 24.0, if main { ink } else { art })
+    let _ = u.word(vein.SOFT_BOLD, 16.0, name, x + 56.0, y + h / 2.0 - (if about.is_empty() { 0.0 } else { 9.0 }), w - 66.0, ink)
+    if !about.is_empty() { let _ = u.word(vein.SOFT, 13.0, about, x + 56.0, y + h / 2.0 + 11.0, w - 66.0, soft) }
+    if on && !main { disc(mut u, x + w - 24.0, y + h / 2.0, 10.0, art); let c = u.s.on_art; u.icon("check", x + w - 30.5, y + h / 2.0 - 6.5, 13.0, c) }
+}
+
+priv fn card_hello(mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, t: f32, live: bool) -> f32 {
+    let (ink, soft, art) = (u.s.ink, u.s.soft, u.s.art)
+    let cw = (w - 20.0) / 3.0
+    let k: u64 = 0
+    for q in [("cell", "Notes"), ("film", "PDFs"), ("cyborg", "AI")] {
+        let bx = x + k.to_f32() * (cw + 10.0)
+        u.l.round(bx, y, cw, 84.0, 14.0, u.s.bg)
+        u.icon(q.0, bx + cw / 2.0 - 14.0, y + 16.0, 28.0, art)
+        u.word_mid(vein.SOFT_BOLD, 14.0, q.1, bx + cw / 2.0, y + 63.0, ink)
+        k += 1
+    }
+    // An arrow that runs to the left says what a finger can do here.
+    let run = if live { wrap_at(t / 1.7, 1.0) } else { 0.5 }
+    for i in 0..3u64 { let q = vein.within32(1.0 - std.f32.abs(run * 4.0 - i.to_f32() - 0.5), 0.15, 1.0); u.icon("chev-left", x + 24.0 - i.to_f32() * 10.0, y + 107.0, 17.0, vein.fade(art, (q * 255.0).to_u32())) }
+    let _ = u.word(vein.SOFT, 15.0, "Swipe", x + 50.0, y + 116.0, w - 50.0, soft)
+    134.0
 }
 
 priv fn card_home(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32 {
     let (ink, soft, good) = (u.s.ink, u.s.soft, u.s.good)
     let cy = y
-    let what = if u.plain { "vault" } else { "corpus" }
-    let note = if u.plain { "note" } else { "cell" }
-    cy += u.para(vein.SOFT, 14.5, "A $what is an ordinary folder on this device. Every $note in it is a Markdown file that stays yours. Nothing is converted and nothing is uploaded.", x, cy, w, soft) + 16.0
     if !a.root.is_empty() {
-        disc(mut u, x + 9.0, cy + 10.0, 9.0, good)
+        disc(mut u, x + 10.0, cy + 10.0, 10.0, good)
         let c = u.s.side
-        u.icon("check", x + 3.0, cy + 4.0, 12.0, c)
-        cy += std.f32.max(u.para(vein.SOFT_BOLD, 14.0, "Open now: ${a.name}", x + 28.0, cy + 1.0, w - 28.0, ink), 20.0) + 14.0
+        u.icon("check", x + 3.5, cy + 3.5, 13.0, c)
+        let _ = u.word(vein.SOFT_BOLD, 15.0, a.name, x + 30.0, cy + 10.5, w - 34.0, ink)
+        cy += 36.0
     }
-    cy += stair(mut u, x, cy, w, 1, "Press Choose a folder.")
-    cy += stair(mut u, x, cy, w, 2, "Go to the folder with your notes and choose the folder itself, not a file in it. A vault from Obsidian works as it is.")
-    cy += stair(mut u, x, cy, w, 3, "Atrium opens it, and opens it again the next time.") + 6.0
-    let bx = x
-    for b in [("Choose a folder", true, "open"), ("Start an empty one", false, "new"), ("Look around in a sample", false, "sample")] {
-        let bw = u.measure(vein.SOFT_BOLD, 13.5, b.0) + 30.0
-        if bx + bw > x + w + 2.0 && bx > x { bx = x; cy += if u.touch { 50.0 } else { 42.0 } }
-        bx += u.words(b.0, bx, cy, b.1, .Pick(b.2.clone())) + 8.0
+    tile(mut u, x, cy, w, 66.0, "folder", "Choose a folder", "Obsidian vaults work too", false, a.root.is_empty(), .Pick("open"))
+    cy += 76.0
+    let half = (w - 10.0) / 2.0
+    for q in [(0u64, "Start empty", "new"), (1, "Try a sample", "sample")] {
+        let bx = x + q.0.to_f32() * (half + 10.0)
+        let hot = u.tap(bx, cy, half, 48.0, .Pick(q.2.clone()))
+        u.l.round(bx, cy, half, 48.0, 14.0, if hot { u.s.lift } else { u.s.bg })
+        u.l.ring(bx, cy, half, 48.0, 14.0, 1.0, u.s.line)
+        u.word_mid(vein.SOFT_BOLD, 14.0, q.1, bx + half / 2.0, cy + 24.0, ink)
     }
-    cy += if u.touch { 52.0 } else { 44.0 }
-    cy - y
+    let _ = soft
+    cy + 48.0 - y
 }
 
 priv fn card_names(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32 {
-    let soft = u.s.soft
-    let cy = y
     let plain = atrium.app.is_plain(a)
-    cy += u.para(vein.SOFT, 14.5, "Atrium can speak plainly, or use the language of the body everywhere. Only the words change.", x, cy, w, soft) + 16.0
-    cy += option(mut u, x, cy, w, plain, "Everyday names", "Notes, folders, bookmarks, Settings. The same words as in Obsidian.", .Set { key: "names", val: "plain" }) + 10.0
-    cy += option(mut u, x, cy, w, !plain, "Names of the body", "Notes are cells, folders are vessels, the vault is a corpus and the settings are Vitals.", .Set { key: "names", val: "blood" }) + 10.0
-    cy - y
-}
-
-priv fn card_looks(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32 {
-    let soft = u.s.soft
-    let cy = y
-    cy += u.para(vein.SOFT, 14.5, "Press one and the whole window changes.", x, cy, w, soft) + 14.0
-    cy += looks(a, mut u, x, cy, w, if w > 400.0 { 3 } else { 2 }, 72.0)
-    if atrium.app.pref(a, "theme") == "hemoglobin" { cy += slider(a, mut u, x, cy, w, "hue", "Your own colour", "", 0.0, 359.0, 1.0, "") }
-    cy - y
+    tile(mut u, x, y, w, 72.0, "file", "Everyday", "Note, folder, settings", plain, false, .Set { key: "names", val: "plain" })
+    tile(mut u, x, y + 84.0, w, 72.0, "pulse", "Body", "Cell, vessel, vitals", !plain, false, .Set { key: "names", val: "blood" })
+    156.0
 }
 
 /// Every theme as a small sample. Answers the height.
@@ -559,7 +506,7 @@ fn looks(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, cols: u
         let by = ty + h - 20.0
         u.l.cell(tx + 21.0, by, 9.0, 0.0, k.art)
         u.l.cell(tx + 43.0, by, 9.0, 0.4, k.ven)
-        u.l.round(tx + 61.0, by - 3.0, cw * 0.32, 6.0, 3.0, k.line)
+        u.l.round(tx + 61.0, by - 3.0, std.f32.min(cw * 0.32, cw - 73.0), 6.0, 3.0, k.line)
     }
     ((THEMES.len() + cols - 1) / cols).to_f32() * (h + 10.0) + 2.0
 }
@@ -591,79 +538,124 @@ fn turns(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32 
     cy - y
 }
 
-priv fn card_turns(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32 {
-    let soft = u.s.soft
-    let cy = y
-    cy += u.para(vein.SOFT, 14.5, "What you see when the theme changes. Press one to watch it.", x, cy, w, soft) + 14.0
-    cy += turns(a, mut u, x, cy, w) + 10.0
-    cy += choice(a, mut u, x, cy, w, "motion", "Movement everywhere else", "The drifting cells, the heartbeat and these pictures.", [("full", "Full"), ("calm", "Calm"), ("still", "Still")])
-    cy - y
+priv fn star(mut u: atrium.ui.Ui, x: f32, y: f32, k: f32, a: u32) { let m = u.l.mark(); u.l.path.svg(SPARK, k, x - 43.6 * k, y - 27.3 * k); u.l.shape(m, vein.fade(0xFFFFFFFF, a)) }
+
+/// The button that leads to a free key. It is the one thing on its card that shines. Answers its height.
+pub fn gem(mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, t: f32, live: bool) -> f32 {
+    let h: f32 = 74.0
+    let hot = u.tap(x, y, w, h, .Ai { cmd: "web", arg: "https://aistudio.google.com/api-keys" })
+    let (c0, c1, c2): (u32, u32, u32) = (0xFF3B6BFF, 0xFF8A4DFF, 0xFFE8467C)
+    // It glows a little beyond its edge, and breathes.
+    let breath = if live { 0.5 + 0.5 * std.f32.sin(t * 2.6) } else { 0.5 }
+    for i in 0..4u64 { let g = (i.to_f32() + 1.0) * (2.0 + 1.4 * breath); u.l.round(x - g, y - g, w + 2.0 * g, h + 2.0 * g, 18.0 + g, vein.fade(c1, 26 - i.to_u32() * 5)) }
+    let n: u64 = 40
+    for i in 0..n {
+        let q = i.to_f64() / (n - 1).to_f64()
+        let c = if q < 0.5 { vein.blend(c0, c1, q * 2.0) } else { vein.blend(c1, c2, q * 2.0 - 1.0) }
+        u.l.clip_to(x + w * i.to_f32() / n.to_f32(), y, w / n.to_f32() + 0.6, h)
+        u.l.round(x, y, w, h, 18.0, if hot { vein.blend(c, 0xFFFFFFFF, 0.12) } else { c })
+        u.l.pop_clip()
+    }
+    // Light runs over it now and then.
+    let run = if live { wrap_at(t, 3.2) / 1.0 } else { 9.0 }
+    if run < 1.0 {
+        let sx = x + 10.0 + (w - 60.0) * soft_step(run)
+        u.l.clip_to(x + 14.0, y, w - 28.0, h)
+        for k in 0..3u64 { let d = k.to_f32() * 7.0; let m = u.l.mark(); for p in [(sx + 26.0 + d, y), (sx + 46.0 - d, y), (sx + 20.0 - d, y + h), (sx + d, y + h)] { u.l.path.point(p.0, p.1) }; u.l.path.end(true); u.l.shape(m, 0x22FFFFFF) }
+        u.l.pop_clip()
+    }
+    star(mut u, x + 37.0, y + h / 2.0, 2.0 + 0.16 * breath, 255)
+    star(mut u, x + 56.0, y + 20.0, 0.72 * (if live { 0.6 + 0.4 * std.f32.sin(t * 4.0 + 1.0) } else { 1.0 }), 230)
+    star(mut u, x + 19.0, y + h - 17.0, 0.58 * (if live { 0.6 + 0.4 * std.f32.sin(t * 3.4 + 3.0) } else { 1.0 }), 210)
+    let _ = u.word(vein.SOFT_HEAVY, 18.0, "Get your free key", x + 74.0, y + h / 2.0 - 10.0, w - 116.0, 0xFFFFFFFF)
+    let _ = u.word(vein.SOFT, 12.5, "Google AI Studio", x + 74.0, y + h / 2.0 + 13.0, w - 116.0, 0xE6FFFFFF)
+    u.icon("out", x + w - 38.0, y + h / 2.0 - 10.0, 20.0, 0xFFFFFFFF)
+    h
 }
 
-priv fn card_ai(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32 {
-    let (ink, soft) = (u.s.ink, u.s.soft)
+priv fn card_ai(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32, t: f32, live: bool) -> f32 {
+    let (ink, soft, faint) = (u.s.ink, u.s.soft, u.s.faint)
     let cy = y
-    let on = atrium.app.pref(a, "ai") == "on"
-    let p = u.plain
-    cy += option(mut u, x, cy, w, on, "Yes", if p { "It answers from your own notes and PDFs. Nothing is sent until you add a key or a server and ask something." } else { "They answer from your own cells and PDFs. Nothing is sent until you add a key or a server and ask something." }, .Set { key: "ai", val: "on" }) + 8.0
-    cy += option(mut u, x, cy, w, !on, "No", if p { "Its button, its chats and its server are gone from the app. You can switch it on later in the settings." } else { "Their button, their talks and their server are gone from the app. You can switch them on later in Vitals." }, .Set { key: "ai", val: "off" }) + 18.0
-    if !on { return cy - y }
-    let _ = u.word(vein.SOFT_BOLD, 15.0, if p { "What it can do" } else { "What they can do" }, x, cy + 8.0, w, ink)
-    cy += 26.0
-    for q in [("search", if p { "Search and read your notes, PDFs and slides, and link what it found" } else { "Search and read your cells, PDFs and slides, and link what they found" }), ("print", if p { "Make PDFs with tables and pictures, and save them in your vault" } else { "Make PDFs with tables and pictures, and save them in your corpus" }), ("pen", if p { "Write new notes and change old ones. It can't delete, and older versions are kept" } else { "Write new cells and change old ones. They can't delete, and older versions are kept" }), ("autopsy", if p { "Look things up on the web with Autopsy, once you switch it on in the settings under Plugins" } else { "Look things up on the web with Autopsy, once you switch it on in the vitals under Prosthetics" }), ("ear", "Listen to a question you speak, if the model can hear"), ("server", "Run on your own computer with llama.cpp, or let other programs use it too")] { cy += point(mut u, x, cy, w, q.0, q.1) }
-    cy += 10.0
-    let keyed = a.cyb.keyed.contains("gemini")
-    let _ = u.word(vein.SOFT_BOLD, 15.0, if keyed { "Your Google key" } else { "A free key from Google" }, x, cy + 8.0, w, ink)
-    cy += 28.0
-    if keyed {
-        let good = u.s.good
-        u.icon("check", x, cy + 3.0, 16.0, good)
-        let _ = u.word(vein.SOFT, 14.0, "A key is set. You can start asking.", x + 26.0, cy + 11.0, w - 110.0, ink)
-        let _ = u.small("Forget it", x + w, cy, .Ai { cmd: "unkey", arg: "gemini" })
-        return cy + 44.0 - y
+    if atrium.app.pref(a, "ai") != "on" {
+        tile(mut u, x, cy, w, 64.0, "cyborg", "Switch it on", "", false, true, .Set { key: "ai", val: "on" })
+        return 64.0
     }
-    cy += stair(mut u, x, cy, w, 1, "Open Google AI Studio and sign in with your Google account.")
-    let _ = u.words("Open aistudio.google.com", x + 34.0, cy, false, .Ai { cmd: "web", arg: "https://aistudio.google.com/u/0/api-keys" })
-    cy += if u.touch { 54.0 } else { 46.0 }
-    cy += stair(mut u, x, cy, w, 2, "Press Create API key, give it any name, and copy the key it shows.")
-    cy += stair(mut u, x, cy, w, 3, "Paste it here:")
-    let fh: f32 = if u.touch { 42.0 } else { 34.0 }
-    let pw = u.measure(vein.SOFT_BOLD, 13.5, "Paste") + 30.0
-    let fw = w - 34.0 - pw - 8.0
-    let s = atrium.ui.slot("tour:key", "", "AIza… or AQ.…")
+    if a.cyb.keyed.contains("gemini") {
+        let good = u.s.good
+        disc(mut u, x + 16.0, cy + 17.0, 16.0, good)
+        let c = u.s.side
+        u.icon("check", x + 6.0, cy + 7.0, 20.0, c)
+        let _ = u.word(vein.SOFT_BOLD, 17.0, "Key saved", x + 46.0, cy + 17.0, w - 140.0, ink)
+        let _ = u.small("Remove", x + w, cy + (if u.touch { 0.0 } else { 5.0 }), .Ai { cmd: "unkey", arg: "gemini" })
+        return 44.0
+    }
+    cy += gem(mut u, x, cy, w, t, live) + 20.0
+    let fh: f32 = if u.touch { 48.0 } else { 42.0 }
+    let pw = u.measure(vein.SOFT_BOLD, 14.0, "Paste") + 34.0
+    let fw = w - pw - 8.0
+    let s = atrium.ui.slot("tour:key", "", "Paste it here")
     let held = u.input is .Some(i) && i.key == s.key
     s.blur = .Ai { cmd: "google", arg: "gemini" }
     s.enter = s.blur.clone()
-    u.l.round(x + 34.0, cy, fw, fh, 9.0, u.s.bg)
-    u.l.ring(x + 34.0, cy, fw, fh, 9.0, if held { 2.0 } else { 1.0 }, if held { u.s.art } else { u.s.line })
-    u.field(move s, x + 46.0, cy + 1.0, fw - 24.0, fh - 2.0)
-    let _ = u.words("Paste", x + 34.0 + fw + 8.0, cy, true, .Ai { cmd: "paste-key", arg: "tour:key" })
-    cy += fh + 10.0
-    cy += u.para(vein.SOFT, 12.5, "The key is kept encrypted on this device. On the free plan Google may use what you send to improve its products, so leave out anything private, or use Claude or your own server: both are in the settings under ${if u.plain { "AI" } else { "Cyborgs" }}.", x + 34.0, cy, w - 34.0, soft) + 8.0
-    cy - y
+    s.size = 14.5
+    u.l.round(x, cy, fw, fh, 12.0, u.s.bg)
+    u.l.ring(x, cy, fw, fh, 12.0, if held { 2.0 } else { 1.0 }, if held { u.s.art } else { u.s.line })
+    u.field(move s, x + 14.0, cy + 1.0, fw - 28.0, fh - 2.0)
+    let hot = u.tap(x + fw + 8.0, cy, pw, fh, .Ai { cmd: "paste-key", arg: "tour:key" })
+    u.l.round(x + fw + 8.0, cy, pw, fh, 12.0, if hot { vein.blend(u.s.art, ink, 0.16) } else { u.s.art })
+    let on = u.s.on_art
+    u.word_mid(vein.SOFT_BOLD, 14.0, "Paste", x + fw + 8.0 + pw / 2.0, cy + fh / 2.0, on)
+    cy += fh + 12.0
+    // The one thing about it that someone should know before, not after.
+    cy += u.para(vein.SOFT, 12.0, "Free, but Google may learn from what you send.", x, cy, w, faint) + 10.0
+    let nw = u.measure(vein.SOFT_BOLD, 13.5, "No AI") + 28.0
+    let nh: f32 = if u.touch { 42.0 } else { 32.0 }
+    let no = u.tap(x - 14.0, cy, nw, nh, .Do("tour-no-ai"))
+    u.l.round(x - 14.0, cy, nw, nh, nh / 2.0, u.lit(false, no))
+    u.word_mid(vein.SOFT_BOLD, 13.5, "No AI", x - 14.0 + nw / 2.0, cy + nh / 2.0, if no { ink } else { soft })
+    cy + nh - y
 }
 
 priv fn card_last(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32 {
-    let (ink, soft) = (u.s.ink, u.s.soft)
+    let (ink, soft, art) = (u.s.ink, u.s.soft, u.s.art)
     let cy = y
-    let p = u.plain
-    if a.root.is_empty() { cy += u.para(vein.SOFT, 14.5, if p { "The next screen asks for your vault. After that, these help:" } else { "The next screen asks for your corpus. After that, these help:" }, x, cy, w, soft) + 16.0 } else { cy += u.para(vein.SOFT, 14.5, "A few things worth knowing:", x, cy, w, soft) + 16.0 }
-    if u.touch {
-        for q in [("menu", if a.narrow { "The bar at the bottom has your files, search and more" } else { "The strip at the left has your files, search and settings" }), ("more", "Hold something to see what you can do with it"), ("plus", "Spread two fingers to make the text larger"), ("link", if p { "Type [[ to link one note to another" } else { "Type [[ to link one cell to another" })] { cy += point(mut u, x, cy, w, q.0, q.1) }
-    } else {
-        for q in [("finder", if p { "Find a note" } else { "Find a cell" }), ("reflex", if p { "Every command" } else { "Every reflex" }), ("find", "Search in the page"), ("new", if p { "New note" } else { "New cell" })] {
-            let k = atrium.app.key_label(atrium.app.key_of_id(a, q.0))
-            if k.is_empty() { continue }
-            let kw = u.measure(vein.SOFT_BOLD, 12.5, k) + 20.0
-            u.l.round(x, cy, kw, 26.0, 7.0, u.s.lift)
-            u.l.ring(x, cy, kw, 26.0, 7.0, 1.0, u.s.line)
-            let _ = u.word(vein.SOFT_BOLD, 12.5, k, x + 10.0, cy + 13.0, kw, ink)
-            let _ = u.word(vein.SOFT, 14.0, q.1, x + std.f32.max(kw + 14.0, 104.0), cy + 13.0, w - kw - 14.0, ink)
-            cy += 34.0
-        }
-        cy += point(mut u, x, cy + 4.0, w, "link", if p { "Type [[ to link one note to another" } else { "Type [[ to link one cell to another" }) + 4.0
+    for q in [("finder", "Find", "finder"), ("cell-plus", "New", "new"), ("cyborg", "Ask AI", "chat")] {
+        if q.2 == "chat" && atrium.app.pref(a, "ai") != "on" { continue }
+        u.l.round(x, cy, w, 48.0, 13.0, u.s.bg)
+        u.icon(q.0, x + 16.0, cy + 13.0, 22.0, art)
+        let _ = u.word(vein.SOFT_BOLD, 15.0, q.1, x + 52.0, cy + 24.0, w - 150.0, ink)
+        if !u.touch { let _ = u.word_end(vein.SOFT, 13.0, atrium.app.key_label(atrium.app.key_of_id(a, q.2)), x + w - 16.0, cy + 24.0, soft) }
+        cy += 56.0
     }
-    cy += 8.0
-    cy += u.para(vein.SOFT, 13.0, if p { "You find these cards again in Settings, under About." } else { "You find these cards again in Vitals, under About." }, x, cy, w, soft) + 6.0
     cy - y
+}
+
+// ── Done ────────────────────────────────────────────────────────────────────────────────────
+
+/// For how long the large tick stands there.
+pub const HAIL: f64 = 1250.0
+
+/// A large round tick in the middle of the window: something one waited for has worked.
+pub fn hail(a: atrium.app.App, mut u: atrium.ui.Ui) {
+    if a.hail.1.is_empty() { return }
+    let live = atrium.app.pref(a, "motion") != "still"
+    let t = ((a.now - a.hail.0) / 1000.0).to_f32()
+    let all = (HAIL / 1000.0).to_f32()
+    if t < 0.0 || t > all + 0.2 { return }
+    let gone = if live { 1.0 - part_of(t, all - 0.18, all) } else { 1.0 }
+    if gone <= 0.0 { return }
+    if live { u.wake(1.0) }
+    let (cx, cy) = (u.w / 2.0, bar_h(u) + (u.h - bar_h(u)) / 2.0 - 14.0)
+    let good: u32 = 0xFF2FB566
+    u.l.rect(0.0, 0.0, u.w, u.h, vein.fade(0xFF000000, (gone * (if live { part_of(t, 0.0, 0.12) } else { 1.0 }) * 110.0).to_u32()))
+    let grow = (if live { spring(part_of(t, 0.0, 0.55)) } else { 1.0 }) * (0.85 + 0.15 * gone)
+    let r = 74.0 * grow
+    let a8 = (gone * 255.0).to_u32()
+    // A ring runs outward as it lands.
+    if live { let q = part_of(t, 0.10, 0.75); if q > 0.0 && q < 1.0 { let w = 74.0 + 70.0 * soft_step(q); u.l.ring(cx - w, cy - w, 2.0 * w, 2.0 * w, w, 5.0 * (1.0 - q) + 0.5, vein.fade(good, ((1.0 - q) * 220.0).to_u32())) } }
+    disc(mut u, cx, cy + 4.0, r + 5.0, vein.fade(0xFF000000, a8 / 5))
+    disc(mut u, cx, cy, r, vein.fade(good, a8))
+    u.l.ring(cx - r + 5.0, cy - r + 5.0, 2.0 * r - 10.0, 2.0 * r - 10.0, r - 5.0, 2.5, vein.fade(0xFFFFFFFF, a8 / 3))
+    tick(mut u, cx, cy, grow * 1.28, if live { soft_step(part_of(t, 0.20, 0.52)) } else { 1.0 }, 9.0, vein.fade(0xFFFFFFFF, a8))
+    u.word_mid(vein.SOFT_HEAVY, 21.0, a.hail.1, cx, cy + 108.0, vein.fade(0xFFFFFFFF, a8))
 }

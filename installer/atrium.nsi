@@ -7,6 +7,8 @@ SetCompressor /SOLID lzma
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
 !insertmacro GetParent
+!insertmacro GetParameters
+!insertmacro GetOptions
 
 Name "Atrium"
 OutFile "${OUT}"
@@ -63,6 +65,20 @@ Function ${un}CloseApp
     StrCpy $1 0
     Goto again
   done:
+  ; Its window is gone, but the program may still be saving.
+  StrCpy $1 0
+  held:
+    ${If} ${FileExists} "$INSTDIR\Atrium.exe"
+    ${AndIf} $1 < 80
+      ClearErrors
+      FileOpen $2 "$INSTDIR\Atrium.exe" a
+      ${If} ${Errors}
+        Sleep 150
+        IntOp $1 $1 + 1
+        Goto held
+      ${EndIf}
+      FileClose $2
+    ${EndIf}
   ; The search engine beside it ends together with Atrium, but takes a moment for it.
   StrCpy $1 0
   gone:
@@ -97,6 +113,16 @@ Function .onInit
         StrCpy $INSTDIR "$3\Atrium"
       ${EndIf}
     ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+; When Atrium updates itself, this runs without a window and opens the new version at the end.
+Function .onInstSuccess
+  ${GetParameters} $1
+  ClearErrors
+  ${GetOptions} $1 "/reopen" $2
+  ${IfNot} ${Errors}
+    Exec '"$INSTDIR\Atrium.exe" --updated'
   ${EndIf}
 FunctionEnd
 
@@ -144,6 +170,14 @@ Section "Atrium" Main
 SectionEnd
 
 Section "Icon on the desktop" Desk
+  ; An update doesn't bring back an icon that was thrown away.
+  ${GetParameters} $1
+  ClearErrors
+  ${GetOptions} $1 "/reopen" $2
+  ${IfNot} ${Errors}
+  ${AndIfNot} ${FileExists} "$DESKTOP\Atrium.lnk"
+    Return
+  ${EndIf}
   CreateShortcut "$DESKTOP\Atrium.lnk" "$INSTDIR\Atrium.exe"
 SectionEnd
 

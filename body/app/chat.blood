@@ -120,8 +120,11 @@ priv fn chat_pen(mut b: Body, i: u64, t: atrium.app.Tab, id: str, pen: u64, live
     st.size = 15.0
     let e = std.mem.replace(mut b.eds[pen], atrium.ed.Ed.new(0, "", ""))
     e.source = true
-    let ear = !atrium.ai.ear(b).is_empty()
-    let mic = b.ai.mic.on && b.ai.mic.chat == id
+    // With a key for Gemini the words appear while they are spoken; else the sound is written down after.
+    let live_ok = atrium.ai.live_ok(b)
+    let ear = live_ok || !atrium.ai.ear(b).is_empty()
+    let talks = atrium.ai.live_on(b, id)
+    let mic = b.ai.mic.on && b.ai.mic.chat == id && !talks
     let tw = w - (if ear { 3.0 } else { 2.0 }) * s - 40.0
     let most = std.f32.max(std.f32.min(room * 0.4, 260.0), 24.0)
     let _ = e.layout(mut b.u.f, st, tw, 0.0, 100000.0)
@@ -190,7 +193,7 @@ priv fn chat_pen(mut b: Body, i: u64, t: atrium.app.Tab, id: str, pen: u64, live
     }
     if ear {
         let mx = sx - s - 2.0
-        if atrium.ai.writing(b, id) { b.movers.push(.Heart { x: mx + s / 2.0 - 8.0, y: mid + s / 2.0 - 9.0, h: 18.0, top: 0.0, low: b.u.h }) } else { b.u.button("mic", if mic { "Write down what was said" } else { "Speak" }, mx, mid, s, mic, ai_msg("mic", id)) }
+        if live_ok || talks { voice_button(mut b, id, mx, mid, s) } else if atrium.ai.writing(b, id) { let low = b.u.h; busy_mark(mut b, mx + s / 2.0 - 8.0, mid + s / 2.0 - 9.0, 18.0, 0.0, low) } else { b.u.button("mic", if mic { "Write down what was said" } else { "Speak" }, mx, mid, s, mic, ai_msg("mic", id)) }
     }
     // The words themselves; a long question scrolls with its caret.
     let ex = x + s + 16.0
@@ -621,7 +624,7 @@ priv fn linked(b: Body, s: str) -> str {
 
 /// A small heart that beats while something is going on.
 priv fn pulse_line(mut b: Body, say: str, x: f32, y: f32, top: f32, room: f32) -> f32 {
-    b.movers.push(.Heart { x, y: y + 5.0, h: 18.0, top, low: top + room })
+    busy_mark(mut b, x, y + 5.0, 18.0, top, top + room)
     let c = b.u.s.soft
     if !say.is_empty() { let _ = b.u.word(vein.SOFT, 13.0, say, x + 26.0, y + 14.0, 400.0, c) }
     32.0
@@ -672,7 +675,7 @@ priv fn result(mut b: Body, key: str, tool: str, args: str, pieces: Vec<atrium.m
     let o: str = ""
     let pics: u64 = 0
     for p in pieces { match p { .Text(s) => { if !o.is_empty() { o.push("\n") }; o.push(s) }, _ => pics += 1 } }
-    if o.len() > 1500 { o = "${o[0..std.text.floor_char_boundary(o, 1500)]}…" }
+    if o.len() > 6000 { o = "${o[0..std.text.floor_char_boundary(o, 6000)]}…" }
     if pics > 0 { o.push("\n${atrium.txt.plural(pics, "picture", "pictures")}") }
     let said_ = "$tool ${if args.trim() == "{}" { "" } else { args.clone() }}"
     let cy = y + 8.0
@@ -772,7 +775,7 @@ fn ai_do(mut b: Body, cmd: str, arg: str, val: str) needs { std.sys.Fs } {
         "unnamed" => { b.ai.renaming = ""; b.u.input = .None; return },
         "hold" => { b.app.menu = .None; atrium.ai.hold(mut b, id); return },
         "forget" => { b.app.menu = .None; forget_talk(mut b, id); return },
-        "secret" => { if !val.trim().is_empty() { let v = val.trim().clone(); b.ai.keys.insert(arg.clone(), v.clone()); b.asks.push(atrium.app.Fx { name: "secret", args: [arg.clone(), v] }); if arg == "brave" || arg == "marginalia" { () } else if arg.starts_with("srv-") { let s = arg[4..arg.len()].clone(); atrium.ai.change_kin(mut b, s, "", "") } else if arg == "pdf" { atrium.ai.change_kin(mut b, "pdf", "", "") } else { atrium.ai.changed(mut b, "ai_url"); atrium.ai.ask_models(mut b) } }; return },
+        "secret" => { if !val.trim().is_empty() { let v = val.trim().clone(); b.ai.keys.insert(arg.clone(), v.clone()); b.asks.push(atrium.app.Fx { name: "secret", args: [arg.clone(), v] }); atrium.app.hail(mut b.app, "Key saved"); b.ai.key_new = arg == "claude" || arg == "gemini"; if arg == "brave" || arg == "marginalia" { () } else if arg.starts_with("srv-") { let s = arg[4..arg.len()].clone(); atrium.ai.change_kin(mut b, s, "", "") } else if arg == "pdf" { atrium.ai.change_kin(mut b, "pdf", "", "") } else { atrium.ai.changed(mut b, "ai_url"); atrium.ai.ask_models(mut b) } }; return },
         // The greeting asks for one key, and that one answers from then on.
         "google" => { if !val.trim().is_empty() { atrium.app.set_pref(mut b.app, "ai_kind", "gemini"); atrium.body.send(mut b, .Ai { cmd: "secret", arg: "gemini" }, val) }; return },
         "paste-key" => { b.u.want = arg.clone(); b.asks.push(atrium.app.Fx { name: "paste", args: ["text"] }); return },
@@ -815,7 +818,7 @@ fn ai_do(mut b: Body, cmd: str, arg: str, val: str) needs { std.sys.Fs } {
         "uncut" => atrium.ai.uncut(mut b, i),
         "split" => { let n = atrium.app.chat_id(mut b.app); atrium.ai.split(mut b, i, k, n); atrium.app.swap_chat(mut b.app, id, n) },
         "unqueue" => if k < b.ai.chats[i].queue.len() { let _ = b.ai.chats[i].queue.remove(k) catch { _ => return } },
-        "mic" => if b.ai.mic.on { atrium.ai.hush(mut b, true) } else { atrium.ai.listen_to(mut b, id) },
+        "mic" => if b.ai.live.stage != atrium.ai.QUIET { if b.ai.live.stage == atrium.ai.ENDING { atrium.ai.live_drop(mut b) } else { atrium.ai.live_stop(mut b) } } else if !b.ai.mic.on && atrium.ai.live_ok(b) { atrium.ai.live_start(mut b, id) } else if b.ai.mic.on { atrium.ai.hush(mut b, true) } else { atrium.ai.listen_to(mut b, id) },
         "unmic" => atrium.ai.hush(mut b, false),
         "add" => add_menu(mut b, id, val),
         "unpin" => if k < b.ai.chats[i].pins.len() { let _ = b.ai.chats[i].pins.remove(k) catch { _ => return } },
@@ -870,6 +873,8 @@ pub fn dictated(mut b: Body, id: str, t: str) {
 priv fn talk_send(mut b: Body, id: str) needs { std.sys.Fs } {
     let .Some(i) = atrium.ai.index(b, id) else { return }
     let .Some(e) = b.eds.find_index({ q => q.path == "chat:$id" }) else { return }
+    // What is being said belongs to this question as it stands; nothing comes after it is sent.
+    if atrium.ai.live_on(b, id) { atrium.ai.live_drop(mut b) }
     let t = b.eds[e].text.clone()
     if atrium.ai.say(mut b, i, t) {
         let tab = b.eds[e].id
@@ -878,6 +883,27 @@ priv fn talk_send(mut b: Body, id: str) needs { std.sys.Fs } {
         n.focused = true
         b.eds[e] = n
     } else if b.ai.chats[i].pins.find_index({ p => !p.ready }) is .Some(_) { atrium.app.drip(mut b.app, "The attached pages are still being read.", false) }
+}
+
+/// The microphone beside the writing: still, calling, or listening, with a ring that follows the voice.
+priv fn voice_button(mut b: Body, id: str, x: f32, y: f32, s: f32) {
+    let sk = b.u.s
+    let st = if atrium.ai.live_on(b, id) { b.ai.live.stage } else { atrium.ai.QUIET }
+    if st == atrium.ai.QUIET { b.u.button("mic", "Type by voice", x, y, s, false, ai_msg("mic", id)); return }
+    let hot = b.u.tap(x, y, s, s, ai_msg("mic", id))
+    b.u.tip("Stop listening")
+    let (cx, cy) = (x + s / 2.0, y + s / 2.0)
+    if st == atrium.ai.LISTENS {
+        let r = s / 2.0 - 3.0 + 7.0 * b.ai.live.loud
+        b.u.l.round(cx - r, cy - r, 2.0 * r, 2.0 * r, r, vein.fade(sk.art, 70))
+        let q = s / 2.0 - 3.0
+        b.u.l.round(cx - q, cy - q, 2.0 * q, 2.0 * q, q, if hot { vein.blend(sk.art, sk.ink, 0.16) } else { sk.art })
+        b.u.icon("mic", cx - 8.0, cy - 8.0, 16.0, sk.on_art)
+        return
+    }
+    let low = b.u.h
+    b.movers.push(.Spin { x: x + 2.0, y: y + 2.0, h: s - 4.0, top: 0.0, low })
+    b.u.icon("mic", cx - 8.0, cy - 8.0, 16.0, sk.art)
 }
 
 /// Keys that mean something else while one writes to a cyborg. True when used.
@@ -890,11 +916,11 @@ priv fn chat_key(mut b: Body, k: str, mods: u8) -> bool needs { std.sys.Fs } {
         "Enter" => {
             let send = if atrium.app.pref(b.app, "ai_enter") == "on" { mods & SHIFT == 0 } else { mods & CTRL != 0 }
             if !send { return false }
-            if b.ai.mic.on { atrium.ai.hush(mut b, true); return true }
+            if b.ai.mic.on && !atrium.ai.live_on(b, c.1) { atrium.ai.hush(mut b, true); return true }
             ai_do(mut b, "send", c.1, "")
             true
         },
-        "Escape" => if b.ai.mic.on { atrium.ai.hush(mut b, false); true } else if atrium.ai.index(b, c.1) is .Some(i) {
+        "Escape" => if atrium.ai.live_on(b, c.1) { atrium.ai.live_stop(mut b); true } else if b.ai.mic.on { atrium.ai.hush(mut b, false); true } else if atrium.ai.index(b, c.1) is .Some(i) {
             if !(b.ai.chats[i].busy is .No) { atrium.ai.stop(mut b, i); true } else if b.ai.chats[i].changing is .Some(_) { ai_do(mut b, "unchange", c.1, ""); true } else { false }
         } else { false },
         "PageUp" | "PageDown" => {

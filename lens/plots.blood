@@ -1,0 +1,259 @@
+/// Charts in documents: bars, columns, lines and rings, from lines such as "Label | 42". The numbers
+/// stand on the page the way they were written.
+namespace atrium.press
+
+struct Datum { name: str, says: Vec<str>, v: Vec<f32> }
+
+struct Plot { kind: str, title: str, unit: str, series: Vec<str>, data: Vec<Datum> }
+
+/// The number in a text such as "1,200 ml", "~35%" or "−2.5", if it begins with one.
+fn number_in(s: str) -> Option<f32> {
+    let t: [u8] = s.replace("−", "-").replace(",", "")
+    let i: u64 = 0
+    while i < t.len() && !(t[i] >= '0' && t[i] <= '9') { i += 1 }
+    if i >= t.len() || i > 4 { return .None }
+    let down = i > 0 && t[i - 1] == '-'
+    let (v, dot): (f64, f64) = (0.0, 0.0)
+    while i < t.len() {
+        if t[i] == '.' && dot == 0.0 { dot = 1.0; i += 1; continue }
+        if t[i] < '0' || t[i] > '9' { break }
+        if dot == 0.0 { v = v * 10.0 + (t[i] - '0').to_f64() } else { dot /= 10.0; v += dot * (t[i] - '0').to_f64() }
+        i += 1
+    }
+    .Some((if down { -v } else { v }).to_f32())
+}
+
+fn plot_of(lang: str, body: Vec<str>) -> Plot {
+    let kind = match lang { "chart" | "graph" => "", "bars" => "bar", "columns" => "column", _ => lang.clone() }
+    let o = Plot { kind, title: "", unit: "", series: [], data: [] }
+    for l in lines_of(body) {
+        if key_of(l, "type") is .Some(k) { let q = std.text.lower(k); o.kind = if q.contains("column") || q.contains("vertical") { "column" } else if q.contains("line") || q.contains("area") { "line" } else if q.contains("pie") { "pie" } else if q.contains("donut") || q.contains("doughnut") || q.contains("ring") { "donut" } else { "bar" }; continue }
+        if key_of(l, "title") is .Some(k) { o.title = k; continue }
+        if key_of(l, "unit") is .Some(k) { o.unit = k; continue }
+        if key_of(l, "series") is .Some(k) { o.series = bars(k); continue }
+        let c = bars(l)
+        // "Left atrium: 12" works as well as "Left atrium | 12".
+        if c.len() == 1 { let t: [u8] = l; let k = t.len(); while k > 0 && t[k - 1] != ':' { k -= 1 }; if k < 2 { continue }; c = [l[0..k - 1].trim().clone(), l[k..l.len()].trim().clone()] }
+        let (v, says): (Vec<f32>, Vec<str>) = ([], [])
+        for i in 1..c.len() { if number_in(c[i]) is .Some(x) { v.push(x); says.push(c[i].clone()) } }
+        if v.len() == 0 { if o.data.len() == 0 && c.len() > 2 && o.series.len() == 0 { o.series = [c[i].clone() for i in 1..c.len()] }; continue }
+        o.data.push(Datum { name: bare(c[0]), says, v })
+    }
+    o
+}
+
+/// A round number that is no smaller than `v`: 1, 2, 2.5 or 5 with zeros.
+fn round_up(v: f32) -> f32 {
+    if v <= 0.0 { return 1.0 }
+    let p = std.f32.pow(10.0, std.f32.floor(std.f32.log10(v)))
+    for k in [1.0f32, 2.0, 2.5, 5.0, 10.0] { if p * k >= v * 0.9999 { return p * k } }
+    p * 10.0
+}
+
+fn plain_number(v: f32) -> str {
+    let s = std.text.fmt_f64_fixed(v.to_f64(), if std.f32.abs(v) < 10.0 && std.f32.abs(v - std.f32.floor(v + 0.5)) > 0.001 { 2 } else { 0 })
+    if s.contains(".") { while s.ends_with("0") { s = s[0..s.len() - 1].clone() }; if s.ends_with(".") { s = s[0..s.len() - 1].clone() } }
+    s
+}
+
+fn Plot.with_unit(p: Plot, s: str) -> str {
+    if p.unit.is_empty() { return s.clone() }
+    let t: [u8] = s
+    // Whoever has written the unit already isn't told again.
+    let last = t.len() > 0 && t[t.len() - 1] >= '0' && t[t.len() - 1] <= '9'
+    if !last { s.clone() } else if p.unit == "%" { "$s%" } else { "$s ${p.unit}" }
+}
+
+fn Galley.chart(mut g: Galley, mut f: vein.Fonts, lang: str, body: Vec<str>) {
+    let p = plot_of(lang, body)
+    if p.data.len() == 0 { g.window(mut f, "text", body); return }
+    let k = g.d.size / 10.4
+    let d = g.d
+    let many: u64 = 1
+    for q in p.data { many = std.num.max(many, q.v.len()) }
+    if p.kind.is_empty() { p.kind = if many > 1 { "column" } else { "bar" } }
+    if p.kind == "column" && p.data.len() * many > 28 { p.kind = if many > 1 || p.data.len() > 40 { "line" } else { "bar" } }
+    if p.kind == "bar" && many > 1 { p.kind = "column" }
+    let round = p.kind == "pie" || p.kind == "donut"
+    if round { let sum: f32 = 0.0; let bad = false; for q in p.data { if q.v[0] < 0.0 { bad = true }; sum += q.v[0] }; if bad || sum <= 0.0 { p.kind = "bar"; round = false } }
+    let tall = if p.kind == "bar" { std.f32.min(p.data.len().to_f32() * 20.0 * k, 200.0) } else { 150.0 * k }
+    if !p.title.is_empty() {
+        let s = g.slab(mut f, p.title, Look { c: d.ink, bold: true, head: true, ..g.part(1.06) }, g.wide)
+        g.need(s.t.h + 8.0 + std.f32.min(tall, g.tall() * 0.7))
+        g.flow(f, s, 0.0)
+        g.y += 7.0 * k
+    }
+    let rtl = g.rtl && (p.data.find_index({ q => arabic(q.name) }) is .Some(_))
+    match p.kind { "pie" | "donut" => g.ring_of(mut f, p, rtl, k), "bar" => g.bars_of(mut f, p, rtl, k), _ => g.axes_of(mut f, p, many, rtl, k) }
+    g.y += 14.0 * k
+}
+
+/// Colour number `i` for parts that must be told apart; after five they begin again, lighter.
+fn Design.shade(d: Design, i: u64) -> u32 {
+    if d.vivid { let c = d.hues()[i % 5]; return if i < 5 { c } else { mix(c, d.paper, 0.38) } }
+    mix(if i % 2 == 0 { d.art } else { d.second }, d.paper, [0.0f32, 0.42, 0.68][i / 2 % 3])
+}
+
+fn Galley.bars_of(mut g: Galley, mut f: vein.Fonts, p: Plot, rtl: bool, k: f32) {
+    let d = g.d
+    let (face, bold) = (d.text.r, d.text.b)
+    let (lw, vw, lo, hi): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+    for q in p.data { lw = std.f32.max(lw, f.width(face, 9.2 * k, q.name)); vw = std.f32.max(vw, f.width(bold, 9.0 * k, p.with_unit(q.says[0]))); lo = std.f32.min(lo, q.v[0]); hi = std.f32.max(hi, q.v[0]) }
+    lw = std.f32.min(lw + 2.0, g.wide * 0.36)
+    let (from, room) = (lw + 9.0 * k, g.wide - lw - vw - 18.0 * k)
+    let all = std.f32.max(hi - lo, 0.0001)
+    let zero = -lo / all * room
+    for i in 0..p.data.len() {
+        let q = p.data[i]
+        let s = g.slab(mut f, q.name, Look { size: 9.2 * k, lead: 11.6 * k, c: d.ink, align: if rtl { vein.START } else { vein.END } }, lw)
+        let h = std.f32.max(s.t.h, 12.0 * k) + 8.0 * k
+        g.need(h)
+        let (y, mid) = (g.y, g.y + h / 2.0)
+        g.all(f, s, g.flip(g.left, lw, rtl), mid - s.t.h / 2.0)
+        // One colour for all: only their length tells them apart.
+        let c = if d.vivid { d.shade(i) } else { d.art }
+        let w = std.f32.max(std.f32.abs(q.v[0]) / all * room, 1.0)
+        let x = g.left + from + (if q.v[0] < 0.0 { zero - w } else { zero })
+        let r: f32 = if d.square { 0.0 } else { 3.0 * k }
+        g.p.round(g.flip(g.left + from, room, rtl), mid - 6.0 * k, room, 12.0 * k, r, if g.card is .Some(_) { d.tint } else { mix(d.tint, d.paper, 0.35) })
+        g.p.round(g.flip(x, w, rtl), mid - 6.0 * k, w, 12.0 * k, r, c)
+        let vx = g.left + from + zero + (if q.v[0] < 0.0 { 0.0 } else { w }) + 5.0 * k
+        g.word(mut f, p.with_unit(q.says[0]), bold, 9.0 * k, d.ink, g.flip(vx, 0.0, rtl), mid + 3.2 * k, if rtl { 2 } else { 0 })
+        let _ = y
+        g.y += h
+    }
+}
+
+/// Names of several rows of numbers, each with its colour.
+fn Galley.legend(mut g: Galley, mut f: vein.Fonts, names: Vec<str>, rtl: bool, k: f32) {
+    let d = g.d
+    let x: f32 = 0.0
+    g.y += 2.0
+    for i in 0..names.len() {
+        let w = f.width(d.text.r, 8.6 * k, names[i]) + 26.0 * k
+        if x > 0.0 && x + w > g.wide { x = 0.0; g.y += 13.0 * k }
+        let y = g.y
+        g.p.round(g.flip(g.left + x, 8.0 * k, rtl), y + 1.0 * k, 8.0 * k, 8.0 * k, if d.square { 0.0 } else { 2.0 }, d.shade(i))
+        g.word(mut f, names[i], d.text.r, 8.6 * k, d.mute, g.flip(g.left + x + 12.0 * k, 0.0, rtl), y + 8.2 * k, if rtl { 2 } else { 0 })
+        x += w
+    }
+    g.y += 14.0 * k
+}
+
+/// Columns or lines above an axis.
+fn Galley.axes_of(mut g: Galley, mut f: vein.Fonts, p: Plot, many: u64, rtl: bool, k: f32) {
+    let d = g.d
+    let (face, bold) = (d.text.r, d.text.b)
+    let line = p.kind == "line"
+    let n = p.data.len()
+    let (lo, hi): (f32, f32) = (0.0, -1.0e30)
+    let least: f32 = 1.0e30
+    for q in p.data { for x in q.v { lo = std.f32.min(lo, x); least = std.f32.min(least, x); hi = std.f32.max(hi, x) } }
+    // A line may begin above nothing when all of it lies far up; columns never do.
+    if line && least > 0.0 && (hi - least) < hi * 0.35 { lo = least - (hi - least) * 0.25 }
+    hi = std.f32.max(hi, lo + 0.0001)
+    let step = round_up((hi - lo) / 4.0)
+    let bottom = std.f32.floor(lo / step) * step
+    let top = std.f32.ceil(hi / step - 0.001) * step
+    if top <= bottom { top = bottom + step }
+    let ticks = ((top - bottom) / step + 0.5).to_u64()
+    let aw: f32 = 0.0
+    for i in 0..ticks + 1 { aw = std.f32.max(aw, f.width(face, 8.0 * k, plain_number(bottom + step * i.to_f32()))) }
+    aw += 7.0 * k
+    let (tall, cell) = (if g.wide < 300.0 { 92.0 * k } else { 132.0 * k }, (g.wide - aw) / n.to_f32())
+    // Names under the axis, as many as have room.
+    let every: u64 = 1
+    while cell * every.to_f32() < 26.0 * k { every += 1 }
+    let names: Vec<Slab> = []
+    let low: f32 = 0.0
+    for i in 0..n { let s = g.slab(mut f, if i % every == 0 { p.data[i].name.clone() } else { "" }, Look { size: 8.2 * k, lead: 10.4 * k, c: d.mute, align: vein.CENTRE }, cell * every.to_f32() - 3.0); low = std.f32.max(low, s.t.h); names.push(s) }
+    g.need(tall + low + 20.0 * k + (if many > 1 { 16.0 * k } else { 0.0 }))
+    if many > 1 && p.series.len() > 0 { let v = p.series.clone(); g.legend(mut f, v, rtl, k) }
+    let (y0, x0) = (g.y + 10.0 * k, g.left + aw)
+    let by = tall / (top - bottom)
+    let foot = y0 + tall + bottom * by
+    for i in 0..ticks + 1 {
+        let v = bottom + step * i.to_f32()
+        let y = foot - v * by
+        g.p.rect(g.flip(x0, g.wide - aw, rtl), y - 0.25, g.wide - aw, if std.f32.abs(v) < step * 0.01 || i == 0 { 0.9 } else { 0.5 }, if i == 0 { mix(d.line, d.ink, 0.25) } else { d.line })
+        g.word(mut f, plain_number(v), face, 8.0 * k, d.mute, g.flip(x0 - 5.0 * k, 0.0, rtl), y + 2.8 * k, if rtl { 0 } else { 2 })
+    }
+    let told = n * many <= 12
+    for j in 0..many {
+        let c = d.shade(j)
+        let pts: Vec<(f32, f32)> = []
+        let whose: Vec<u64> = []
+        for i in 0..n {
+            let q = p.data[i]
+            if j >= q.v.len() { continue }
+            let mid = x0 + (i.to_f32() + 0.5) * cell
+            let y = foot - q.v[j] * by
+            if line { pts.push((g.flip(mid, 0.0, rtl), y)); whose.push(i); continue }
+            let bw = std.f32.min(cell * 0.68 / many.to_f32(), 40.0 * k)
+            let x = mid - bw * many.to_f32() / 2.0 + j.to_f32() * bw
+            let z = foot - std.f32.max(bottom, 0.0) * by
+            let (a, h) = (std.f32.min(y, z), std.f32.max(std.f32.abs(z - y), 0.8))
+            let hue = if many == 1 && d.vivid && n <= 6 { d.shade(i) } else { c }
+            let w = bw - (if many > 1 { 1.5 } else { 0.0 })
+            g.p.round(g.flip(x, w, rtl), a, w, h, if d.square { 0.0 } else { 2.5 * k }, hue)
+            if h > 6.0 && q.v[j] > 0.0 { g.p.rect(g.flip(x, w, rtl), a + h - 3.0, w, 3.0, hue) }
+            if told { g.word(mut f, if many == 1 { p.with_unit(q.says[j]) } else { q.says[j].clone() }, bold, 8.2 * k, d.ink, g.flip(x + w / 2.0, 0.0, rtl), (if q.v[j] < 0.0 { a + h + 9.0 * k } else { a - 3.6 * k }), 1) }
+        }
+        if line && pts.len() > 0 {
+            if many == 1 && pts.len() > 1 { let v = pts.clone(); v.push((pts[pts.len() - 1].0, y0 + tall)); v.push((pts[0].0, y0 + tall)); g.p.shape(v, c & 0x00FFFFFF | 0x24000000) }
+            if pts.len() > 1 { g.p.line(pts.clone(), 2.0 * k, 0.0, c) }
+            for i in 0..pts.len() {
+                if n <= 24 { g.p.dot(pts[i].0, pts[i].1, 3.2 * k, c); g.p.dot(pts[i].0, pts[i].1, 1.5 * k, if g.card is .Some(_) { d.box_ } else { d.paper }) }
+                if told { g.word(mut f, if many == 1 { p.with_unit(p.data[whose[i]].says[j]) } else { p.data[whose[i]].says[j].clone() }, bold, 8.0 * k, d.ink, pts[i].0, pts[i].1 - 6.0 * k, 1) }
+            }
+        }
+    }
+    for i in 0..n { if i % every == 0 { let w = cell * every.to_f32() - 3.0; let s = names[i].clone(); g.all(f, s, g.flip(x0 + (i.to_f32() + 0.5) * cell - w / 2.0, w, rtl), y0 + tall + 5.0 * k) } }
+    g.y = y0 + tall + 5.0 * k + low
+}
+
+/// A ring or a pie, with its parts named beside it.
+fn Galley.ring_of(mut g: Galley, mut f: vein.Fonts, p: Plot, rtl: bool, k: f32) {
+    let d = g.d
+    let (face, bold) = (d.text.r, d.text.b)
+    let r = if g.wide < 300.0 { 40.0 * k } else { 62.0 * k }
+    let n = p.data.len()
+    let sum: f32 = 0.0
+    for q in p.data { sum += q.v[0] }
+    let row = 17.0 * k
+    let h = std.f32.max(2.0 * r, n.to_f32() * row) + 6.0
+    g.need(std.f32.min(h, g.tall()))
+    let (y, lx) = (g.y, g.left + 2.0 * r + 26.0 * k)
+    let cx = g.flip(g.left + r + 4.0, 0.0, rtl)
+    let cy = y + h / 2.0
+    let a: f32 = 0.0
+    let room = g.left + g.wide - lx
+    let most: f32 = 0.0
+    for q in p.data { most = std.f32.max(most, f.width(face, 9.4 * k, q.name)) }
+    let shares = std.f32.min(most + 24.0 * k, room - 84.0 * k)
+    for i in 0..n {
+        let q = p.data[i]
+        let part = q.v[0] / sum
+        let b = a + part * 6.2831853
+        let c = d.shade(i)
+        let cut: f32 = if n > 1 && part < 0.999 { 0.014 } else { 0.0 }
+        g.p.sweep(cx, cy, if p.kind == "pie" { 0.0 } else { r * 0.56 }, r, a + std.f32.min(cut, (b - a) * 0.2), b - std.f32.min(cut, (b - a) * 0.2), c)
+        a = b
+        let ly = cy - n.to_f32() * row / 2.0 + i.to_f32() * row
+        g.p.round(g.flip(lx, 10.0 * k, rtl), ly + 3.0 * k, 10.0 * k, 10.0 * k, if d.square { 0.0 } else { 2.5 }, c)
+        let name = short(mut f, q.name, face, 9.4 * k, shares - 18.0 * k)
+        g.word(mut f, name, face, 9.4 * k, d.ink, g.flip(lx + 16.0 * k, 0.0, rtl), ly + 11.4 * k, if rtl { 2 } else { 0 })
+        // The share is worked out, unless the numbers are shares already.
+        let said = p.with_unit(q.says[0])
+        let pct = "${plain_number(std.f32.floor(part * 100.0 + 0.5))}%"
+        g.word(mut f, if said.contains("%") { said } else { "$said  ($pct)" }, bold, 9.4 * k, d.ink, g.flip(lx + shares, 0.0, rtl), ly + 11.4 * k, if rtl { 2 } else { 0 })
+    }
+    g.y += h
+}
+
+test "numbers as people write them" {
+    assert number_in("1,200 ml") == .Some(1200.0) && number_in("~35%") == .Some(35.0) && number_in("-2.5") == .Some(-2.5) && number_in("none") is .None && number_in("about the same 3") is .None
+    assert round_up(0.7) == 1.0 && round_up(23.0) == 25.0 && round_up(130.0) == 200.0 && round_up(40.0) == 50.0 && plain_number(2.5) == "2.5" && plain_number(1200.0) == "1200"
+    let p = plot_of("chart", ["type: column", "unit: %", "series: Men | Women", "- 1990 | 12 | 14", "2000: 20"])
+    assert p.kind == "column" && p.series.len() == 2 && p.data.len() == 2 && p.data[0].v == [12.0f32, 14.0] && p.data[1].name == "2000" && p.with_unit("12") == "12%"
+}

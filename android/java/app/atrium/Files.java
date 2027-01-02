@@ -23,8 +23,9 @@ public final class Files extends ContentProvider {
     try {
       File f = new File(u.getPath()).getCanonicalFile();
       Context c = getContext();
-      // The settings and the keys of the app are nobody's business.
-      if (c == null || f.getPath().startsWith(c.getDataDir().getCanonicalPath() + "/") && !f.getPath().startsWith(c.getCacheDir().getCanonicalPath() + "/") || !f.isFile()) throw new FileNotFoundException(u.toString());
+      // The settings and the keys of the app are nobody's business; a new version and the log may be read.
+      String home = c == null ? "" : Life.home(c).getCanonicalPath();
+      if (c == null || f.getPath().startsWith(c.getDataDir().getCanonicalPath() + "/") && !f.getPath().startsWith(c.getCacheDir().getCanonicalPath() + "/") && !f.getPath().startsWith(home + "/update/") && !f.getPath().equals(home + "/log.txt") || !f.isFile()) throw new FileNotFoundException(u.toString());
       return f;
     } catch (IOException e) { throw new FileNotFoundException(u.toString()); }
   }

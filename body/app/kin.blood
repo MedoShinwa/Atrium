@@ -155,6 +155,7 @@ fn friend_news(mut b: atrium.body.Body, i: u64, id: u64, n: atrium.wire.News) {
     let f = b.ai.friends[i].clone()
     if f.tube is .Some(t) { if t.fetch == id { tube_news(mut b, i, n); return } }
     match n {
+        .Moved(_) => (),
         .Head(h) => f.head = .Some(h.clone()),
         .Bytes(x) => f.got.push_bytes(x),
         .Failed(why) => { f.fetch = 0; f.far.stage = .Lost(why.clone()); f.since = b.app.now; b.dirty = true },
@@ -182,6 +183,7 @@ fn tube_news(mut b: atrium.body.Body, i: u64, n: atrium.wire.News) {
     let t = t0.clone()
     b.dirty = true
     match n {
+        .Moved(_) => (),
         .Head(h) => if h.status() != 200 || !h.get("content-type").contains("event-stream") { b.wire.drop(t.fetch); f.tube = .None; f.far.stage = .Lost(match h.status() { 401 | 403 => "The server wants a key, or another one.", _ => "There is no MCP server at that address. It usually ends in /mcp or /sse." }); f.since = b.app.now; b.ai.friends[i] = f; return },
         .Bytes(x) => {
             for e in t.ev.feed(x) {
@@ -357,6 +359,7 @@ fn wait_news(mut b: atrium.body.Body, i: u64, k: u64, n: atrium.wire.News) {
     let tube = b.ai.friends.find_index({ f => f.id == w.of && f.tube is .Some(_) }) is .Some(_)
     let over = false
     match n {
+        .Moved(_) => (),
         .Head(h) => w.head = .Some(h.clone()),
         .Bytes(x) => { w.got.push_bytes(x); if w.head is .Some(h) { if h.get("content-type").contains("event-stream") && atrium.mcp.message(h, w.got, w.ask) is .Some(_) { b.wire.drop(w.fetch); over = true } } },
         .Failed(why) => { w.done = true; w.bad = true; w.fetch = 0; w.pieces = [.Text(why.clone())] },

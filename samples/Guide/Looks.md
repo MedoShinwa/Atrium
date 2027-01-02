@@ -1,7 +1,7 @@
 ---
 tags: [guide]
 ---
-*Settings*, *Appearance* has it all. The welcome cards show the same: *Settings*, *About*, **Show the welcome cards**.
+*Settings*, *Appearance* has it all. The welcome cards show the same: *Settings*, *About and updates*, **Show the welcome cards**.
 
 ## Themes
 
@@ -28,4 +28,4 @@ Press one to watch it.
 
 ## Movement
 
-*Settings*, *Animation* sets how much moves by itself: the heartbeat, the cells beside the page, the pulse in the status bar. **Still** switches all of it off, the change of themes too.
+*Settings*, *Heartbeat and drops* sets how much moves by itself: the heartbeat, the cells beside the page, the pulse in the status bar. **Off** at the top takes all of it away. With everyday names the pulse is off from the start.

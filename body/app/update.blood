@@ -38,7 +38,9 @@ pub fn on(mut a: App, move m: Msg, val: str) {
         .NewCell(d) => { a.menu = .None; if !d.is_empty() { a.open_dirs.insert(d.clone(), true) }; new_cell(mut a, d, HERE) },
         .NewVessel(d) => { a.menu = .None; new_vessel(mut a, d) },
         .NewDish(d) => { a.menu = .None; new_dish(mut a, d, HERE) },
-        .MenuFile(p) => file_menu(mut a, p, val),
+        // From another menu it hangs where that one did.
+        .MenuFile(p) => { let hung = if a.menu is .Some(m) { "${m.x},${m.y}" } else { val.clone() }; file_menu(mut a, p, hung) },
+        .MenuPdf(p) => pdf_menu(mut a, p, val),
         .MenuDir(p) => dir_menu(mut a, p, val),
         .MenuTab { g, i } => tab_menu(mut a, g, i, val),
         .MenuSort => sort_menu(mut a, val),
@@ -113,9 +115,9 @@ pub fn on(mut a: App, move m: Msg, val: str) {
                 if beside(mut a, to, side) { let k = a.active; a.groups[k].tabs[0].at = at; a.groups[k].tabs[0].mode = mode; arrived(mut a) }
             }
         },
-        .Split => run(mut a, "split"),
-        .Back => travel(mut a, true),
-        .Fore => travel(mut a, false),
+        .Split => { a.menu = .None; run(mut a, "split") },
+        .Back => { a.menu = .None; travel(mut a, true) },
+        .Fore => { a.menu = .None; travel(mut a, false) },
         .SetMode(k) => {
             let g = a.active
             let i = a.groups[g].at
@@ -145,8 +147,6 @@ pub fn on(mut a: App, move m: Msg, val: str) {
         .PropPart { path, key, i } => prop_part(mut a, path, key, i),
         .PropMore { path, key } => prop_more(mut a, path, key, val),
         .Daily => daily(mut a, clock(a)),
-        .DrawOn(d) => { let (y, mo, da) = atrium.clock.civil(d); daily(mut a, atrium.clock.on(clock(a), y, mo, da)) },
-        .Month(d) => a.month = if d == 0 { 0 } else { a.month + d },
         .Stem(p) => stem(mut a, p),
         .Edit { cmd, arg } => fx(mut a, "edit", [cmd.clone(), arg.clone()]),
         .CircOpt(k) => {
@@ -160,7 +160,7 @@ pub fn on(mut a: App, move m: Msg, val: str) {
         .Dish(c) => dish_do(mut a, c),
         .DishText(id) => dish_text(mut a, id, val),
         .DishInk(c) => { if dish_here(a) is .Some(k) { atrium.board.paint(mut a.boards[k], c); dish_changed(mut a, k) } },
-        .Pdf(c) => pdf_do(mut a, c, val),
+        .Pdf(c) => { a.menu = .None; pdf_do(mut a, c, val) },
         .Present(p) => { a.menu = .None; present(mut a, p) },
         .Show(c) => { a.menu = .None; fx(mut a, "show-do", [c.clone()]) },
         .Vitals(t) => { a.modal = .Some(.Vitals(t.clone())); if t == "pros" { fx(mut a, "hand-list", [conf(a, "hand_stems")]) } },
@@ -230,6 +230,7 @@ priv fn do_it(mut a: App, id: str, val: str) {
         return
     }
     if id == "title-done" { fx(mut a, "focus", ["editor"]); return }
+    if id == "tour-no-ai" { set_pref(mut a, "ai", "off"); tour(mut a, atrium.view.AI_CARD + 1); return }
     if id == "papers" { fx(mut a, "hand-show", [conf(a, "hand_stems")]); return }
     // The form stays open behind the palette.
     if id == "hand-dir" { palette(mut a, .HandDir("form")); return }
@@ -246,17 +247,17 @@ priv fn keep_tabs(mut v: Vec<Tab>, id: u64) { v.retain { t => t.id == id || t.pi
 
 /// Shows card `n` of the greeting.
 pub fn tour(mut a: App, n: u64) {
-    let was = if a.modal is .Some(.Tour(q)) { q } else { n }
+    if a.modal is .Some(.Tour(q)) { if q != n { fx(mut a, "deal", ["$q", "$n"]) } }
     a.menu = .None
     a.pal = .None
     a.modal = .Some(.Tour(std.num.min(n, atrium.view.CARDS - 1)))
-    a.tour_dir = if n > was { 1.0 } else if n < was { -1.0 } else { 0.0 }
     a.tour_t = -1.0
     a.tour_hit = (-100000.0, 0.0, 0.0)
 }
 
 /// The greeting is over, and doesn't come by itself again.
 priv fn tour_end(mut a: App) {
+    if a.modal is .Some(.Tour(q)) { fx(mut a, "deal", ["$q", "${atrium.view.CARDS}"]) }
     a.modal = .None
     if pref(a, "toured") != atrium.view.TOURED { set_pref(mut a, "toured", atrium.view.TOURED) }
 }
@@ -392,6 +393,32 @@ priv fn file_menu(mut a: App, p: str, at: str) {
     menu(mut a, at, atrium.txt.base(p), move v)
 }
 
+/// The bar above a PDF shows its page, the pen and the search; the rest is here.
+priv fn pdf_menu(mut a: App, p: str, at: str) {
+    let x = pdf_of(a, p)
+    let deck = atrium.md.media_of(ext_of(p)) is .Slides
+    let side = it("Pages, contents and stains", "thumbs", .Pdf("thumbs"))
+    side.on = x.thumbs
+    let v: Vec<Item> = [
+        side,
+        bar(it("Larger", "plus", .Pdf("in"))),
+        it("Smaller", "minus", .Pdf("out")),
+        it("Fit to the width", "width", .Pdf("fit")),
+        it(if deck { "Show the whole slide" } else { "Show the whole page" }, "whole", .Pdf("whole")),
+    ]
+    if deck { v.push(bar(it("Open in default app", "out", .OpenOut(p.clone())))) } else {
+        v.push(bar(it("Present on the whole screen", "present", .Present(p.clone()))))
+        if hand_on(a) { v.push(it("Add a page", "leaf-plus", .HandPage(p.clone()))) }
+    }
+    if !a.narrow { v.push(it("Open in a second column", "split", .Split)) }
+    if tab_of(a) is .Some(t) {
+        if t.back.len() > 0 { v.push(bar(it("Back", "back", .Back))) }
+        if t.fore.len() > 0 { v.push(it("Forward", "fore", .Fore)) }
+    }
+    v.push(bar(it("More for this file…", "more", .MenuFile(p.clone()))))
+    menu(mut a, at, "${atrium.txt.base(p)}, ${(x.scale * 100.0 / 1.3333 + 0.5).to_i64()} %", move v)
+}
+
 priv fn dir_menu(mut a: App, p: str, at: str) {
     let v: Vec<Item> = [
         it("New cell here", "cell-plus", .NewCell(p.clone())),
@@ -443,6 +470,7 @@ priv fn sort_menu(mut a: App, at: str) {
     let v: Vec<Item> = []
     for o in SORTS { v.push(Item { label: o.1.clone(), icon: "", msg: .SortTree(o.0.clone()), on: s == o.0 }) }
     v.push(bar(it("Fold every vessel", "fold", .FoldAll)))
+    v.push(bar(it("Open another corpus", "body", .Pick("open"))))
     menu(mut a, at, "Sort by", move v)
 }
 

@@ -58,6 +58,7 @@ pub fn commands() -> Vec<Cmd> {
         cm("vitals", "Vitals: settings", "vitals", "Mod+,", "Mod+,"),
         cm("theme", "Switch between light and dark", "theme", "Mod+Shift+L", ""),
         cm("tour", "Show the welcome cards", "heart", "", ""),
+        cm("update-check", "Check for updates", "send", "", ""),
         cm("open", "Open another corpus (vault)", "body", "Mod+O", ""),
         cm("reveal", "Show this file in Windows Explorer", "reveal", "", ""),
         cm("copy-link", "Copy a link to this cell", "link", "", ""),
@@ -159,6 +160,9 @@ pub fn run(mut a: App, id: str) {
         "pulse" => pulse(mut a, p),
         "links" => right(mut a, "links"),
         "spine" => right(mut a, "spine"),
+        "update" => fx(mut a, "update", []),
+        "update-check" => { on(mut a, .Vitals("about"), ""); fx(mut a, "update-check", []) },
+        "log" => fx(mut a, "log", []),
         "bloodwork" => right(mut a, "bloodwork"),
         "caps" => right(mut a, "caps"),
         "sidebar" => { a.left = !a.left; if a.narrow { a.right = false }; remember(mut a) },
@@ -259,7 +263,6 @@ pub fn daily(mut a: App, n: atrium.clock.Now) {
         write_new(mut a, p, move body)
     }
     open(mut a, p, HERE)
-    a.month = 0
 }
 
 /// The nearest existing draw before or after the open one (or today).

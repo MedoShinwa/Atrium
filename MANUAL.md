@@ -4,13 +4,15 @@ Atrium is a note app for Windows, and for phones and tablets with Android. Your 
 
 ## First steps
 
-The first time, a few cards ask what you want: which folder holds your notes, what things are called, how it should look and move, and whether you want AI. *Settings*, *About*, **Show the welcome cards** brings them back. They end with **Skip** or the last card, and with nothing else.
+The first time, a few cards ask what you want: which folder holds your notes, what things are called, how it should look, and whether you want AI. Throw a card to the side to get to the next one, or pull it back from the left for the one before; **Next**, the arrow keys and two fingers on the touchpad do the same. *Settings*, *About and updates*, **Show the welcome cards** brings them back. They end with **Skip** or the last card, and with nothing else.
 
 1. Press **Choose a folder**. A *vault* is an ordinary folder with notes in it; choose the folder itself, not a file in it. An Obsidian vault opens as it is. **Look around in a sample** makes a small one in your Documents folder, with a guide inside.
 2. Click a note in the list of files, or press **Ctrl + P** and type part of its name.
 3. Write. A moment after you stop, the file is saved.
 
 You can have several vaults. **Ctrl + O** opens another; the start screen remembers the ones you have used.
+
+**The strip at the left** is always there. At the top are your files and the chat with AI. The arrow below them unfolds the rest: tags, search, bookmarks, today's note, a new canvas, templates, every command, a handwritten note and the map. At the bottom are the trash and the settings, and above them an arrow when there is a newer version. The name of the vault at the top shows and hides the files.
 
 ## On a phone or a tablet
 
@@ -21,7 +23,7 @@ Android 9 or later, with a 64-bit ARM processor, which nearly every device of th
 
 Everything in this manual works there too. What is different:
 
-- **The bar at the bottom** opens your files, finds a note, makes a new one, has every command and the chat. While you write it has the tools for writing; push it sideways for more.
+- **The bar at the bottom** finds a note, makes a new one and has every command. While you write it has the tools for writing; push it sideways for more.
 - **Hold** something for the menu a right-click would give. **Share** in that menu sends a file to another app.
 - **Two fingers** make text, PDFs, slides, canvases and the map larger or smaller.
 - **Back** closes what is on top, then goes to the page before, then leaves the app.
@@ -38,7 +40,7 @@ Atrium doesn't sync by itself. If the folder is the same on your computer and yo
 
 **When the theme changes**, the new one doesn't just appear: it pours down the window, splashes from where you pressed, beats like a heart, grows in cells, runs in as a heart line, falls as petals, opens as a flower, turns like blinds, or fades. *Each its own* gives every theme its own way, *Surprise me* a different one each time, and **None** switches it off. Press one to watch it.
 
-*Settings*, *Animation* sets how much else moves by itself. **Still** stops all of it.
+*Settings*, *Heartbeat and drops* sets how much else moves by itself. **Off** at the top takes all of it away: the pulse, the heart line and the drops beside the page. With everyday names the pulse is off from the start.
 
 ## Tabs and panes
 
@@ -102,7 +104,7 @@ Double-click an empty place for a new card and drag files in from the tree. Clic
 ## PDFs
 
 - Scroll with the wheel, zoom with **Ctrl** and the wheel, or with two fingers on the touchpad or the screen.
-- The first button opens the side strip: small pages, the table of contents, your highlights.
+- Above the page are its number, **Annotate** and the search. The **…** beside them has everything else: the side strip with small pages, the table of contents and your highlights, the size of the pages, printing, and opening the file elsewhere.
 - Type a page number in the field and press Enter to go there.
 - Pick words and choose a colour to **highlight** them. The words are saved as a quote with a link in a note beside the PDF, called *name highlights*. The PDF is never changed. Write what you like under the quote; delete the quote and the highlight is gone.
 - The two buttons beside the colours copy the words, or copy them as a quote with a link to the page.
@@ -115,8 +117,8 @@ A page of a PDF can stand in a note: `![[lecture.pdf#page=3]]`.
 
 *Settings*, *Plugins*, **Handwritten Notes** does what the Obsidian plugin of that name does:
 
-- The **pen** at the top right of a PDF, and above a PDF inside a note, opens it in your default PDF app. Write on it there and save; the page here follows.
-- The button beside it adds a page at the end: blank, lined, squared, or a template of your own.
+- **Annotate** at the top right of a PDF, and the pen above a PDF inside a note, opens it in your default PDF app. Write on it there and save; the page here follows.
+- The **…** beside it adds a page at the end: blank, lined, squared, or a template of your own.
 - *Pen: new handwritten note* among the commands makes a PDF to write on, by itself or placed in the open note. The *quick* ones ask nothing and use the template with the star.
 - Any PDF you put into the templates folder becomes a template. Templates and settings of the plugin are taken over from the vault.
 
@@ -149,7 +151,7 @@ Slides are for looking at, not for changing. Animations and transitions aren't p
 
 ## AI
 
-*Chat with AI*, under the pencil at the left, or **Ctrl + J**. *Settings*, *AI* has the settings. **Off** takes away the button, the talks and the server; then Atrium makes no connections at all.
+The round face at the left, or **Ctrl + J**. *Settings*, *AI* has the settings. **Off** takes away the button, the talks and the server; then no model can be reached and none can reach Atrium.
 
 ### Talking here
 
@@ -181,7 +183,11 @@ With llama.cpp the talk works like llama.cpp's own page, but it is drawn by Atri
 
 **Under an answer** you can copy it, make a note of it, ask for another one, go on from there in a talk of its own, or take away everything from there on. Under your question you can also change it and send it once more. The answers you had before are kept: the arrows beside *2/3* go through them.
 
-**Speaking.** If the server has a model that writes down speech, such as Qwen3-ASR, there is a microphone beside the writing. Press it, speak, and press it again. The words are put where you write, so you can still change them.
+**Typing by voice.** With a key for Gemini there is a microphone beside the writing. Press it and speak: the words appear while you say them, and are corrected as the sentence goes on. Press it again, or **Esc**, to stop. Languages are recognised by themselves, also two in one sentence, such as Arabic and English. You can go on typing meanwhile; what you typed is never changed, and nothing is sent until you send it. The microphone is let go when you send, leave the talk or put the app in the background, and after a while without words.
+
+Your voice goes to Google (the model is `gemini-transcribe-live-1`) straight from your device, with your own key, and only while the microphone is red. On the free plan there are limits, and Google may use it to improve its products.
+
+If you talk with a llama.cpp server that has a model for speech, such as Qwen3-ASR, that one listens instead and nothing leaves your house: press the microphone, speak, press it again, and the words appear.
 
 **How it answers.** Temperature, Top K and the like are under *Settings*, *AI*. An empty field leaves the choice to the server, and shows what that is.
 
@@ -257,11 +263,27 @@ Ask the model, whoever answers: *Make a PDF about heart failure for L1 and put i
 
 Without a folder it goes beside the note, or into *PDFs*. Say what you want changed, and the model makes it again in place of the old one; the old one waits in the trash.
 
-What can be in it: headings, which also stand in the contents beside the document, lists, tables that go on over pages, numbered steps, chains with arrows, shaded boxes, code, formulas, links, and pictures. Arabic is set from right to left. Words can be searched and copied.
+**How it looks.** There are eleven designs, and the model picks one that suits the document, with a colour to go with it. Name one if you want it: *Make it a cheatsheet*, *the same in dark green*.
+
+| Design | For |
+| --- | --- |
+| Lecture | A handout with numbered sections |
+| Magazine | An article to read, with a large first letter |
+| Bold | A large title on colour |
+| Clean | Much white, headings in the margin |
+| Notebook | Study notes on dotted paper, with a marking pen |
+| Cards | One card for each section, for revision |
+| Report | A cover, contents and numbers |
+| Paper | Two columns, as in a journal |
+| Cheatsheet | Three dense columns on a sheet that lies |
+| Night | Light on dark, for a screen |
+| Classic | Plain |
+
+**What can be in it:** headings, lists, tables that go on over pages, steps and chains with arrows, maps of ideas, cards, large numbers, comparisons, timelines, lists of terms, charts (bars, columns, lines, rings), boxes for tips, warnings and key points, questions with their answers at the end, code, formulas, links, and pictures, also two side by side. Ask for what you miss: *Add a quiz*, *Show that as a chart*. Arabic is set from right to left. Words can be searched and copied.
 
 **Pictures** come from your vault, from a page of one of your documents (*put page 12 of lecture 3 into it*), or from Wikimedia Commons, where free ones are looked for with a few words. Fetching a picture from any other place on the web asks you first.
 
-*Settings*, *AI* chooses, under PDFs, the letters and the paper. If you connected a server that makes PDFs with `create_pdf`, you choose there which of the two does it.
+*Settings*, *AI* chooses, under PDFs, one design for all of them, the letters and the paper. If you connected a server that makes PDFs with `create_pdf`, you choose there which of the two does it.
 
 ## Touch
 
@@ -274,13 +296,23 @@ Everything grows when you use a finger or a pen. Press and hold for the menu, sw
 - **Trash:** deleted files go to the `.trash` folder of the vault, and can be brought back. In the settings you can choose the Windows Recycle Bin instead.
 - **Changed elsewhere:** if another program changes a file you are editing, both texts are kept, the other one as "name (other copy)".
 
-Atrium has no account and collects nothing. It only makes a connection when you use the AI, and then only to the servers you set up, and to search engines and web pages if you switched on Autopsy. To have the same notes on two devices, put the folder into OneDrive, Dropbox, Syncthing or Git; on Android, Syncthing does it best, because it keeps real files.
+Atrium has no account and collects nothing. It makes a connection when you use the AI, and then only to the servers you set up, and to search engines and web pages if you switched on Autopsy. When it opens it also asks GitHub which version is the newest; that can be switched off, see below. To have the same notes on two devices, put the folder into OneDrive, Dropbox, Syncthing or Git; on Android, Syncthing does it best, because it keeps real files.
+
+## Updates
+
+Each time Atrium opens, it asks GitHub whether there is a newer version. If there is one, an arrow appears at the bottom of the strip at the left. Press it: a ring shows how much has arrived, the file is checked against the sum that was published with it, and then the update starts by itself.
+
+- **Windows, installed:** the new version is put in place without questions, and Atrium opens again. Everything is saved first.
+- **Windows, portable:** the programs in the folder are changed, and Atrium opens again. `Atrium data` stays as it is.
+- **Android:** Android asks whether Atrium may be updated, and the first time whether Atrium may install apps. Allow both.
+
+*Settings*, *About and updates* switches the check at the start off, and below that **Check now** looks at once. If there is no internet, or the check fails for another reason, Atrium doesn't bother you with it; it is only written in the log. **Show the log** on the same page opens that.
 
 ## Settings
 
 **Ctrl + ,** opens them: nine themes and the way they change, movement (full, calm or still), the heart rate, blood cells beside the page, sounds, text size and typeface, folders, and every shortcut. Choose the **Obsidian** key set if your fingers know that one.
 
-Under *About* you can save all settings to a file and load them on another computer.
+Under *About and updates* you can save all settings to a file and load them on another computer.
 
 ## Where things are
 
@@ -288,7 +320,7 @@ Under *About* you can save all settings to a file and load them on another compu
 | --- | --- |
 | Your notes | The folder you opened |
 | Settings of that vault, open tabs | `.atrium` inside it |
-| Your settings, earlier versions, talks and their pictures, keys | `%APPDATA%\Atrium`, or `Atrium data` beside the program in the portable version. On Android inside the app, where no other app can read it |
+| Your settings, earlier versions, talks and their pictures, keys, the log (`log.txt`) | `%APPDATA%\Atrium`, or `Atrium data` beside the program in the portable version. On Android inside the app, where no other app can read it |
 
 `.obsidian` is read once for your folders, bookmarks and link style, and never written.
 
@@ -326,4 +358,7 @@ Atrium can also speak the language of the body, as its first versions did. *Sett
 - **A model can't be loaded.** The talk says what the server answered. Often another program is using the model that is in memory, or the graphics card has no room.
 - **Autopsy doesn't start.** Its settings say why. In the portable version `Autopsy.exe` has to lie beside `Atrium.exe`. Some virus scanners stop programs they don't know; allow it there.
 - **Searches find nothing.** Press *Try the engines* in the settings of Autopsy. Engines sometimes refuse a connection for a while; those that answer are enough.
-- **It feels heavy on an old computer.** *Settings*, *Animation*, *Movement*: **Still**.
+- **The microphone button says "Google's limit is reached".** The free plan allows only so much at a time. Wait a little, or look at the limits in Google AI Studio.
+- **The microphone is not allowed.** On Windows: *Settings*, *Privacy*, *Microphone*, and allow desktop apps. On Android: *Settings*, *Apps*, *Atrium*, *Permissions*.
+- **No arrow for an update, though there is one.** Press *Check now* in *About and updates* and look into the log. Versions before 1.4 can't update themselves: get 1.4 from the release page once.
+- **It feels heavy on an old computer.** *Settings*, *Heartbeat and drops*: **Off**.

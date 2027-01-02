@@ -121,6 +121,7 @@ pub fn overlays(a: atrium.app.App, mut u: atrium.ui.Ui) {
     if a.pal is .Some(p) { u.layer = 2; palette(mut u, p) }
     if a.menu is .Some(m) { u.layer = 3; menu(mut u, m) }
     drips(a, mut u)
+    hail(a, mut u)
 }
 
 priv fn menu(mut u: atrium.ui.Ui, m: atrium.app.Menu) {
@@ -349,7 +350,7 @@ priv fn modal(a: atrium.app.App, mut u: atrium.ui.Ui, m: atrium.app.Modal) {
 
 // ── Vitals ──────────────────────────────────────────────────────────────────────────────────
 
-const VITALS: [(str, str, str); 10] = [("look", "Look", "drop"), ("beat", "Heart and flow", "pulse"), ("write", "Writing", "cell"), ("ai", "Cyborgs", "cyborg"), ("ai-kin", "Tools and MCP", "tool"), ("ai-mcp", "MCP server", "server"), ("pros", "Prosthetics", "bone"), ("corpus", "This corpus", "body"), ("keys", "Keys", "keys"), ("about", "About", "vial")]
+const VITALS: [(str, str, str); 10] = [("look", "Look", "drop"), ("beat", "Heart and flow", "pulse"), ("write", "Writing", "cell"), ("ai", "Cyborgs", "cyborg"), ("ai-kin", "Tools and MCP", "tool"), ("ai-mcp", "MCP server", "server"), ("pros", "Prosthetics", "bone"), ("corpus", "This corpus", "body"), ("keys", "Keys", "keys"), ("about", "About and updates", "vial")]
 pub const THEMES: [(str, str, str); 9] = [
     ("rose", "Rosewater", "Pink and white"), ("noir", "Black rose", "Pink and black"),
     ("oxblood", "Oxblood", "Deep red, for evenings"), ("chalk", "Smear", "A stained slide, bright"), ("arterial", "Arterial", "Full, oxygen-rich red"), ("venous", "Venous", "Blue going home"),
@@ -393,12 +394,21 @@ priv fn vitals(a: atrium.app.App, mut u: atrium.ui.Ui, t: str) {
     let cy = top - at
     match t {
         "beat" => {
-            cy += choice(a, mut u, vx, cy, vw, "motion", "Movement", "Everything that moves on its own.", [("full", "Full"), ("calm", "Calm"), ("still", "Still")])
-            cy += slider(a, mut u, vx, cy, vw, "bpm", "Resting heart rate", "How fast the heart beats when you aren't typing.", 40.0, 100.0, 1.0, " bpm")
-            cy += choice(a, mut u, vx, cy, vw, "effort", "Heart feels your writing", "The rate climbs while you write quickly and settles when you stop.", [("on", "On"), ("off", "Off")])
-            cy += choice(a, mut u, vx, cy, vw, "flow", "Cells beside the page", "Faint blood cells drifting in the margins.", [("off", "Off"), ("calm", "Faint"), ("rich", "Clear")])
-            cy += slider(a, mut u, vx, cy, vw, "flow_speed", "Flow speed", "", 0.25, 3.0, 0.25, "x")
-            cy += choice(a, mut u, vx, cy, vw, "sound", "Sounds", "A heartbeat when a cell is saved.", [("off", "Off"), ("on", "On")])
+            cy += choice(a, mut u, vx, cy, vw, "alive", "Heart and flow", "Off: nothing beats and nothing drifts, anywhere.", [("on", "On"), ("off", "Off")])
+            if atrium.app.pref(a, "alive") == "on" {
+                let beats = atrium.app.beats(a)
+                let h = label(mut u, vx, cy, vw - 120.0, "Heartbeat", "The heart in the corner and the line of the pulse below.")
+                let _ = u.choose([("On", beats, atrium.app.Msg.Set { key: "beat", val: "on" }), ("Off", !beats, atrium.app.Msg.Set { key: "beat", val: "off" })], vx + vw - 2.0, cy + 6.0)
+                cy += h
+                if beats {
+                    cy += slider(a, mut u, vx, cy, vw, "bpm", "Resting heart rate", "How fast the heart beats when you aren't typing.", 40.0, 100.0, 1.0, " bpm")
+                    cy += choice(a, mut u, vx, cy, vw, "effort", "Heart feels your writing", "The rate climbs while you write quickly and settles when you stop.", [("on", "On"), ("off", "Off")])
+                }
+                cy += choice(a, mut u, vx, cy, vw, "flow", "Cells beside the page", "Faint blood cells drifting in the margins.", [("off", "Off"), ("calm", "Faint"), ("rich", "Clear")])
+                if atrium.app.flows(a) { cy += slider(a, mut u, vx, cy, vw, "flow_speed", "Flow speed", "", 0.25, 3.0, 0.25, "x") }
+                cy += choice(a, mut u, vx, cy, vw, "sound", "Sounds", "A heartbeat when a cell is saved.", [("off", "Off"), ("on", "On")])
+            }
+            cy += choice(a, mut u, vx, cy, vw, "motion", "Movement", "Cards, changes of theme and everything else that moves on its own.", [("full", "Full"), ("calm", "Calm"), ("still", "Still")])
         },
         "write" => {
             cy += slider(a, mut u, vx, cy, vw, "size", "Text size", "", 13.0, 24.0, 1.0, " px")
@@ -416,6 +426,15 @@ priv fn vitals(a: atrium.app.App, mut u: atrium.ui.Ui, t: str) {
         "ai-mcp" => { cy += server(a, mut u, vx, cy, vw) },
         "corpus" => {
             let n = atrium.app.clock(a)
+            let bx = vx
+            let doors: Vec<(str, atrium.app.Msg)> = [("Open another corpus", .Pick("open"))]
+            if !a.root.is_empty() { doors.push(("Show in Explorer", .Reveal(""))); doors.push(("Close this corpus", .Leave)) }
+            for b in doors {
+                let bw = u.measure(vein.SOFT_BOLD, 13.5, u.say(b.0)) + 30.0
+                if bx + bw > vx + vw + 2.0 && bx > vx { bx = vx; cy += if u.touch { 50.0 } else { 42.0 } }
+                bx += u.words(b.0, bx, cy, false, b.1.clone()) + 8.0
+            }
+            cy += if u.touch { 62.0 } else { 54.0 }
             cy += typed(a, mut u, vx, cy, vw, "new_dir", "New cells go in", "A vessel, empty for the top, or . for beside the open cell.")
             cy += typed(a, mut u, vx, cy, vw, "attach_dir", "Pictures and files go in", "Where pasted and dropped files are kept.")
             cy += typed(a, mut u, vx, cy, vw, "stem_dir", "Stem cells live in", "Every cell in this vessel can be inserted as a template.")
@@ -452,9 +471,10 @@ priv fn vitals(a: atrium.app.App, mut u: atrium.ui.Ui, t: str) {
         "about" => {
             let _ = u.word(vein.SOFT_HEAVY, 17.0, "Atrium ${atrium.app.VERSION}", vx, cy + 10.0, vw, ink)
             cy += 34.0
+            if !a.fresh.file.is_empty() { cy += updates(a, mut u, vx, cy, vw) }
             for p in ABOUT { cy += u.para(vein.SOFT, 14.0, u.say(p), vx, cy, vw, soft) + 12.0 }
             let bx = vx
-            let doors: Vec<(str, atrium.app.Msg)> = [("Show the welcome cards", .Tour(0)), ("Save settings to a file", .Do("prefs-out")), ("Load settings", .Do("prefs-in"))]
+            let doors: Vec<(str, atrium.app.Msg)> = [("Show the welcome cards", .Tour(0)), ("Save settings to a file", .Do("prefs-out")), ("Load settings", .Do("prefs-in")), ("Show the log", .Do("log"))]
             if a.droid { doors.push(("Licences", .Do("licences"))) }
             for b in doors {
                 let bw = u.measure(vein.SOFT_BOLD, 13.5, b.0) + 30.0
@@ -475,6 +495,20 @@ priv fn vitals(a: atrium.app.App, mut u: atrium.ui.Ui, t: str) {
         },
     }
     u.close(key, cy + at - top + 30.0)
+}
+
+/// Whether new versions are looked for, and looking for one now. A check that fails says nothing here:
+/// it is in the log.
+priv fn updates(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f32 {
+    let f = a.fresh
+    let cy = y + choice(a, mut u, x, y, w, "news", "Check for updates automatically", "Each time Atrium opens. A new version shows as an arrow at the bottom left.", [("on", "On"), ("off", "Off")])
+    let what = if f.stage == 2 { "${f.part()}%" } else if f.stage == 3 { "Starting" } else if f.stage == 1 { "Update now" } else if f.ask != 0 { "Checking" } else { "Check now" }
+    let help = if f.stage > 0 { "Atrium ${f.ver} is out." } else if f.newest { "You have the newest version. Checked at ${atrium.clock.format(atrium.clock.at(f.looked, a.zone), "HH:mm")}." } else { "" }
+    let bw = u.measure(vein.SOFT_BOLD, 13.5, what) + 30.0
+    let h = label(mut u, x, cy, w - bw - 20.0, "Check for updates now", help)
+    let quiet = f.stage > 1 || (f.stage == 0 && f.ask != 0)
+    let _ = u.words(what, x + w - bw, cy + 2.0, f.stage == 1, if quiet { .Nothing } else if f.stage == 1 { .Do("update") } else { .Do("update-check") })
+    cy + std.f32.max(h, if u.touch { 50.0 } else { 42.0 }) + 8.0 - y
 }
 
 /// On or off, for settings that travel with the corpus.

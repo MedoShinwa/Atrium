@@ -5,3 +5,5 @@ attic/
 t.sh
 tt.sh
 *.wasm
+__pycache__/
+*.pyc

@@ -1,7 +1,7 @@
 /// The one state of the app and the messages that change it.
 namespace atrium.app
 
-pub const VERSION: str = "1.3.1"
+pub const VERSION: str = "1.4.0"
 
 pub struct Recent { path: str, name: str }
 
@@ -137,7 +137,6 @@ pub struct App {
     zone: i64
     bpm: f64
     typed: Vec<f64>
-    month: i64
     page_top: str
     recent_open: Vec<str>
     fx: Vec<Fx>
@@ -146,11 +145,13 @@ pub struct App {
     /// The greeting: since when its card is there (below zero: from the next picture on), from
     /// which side it came, when the names were last changed, and where and when it was touched.
     tour_t: f64
-    tour_dir: f32
     tour_set: f64
     tour_hit: (f64, f32, f32)
     /// The plugin whose settings are unfolded.
     plug: str
+    fresh: Fresh
+    /// When something worked that deserves a large tick, and what it was.
+    hail: (f64, str)
 }
 
 /// Another server of tools, as the settings show it.
@@ -212,6 +213,8 @@ pub enum Msg {
     NewVessel(str)
     NewDish(str)
     MenuFile(str)
+    /// Everything for an open PDF or presentation that has no button of its own.
+    MenuPdf(str)
     MenuDir(str)
     MenuTab { g: u64, i: u64 }
     MenuSort
@@ -273,8 +276,6 @@ pub enum Msg {
     PropPart { path: str, key: str, i: u64 }
     PropMore { path: str, key: str }
     Daily
-    DrawOn(i64)
-    Month(i64)
     Stem(str)
     Edit { cmd: str, arg: str }
     CircOpt(str)
@@ -331,6 +332,15 @@ pub enum Msg {
     Save
 }
 
+/// A newer version of the app, when there is one. `stage`: 0 none, 1 there is one, 2 on its way here,
+/// 3 about to start. `sum` is the SHA-256 that its file must have. `file` is what this system takes of a
+/// version; without one nothing is asked. `house` is where the versions of Atrium are published. `ask` and `load` are the numbers of the check and of the
+/// download, `hold` what came and isn't written yet, `due` when to check next.
+pub struct Fresh { stage: u8 = 0, house: str = "https://github.com/MedoShinwa/Atrium", ver: str = "", url: str = "", size: u64 = 0, sum: str = "", got: u64 = 0, looked: f64 = 0.0, newest: bool = false, file: str = "", tag: str = "", ask: u64 = 0, load: u64 = 0, hold: Vec<u8> = Vec.new<u8>(), due: f64 = 0.0, tried: f64 = 0.0, since: f64 = 0.0, begun: bool = false }
+
+/// How much of it is here, in per cent.
+pub fn Fresh.part(f: Fresh) -> u64 { if f.size == 0 { 0 } else { std.num.min(f.got * 100 / f.size, 100) } }
+
 pub fn App.new() -> App {
     App {
         stage: .Welcome, ix: atrium.index.Index.new(), root: "", name: "", total: 0, recents: [], prefs: Map.new(), conf: Map.new(), keys: Map.new(), pulses: [], graft: Map.new(),
@@ -339,7 +349,7 @@ pub fn App.new() -> App {
         assay: "", found: [], found_bad: "", found_rev: 0, folded: Map.new(), more_links: false, marker_q: "",
         menu: .None, pal: .None, modal: .None, binding: "", drips: [],
         circ: atrium.graph.Graph.new(), caps: atrium.graph.Graph.new(), circ_opts: atrium.graph.Opts.new(), circ_q: "", circ_panel: false, caps_depth: 1, caps_of: "", boards: [], pdfs: [], show_ink: 0, papers: [],
-        dirty: Map.new(), saving: 0, now: 0.0, zone: 0, bpm: 60.0, typed: [], month: 0, page_top: "", recent_open: [], fx: [], ready_rev: 0, cyb: Cyb {}, tour_t: -1.0, tour_dir: 0.0, tour_set: -100000.0, tour_hit: (-100000.0, 0.0, 0.0), plug: "",
+        dirty: Map.new(), saving: 0, now: 0.0, zone: 0, bpm: 60.0, typed: [], page_top: "", recent_open: [], fx: [], ready_rev: 0, cyb: Cyb {}, tour_t: -1.0, tour_set: -100000.0, tour_hit: (-100000.0, 0.0, 0.0), plug: "", fresh: Fresh {}, hail: (0.0, ""),
     }
 }
 
@@ -348,18 +358,21 @@ pub fn fx(mut a: App, name: str, move args: Vec<str>) { a.fx.push(Fx { name: nam
 // ── Preferences ─────────────────────────────────────────────────────────────────────────────
 
 /// Every global preference and what it is until someone changes it.
-pub const PREFS: [(str, str); 84] = [
+pub const PREFS: [(str, str); 90] = [
     ("theme", "oxblood"), ("hue", "355"), ("motion", "full"), ("flow", "calm"), ("flow_speed", "1"), ("bpm", "64"), ("sound", "off"),
     ("font", "soft"), ("size", "16"), ("width", "74"), ("lines", "off"), ("breaks", "on"), ("mode", "live"), ("keys", "atrium"),
     ("effort", "on"), ("props", "show"), ("touchbar", "auto"), ("pdf", "paper"), ("trash", "spleen"), ("sort", "name"),
     ("zoom", "1"), ("lw", "272"), ("rw", "290"), ("names", "plain"), ("toured", ""), ("turn", "each"), ("follow", "on"), ("hand", "on"),
+    // Whether anything beats or drifts at all, whether the heart does (empty: with the names of the body),
+    // whether the strip at the left is unfolded, and whether newer versions are looked for.
+    ("alive", "on"), ("beat", ""), ("rail", "shut"), ("news", "on"), ("ran", ""),
     // Cyborgs: who answers, where, and what they may do.
     ("ai", "on"), ("ai_kind", "claude"), ("ai_url", ""), ("ai_model", "claude-sonnet-5-6"), ("ai_model_open", ""), ("ai_model_gemini", "gemini-3.8-flash"), ("ai_google", ""), ("ai_tools", "on"), ("ai_write", "on"),
     ("ai_pages", "auto"), ("ai_sharp", "medium"), ("ai_sees", "auto"), ("ai_pdf", ""), ("ai_servers", ""), ("ai_off", ""), ("ai_free", ""), ("ai_ask", "auto"), ("ai_fold", "on"), ("ai_fold_at", "80"), ("ai_fold_keep", "10"), ("ai_rounds", "60"), ("ai_think", ""), ("ai_temp", ""), ("ai_top_k", ""), ("ai_top_p", ""), ("ai_min_p", ""), ("ai_repeat", ""), ("ai_presence", ""), ("ai_frequency", ""), ("ai_most", ""), ("ai_json", ""), ("ai_title", "line"), ("ai_stats", "on"), ("ai_side", "on"), ("ai_enter", "on"), ("ai_fav", ""), ("ai_ear", ""), ("ai_lang", ""), ("mcp", "off"), ("mcp_port", "7400"), ("mcp_who", "net"), ("ai_gateway", ""),
     // Autopsy, the search engine for the web: how it searches, or where another one runs.
     ("ai_web", "off"), ("ai_web_far", ""), ("ai_web_fan", "3"), ("ai_web_count", "8"), ("ai_web_safe", "moderate"), ("ai_web_lang", ""), ("ai_web_own", "on"), ("ai_web_ways", ""), ("ai_web_port", "8867"), ("ai_web_off", ""),
     // PDFs: who makes them, on what paper, in which letters, and where the pictures come from.
-    ("ai_press", "own"), ("pdf_paper", "letter"), ("pdf_letters", "arial"), ("ai_images", ""),
+    ("ai_press", "own"), ("pdf_paper", "letter"), ("pdf_letters", "design"), ("pdf_design", ""), ("ai_images", ""),
 ]
 
 /// Settings that travel with the corpus.
@@ -384,6 +397,12 @@ pub fn conf(a: App, k: str) -> str {
     for p in CONF { if p.0 == k { return p.1.clone() } }
     ""
 }
+
+/// Whether the heart beats: as it was set, else only with the names of the body.
+pub fn beats(a: App) -> bool { pref(a, "alive") == "on" && match pref(a, "beat") { "on" => true, "off" => false, _ => !is_plain(a) } }
+
+/// Whether cells drift beside the page.
+pub fn flows(a: App) -> bool { pref(a, "alive") == "on" && pref(a, "flow") != "off" }
 
 pub fn is_dark(a: App) -> bool {
     let t = pref(a, "theme")
@@ -448,6 +467,8 @@ pub fn here_note(a: App) -> Option<u64> {
 pub fn ext_of(p: str) -> str { atrium.txt.ext(p) }
 
 pub fn icon_of(p: str) -> str {
+    // Four names have an organ for their file.
+    match std.text.lower(atrium.txt.stem(p)) { "heart" => return "organ-heart", "brain" => return "organ-brain", "lung" => return "organ-lung", "liver" => return "organ-liver", _ => () }
     match atrium.md.media_of(atrium.txt.ext(p)) {
         .Note => "cell", .Canvas => "dish", .Pdf => "film", .Slides => "slides", .Image => "image", .Audio => "audio", .Video => "video", .Other => "file",
     }

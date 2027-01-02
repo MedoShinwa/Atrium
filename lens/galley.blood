@@ -1,36 +1,18 @@
 /// The galley: turns the markup a model writes into laid out pages. Headings, lists, tables that run
-/// over pages, code in its dark window, numbered steps, chains, boxes, formulas and pictures, in
-/// either direction. The look is the one of the PDF tools this grew out of.
+/// over pages, code in its window, numbered steps, chains, boxes, charts, formulas and pictures, in
+/// either direction. How all of it looks is up to the design; see design.blood.
 namespace atrium.press
 
-/// What to make. `pictures` are those the text names, by the name it uses; `kind` is 0 for Arial,
-/// 1 for the app's own soft letters and 2 for a book face.
-pub struct Order { title: str, text: str, w: f32, h: f32, kind: u8, pictures: Map<str, Plate> }
+/// What to make. `pictures` are those the text names, by the name it uses; `kind` is 0 for the letters
+/// of the design, 1 for Arial, 2 for the app's own soft ones, 3 for a book face and 4 for Times.
+/// `design` and `tone`, its colour, may be empty; then the title decides. `across` turns the paper on
+/// its side, `cols` is a number of columns or 0, `contents` lists the headings after the title.
+pub struct Order { title: str, text: str, w: f32, h: f32, kind: u8, pictures: Map<str, Plate>, sub: str = "", design: str = "", tone: str = "", across: bool = false, cols: u64 = 0, contents: bool = false, when: str = "" }
 
-const BRAND: u32 = 0xFF1F4E79
 const ZEBRA: u32 = 0xFFEAF1F8
 const BORDER: u32 = 0xFFB7C9DB
-const MUTED: u32 = 0xFF6B7280
 const INK: u32 = 0xFF000000
 const GREEN: u32 = 0xFF1E7B34
-const MARKED: u32 = 0xFFFFF2A8
-
-const CODE_BG: u32 = 0xFF030604
-const CODE_EDGE: u32 = 0xFF1B5E2A
-const CODE_LABEL: u32 = 0xFF5BD66B
-const NEON: u32 = 0xFF39FF14
-const NEON_DIM: u32 = 0xFF1FA33A
-const NEON_COMMENT: u32 = 0xFF2A8F3F
-
-const STEPS: [u32; 5] = [0xFF6C4BF0, 0xFFD02C8C, 0xFF14B8C5, 0xFFF25C19, 0xFFF5B800]
-const CHAIN: [u32; 5] = [0xFF4A1E3E, 0xFF8E5A84, 0xFF4A1E3E, 0xFF8E5A84, 0xFFD9587A]
-const ARROW: u32 = 0xFFD9587A
-
-const EDGE: f32 = 72.0
-
-/// Letters of a style: plain, bold, slanted, both, and the ones for code.
-@derive(Copy)
-struct Set { r: u8, b: u8, i: u8, z: u8 }
 
 /// Text without its marks, and what the marks said.
 struct Rich { s: str, runs: Vec<Run>, tex: Vec<str>, links: Vec<str> }
@@ -49,7 +31,15 @@ const SUP: u32 = 64
 /// A paragraph ready to be put somewhere.
 struct Slab { s: str, t: vein.Laid, tex: Vec<vein.Formula>, links: Vec<str> }
 
-struct Galley { p: Press, set: Set, y: f32, bottom: f32, wide: f32, title: str, keys: Vec<(str, str)>, says: Map<u64, str>, order: Order }
+/// Where the next thing goes. Pages have `cols` columns, each from `left` and `wide`; `begin` is where
+/// they start on this page, `top` where they start on the others. `side` is a margin beside the text
+/// for headings, and `hung` how far down the last one in it reaches. `card` is a box that lies under
+/// everything until the section ends: what was drawn before it, and where it starts.
+struct Galley {
+    p: Press, d: Design, y: f32, top: f32, begin: f32, bottom: f32, left: f32, wide: f32, lane: f32, edge: f32, gap: f32, side: f32, cols: u64, col: u64, rtl: bool
+    hung: f32, card: Option<(u64, f32, u32)>, nums: (u64, u64), parts: u64, base: u64, answers: Vec<(u64, str)>, asked: u64, toc: Option<(u64, f32, f32, f32, bool)>
+    title: str, keys: Vec<(str, str)>, says: Map<u64, str>, order: Order
+}
 
 // ── Marks inside a line ─────────────────────────────────────────────────────────────────────
 
@@ -123,6 +113,8 @@ fn weave(mut o: Rich, s: str, how: u32, link: u64, depth: u64) {
             else if starts(t, i, b"<i>") { if find_in(t, i + 3, b"</i>") is .Some(e) { got = .Some((i + 3, e, e + 4, SLANT)) } }
         }
         if got is .Some(g) { o.push(s[from..i], how, link, -1); weave(mut o, s[g.0..g.1].clone(), how | g.3, link, depth + 1); i = g.2; from = i; continue }
+        // Some models write $$…$$ in the middle of a line.
+        if starts(t, i, b"\x24\x24") { if find_in(t, i + 2, b"\x24\x24") is .Some(e) { if e > i + 2 { o.push(s[from..i], how, link, -1); o.tex.push(s[i + 2..e].trim().clone()); let k = o.tex.len().to_i64() - 1; o.push("\u{FFFC}", how, link, k); i = e + 2; from = i; continue } } }
         // Formulas: $…$ with nothing blank at its edges, and \(…\).
         if c == '$' && i + 1 < t.len() && t[i + 1] != ' ' && t[i + 1] != '$' {
             let e = i + 1
@@ -179,9 +171,11 @@ pub fn bare(s: str) -> str { rich(s).s.replace("\u{FFFC}", "") }
 
 /// How a paragraph looks.
 @derive(Copy)
-struct Look { size: f32, lead: f32, c: u32, bold: bool, slant: bool, align: u8 }
+struct Look { size: f32, lead: f32, c: u32, bold: bool = false, slant: bool = false, align: u8 = 0, head: bool = false }
 
-const BODY: Look = Look { size: 11.0, lead: 16.0, c: INK, bold: false, slant: false, align: 0 }
+/// Plain text of this design; and the same smaller or larger, for what stands in boxes.
+fn Galley.body(g: Galley) -> Look { Look { size: g.d.size, lead: g.d.lead, c: g.d.ink } }
+fn Galley.part(g: Galley, k: f32) -> Look { Look { size: g.d.size * k, lead: g.d.size * k * 1.36, c: g.d.ink } }
 
 fn Galley.slab(mut g: Galley, mut f: vein.Fonts, text: str, k: Look, width: f32) -> Slab {
     let r = rich(clean(text))
@@ -189,11 +183,13 @@ fn Galley.slab(mut g: Galley, mut f: vein.Fonts, text: str, k: Look, width: f32)
     let tex: Vec<vein.Formula> = []
     for x in r.runs {
         let (b, i) = (k.bold || x.how & BOLD != 0, k.slant || x.how & SLANT != 0)
-        let face = if x.how & CODE != 0 { if b { vein.MONO_BOLD } else { vein.MONO } } else if b && i { g.set.z } else if b { g.set.b } else if i { g.set.i } else { g.set.r }
+        let set = if k.head { g.d.head } else { g.d.text }
+        let face = if x.how & CODE != 0 { if b { vein.MONO_BOLD } else { vein.MONO } } else if b && i { set.z } else if b { set.b } else if i { set.i } else { set.r }
         let small = x.how & (SUB | SUP) != 0
         let size = if x.how & CODE != 0 { k.size * 0.92 } else if small { k.size * 0.7 } else { k.size }
-        let c = if x.link > 0 && k.c != 0xFFFFFFFF { BRAND } else if x.how & CODE != 0 && k.c == INK { GREEN } else { k.c }
-        let st = vein.Sty { back: if x.how & MARK != 0 { MARKED } else { 0 }, line: (if x.link > 0 { vein.UNDER } else { 0 }) | (if x.how & STRIKE != 0 { vein.STRIKE } else { 0 }), link: x.link.to_u32(), lift: if x.how & SUP != 0 { k.size * 0.36 } else if x.how & SUB != 0 { -k.size * 0.16 } else { 0.0 }, ..vein.Sty.new(face, size, c) }
+        let plain = k.c == g.d.ink
+        let c = if x.link > 0 && plain { g.d.art } else if x.how & CODE != 0 && plain { if g.d.title == 0 { GREEN } else { g.d.second } } else { k.c }
+        let st = vein.Sty { back: if x.how & MARK != 0 && plain { g.marker() } else { 0 }, line: (if x.link > 0 { vein.UNDER } else { 0 }) | (if x.how & STRIKE != 0 { vein.STRIKE } else { 0 }), link: x.link.to_u32(), lift: if x.how & SUP != 0 { k.size * 0.36 } else if x.how & SUB != 0 { -k.size * 0.16 } else { 0.0 }, ..vein.Sty.new(face, size, c) }
         if x.tex >= 0 {
             let m = vein.formula(mut f, r.tex[x.tex.to_u64()], k.size * 1.02, false)
             spans.push(vein.Span { from: x.from, to: x.to, sty: st, obj: tex.len().to_i64(), w: m.w + 1.5, h: m.h, d: m.d })
@@ -202,10 +198,16 @@ fn Galley.slab(mut g: Galley, mut f: vein.Fonts, text: str, k: Look, width: f32)
         }
         spans.push(vein.Span.text(x.from, x.to, st))
     }
-    if spans.len() == 0 { spans.push(vein.Span.text(0, r.s.len(), vein.Sty.new(g.set.r, k.size, k.c))) }
+    if spans.len() == 0 { spans.push(vein.Span.text(0, r.s.len(), vein.Sty.new(if k.head { g.d.head.r } else { g.d.text.r }, k.size, k.c))) }
     let t = vein.lay(mut f, r.s, spans, vein.How { lead: k.lead / k.size, align: k.align, ..vein.How.new(width) })
     Slab { s: r.s, t, tex, links: r.links }
 }
+
+/// The colour of a marking pen.
+fn Galley.marker(g: Galley) -> u32 { if light(g.d.paper) > 0.3 { 0xFFFFF2A8 } else { 0xFF5B4B12 } }
+
+/// Puts all of a slab on the page.
+fn Galley.all(mut g: Galley, f: vein.Fonts, s: Slab, x: f32, y: f32) { g.put(f, s, 0, s.t.lines.len(), x, y, 0) }
 
 /// Puts the lines `a` to `z` of a slab on the page, with its formulas and links.
 fn Galley.put(mut g: Galley, f: vein.Fonts, s: Slab, a: u64, z: u64, x: f32, y: f32, glow: u32) {
@@ -256,22 +258,66 @@ pub fn slug(s: str) -> str {
 
 // ── Pages ───────────────────────────────────────────────────────────────────────────────────
 
-fn Galley.next(mut g: Galley) { g.p.turn(); g.y = EDGE }
+/// Where the column of now begins, and the next ones after it. Arabic pages are read from the right.
+fn Galley.seat(mut g: Galley) {
+    let k = if g.rtl { g.cols - 1 - g.col } else { g.col }
+    g.left = g.edge + (if g.rtl { 0.0 } else { g.side }) + k.to_f32() * (g.lane + g.gap) + (if g.wide < g.lane - 1.0 { 18.0 } else { 0.0 })
+}
 
-/// Goes on a new page when less than `h` is left on this one.
-fn Galley.need(mut g: Galley, h: f32) { if g.y + h > g.bottom && g.y > EDGE + 1.0 { g.next() } }
+/// What lies on a page before anything else does.
+fn Galley.sheet(mut g: Galley) {
+    let (w, h, c) = (g.p.w, g.p.h, g.d.line)
+    if g.d.paper != 0xFFFFFFFF { let q = g.d.paper; g.p.rect(0.0, 0.0, w, h, q) }
+    if g.d.back == 1 {
+        g.p.dotted(17.0, mix(c, 0xFFFFFFFF, 0.1))
+        let x = if g.rtl { w - g.edge + 22.0 } else { g.edge - 22.0 }
+        g.p.rect(x, 0.0, 1.0, h, mix(g.d.second, 0xFFFFFFFF, 0.55))
+    }
+}
+
+/// The next column, or the next page.
+fn Galley.next(mut g: Galley) {
+    let c = g.card
+    if c is .Some(k) { g.lay_card(k.0, k.1, k.2) }
+    if g.col + 1 < g.cols { g.col += 1; g.seat(); g.y = g.begin } else {
+        g.p.turn()
+        g.sheet()
+        g.col = 0
+        g.begin = g.top
+        g.hung = 0.0
+        g.seat()
+        g.y = g.top
+    }
+    if c is .Some(k) { g.card = .Some((g.p.here(), g.y, k.2)); g.y += 14.0 }
+}
+
+/// Goes on in the next place when less than `h` is left in this one.
+fn Galley.need(mut g: Galley, h: f32) { if g.y + h > g.bottom && !g.fresh() { g.next() } }
+
+/// Whether nothing stands in this column yet.
+fn Galley.fresh(g: Galley) -> bool { g.y <= (if g.card is .Some(c) { c.1 + 14.0 } else { g.begin }) + 1.0 }
+
+/// Where the column is: pages and columns counted together.
+fn Galley.spot(g: Galley) -> u64 { g.p.at() * 8 + g.col }
+
+/// The room from the top of a whole column to its end.
+fn Galley.tall(g: Galley) -> f32 { g.bottom - g.top - (if g.card is .Some(_) { 14.0 } else { 0.0 }) }
+
+/// The same place counted from the other side, for text that is read from the right.
+fn Galley.flip(g: Galley, x: f32, w: f32, rtl: bool) -> f32 { if rtl { 2.0 * g.left + g.wide - x - w } else { x } }
 
 /// A paragraph that may run over pages. No line stays alone at the foot or the head of one.
-fn Galley.flow(mut g: Galley, f: vein.Fonts, s: Slab, x: f32) {
+fn Galley.flow(mut g: Galley, f: vein.Fonts, s: Slab, in_: f32) {
     let n = s.t.lines.len()
     let a: u64 = 0
     while a < n {
         let z = a
         while z < n && g.y + s.t.lines[z].y + s.t.lines[z].h - s.t.lines[a].y <= g.bottom + 0.5 { z += 1 }
-        if z < n && z - a < 2 && g.y > EDGE + 1.0 { g.next(); continue }
+        if z < n && z - a < 2 && !g.fresh() { g.next(); continue }
         if z < n && n - z == 1 && z - a > 2 { z -= 1 }
         if z == a { z = a + 1 }
-        g.put(f, s, a, z, x, g.y, 0)
+        let (x, y) = (g.left + in_, g.y)
+        g.put(f, s, a, z, x, y, 0)
         g.y += s.t.lines[z - 1].y + s.t.lines[z - 1].h - s.t.lines[a].y
         a = z
         if a < n { g.next() }
@@ -288,6 +334,265 @@ fn Galley.word_in(mut g: Galley, mut f: vein.Fonts, s: str, face: u8, size: f32,
     let w: f32 = 0.0
     for p in t.pieces { left = std.f32.min(left, p.x); w += p.w }
     g.p.text(f, s, t, x - left - (match align { 1 => w / 2.0, 2 => w, _ => 0.0 }), base - t.lines[0].base)
+}
+
+/// As much of a line as fits into `most`.
+fn short(mut f: vein.Fonts, s: str, face: u8, size: f32, most: f32) -> str {
+    if f.width(face, size, s) <= most { return s.clone() }
+    let n = s.len()
+    while n > 1 && f.width(face, size, "${s[0..n]}…") > most { n = std.text.floor_char_boundary(s, n - 1) }
+    "${s[0..n].trim()}…"
+}
+
+// ── How it begins ───────────────────────────────────────────────────────────────────────────
+
+/// The title of the document, and whatever the design puts around it.
+fn Galley.opening(mut g: Galley, mut f: vein.Fonts) {
+    let (w, h, e, d) = (g.p.w, g.p.h, g.edge, g.d)
+    let (title, sub) = (g.title.clone(), g.order.sub.clone())
+    // Long titles are set smaller, so that none of them fills a page.
+    let n = bare(title).len()
+    let k: f32 = if n > 120 { 0.62 } else if n > 80 { 0.72 } else if n > 48 { 0.86 } else { 1.0 }
+    if w < 500.0 { k *= 0.8 }
+    let all = w - 2.0 * e
+    g.p.mark(title, 0, g.y, "top")
+    match d.title {
+        // A band of light colour across the page, with a strong one at the side where reading begins.
+        1 => {
+            let t = g.slab(mut f, title, Look { size: 26.0 * k, lead: 31.0 * k, c: d.deep, bold: true, head: true }, all)
+            let s = g.slab(mut f, sub, Look { size: 12.0, lead: 17.0, c: d.ink }, all)
+            let band = 46.0 + t.t.h + (if sub.is_empty() { 0.0 } else { 7.0 + s.t.h }) + 24.0
+            g.p.rect(0.0, 0.0, w, band, d.tint)
+            g.p.rect(if g.rtl { w - 10.0 } else { 0.0 }, 0.0, 10.0, band, d.art)
+            g.all(f, t, e, 46.0)
+            if !sub.is_empty() { g.all(f, s, e, 53.0 + t.t.h) }
+            g.y = band + 22.0
+        },
+        // As a magazine begins an article.
+        2 => {
+            let t = g.slab(mut f, title, Look { size: 34.0 * k, lead: 39.0 * k, c: d.ink, bold: true, head: true }, all)
+            let s = g.slab(mut f, sub, Look { size: 14.5, lead: 21.0, c: d.mute, slant: true }, all)
+            g.p.rect(if t.t.rtl { w - e - 54.0 } else { e }, 74.0, 54.0, 6.0, d.art)
+            g.all(f, t, e, 94.0)
+            g.y = 94.0 + t.t.h + 8.0
+            if !sub.is_empty() { let y = g.y; g.all(f, s, e, y); g.y += s.t.h + 8.0 }
+            let y = g.y + 6.0
+            g.p.rect(e, y, all, 0.7, d.line)
+            g.y = y + 20.0
+        },
+        // A block of colour up to the edges of the paper.
+        3 => {
+            let on = over(d.art)
+            let t = g.slab(mut f, title, Look { size: 37.0 * k, lead: 41.0 * k, c: on, bold: true, head: true }, all * 0.9)
+            let s = g.slab(mut f, sub, Look { size: 13.5, lead: 19.0, c: mix(on, d.art, 0.15) }, all * 0.8)
+            let band = std.f32.max(58.0 + t.t.h + (if sub.is_empty() { 0.0 } else { 10.0 + s.t.h }) + 38.0, 168.0)
+            g.p.rect(0.0, 0.0, w, band, d.art)
+            let far = if g.rtl { 0.0 } else { w }
+            let way: f32 = if g.rtl { 1.0 } else { -1.0 }
+            g.p.dot(far + way * 24.0, 20.0, 128.0, on & 0x00FFFFFF | 0x1E000000)
+            g.p.dot(far + way * 150.0, band + 6.0, 66.0, on & 0x00FFFFFF | 0x19000000)
+            g.p.rect(0.0, band, w, h - band, d.paper)
+            g.p.rect(0.0, band, w, 5.0, d.second)
+            let y = band - 38.0 - t.t.h - (if sub.is_empty() { 0.0 } else { 10.0 + s.t.h })
+            g.all(f, t, if t.t.rtl { e + all * 0.1 } else { e }, y)
+            if !sub.is_empty() { g.all(f, s, if s.t.rtl { e + all * 0.2 } else { e }, y + t.t.h + 10.0) }
+            g.y = band + 26.0
+        },
+        // Large thin letters and much white.
+        4 => {
+            let (x, room) = (g.left, g.wide * g.cols.to_f32() + g.gap * (g.cols - 1).to_f32())
+            let t = g.slab(mut f, title, Look { size: 31.0 * k, lead: 36.0 * k, c: d.ink }, room)
+            let s = g.slab(mut f, sub, Look { size: 12.0, lead: 17.5, c: d.mute }, room)
+            g.p.rect(e, 66.0, all, 2.4, d.art)
+            g.all(f, t, x, 92.0)
+            g.y = 92.0 + t.t.h
+            if !sub.is_empty() { let y = g.y + 8.0; g.all(f, s, x, y); g.y = y + s.t.h }
+            g.y += 36.0
+        },
+        // Written in a notebook, with a marking pen drawn over the title.
+        5 => {
+            let t = g.slab(mut f, title, Look { size: 28.0 * k, lead: 36.0 * k, c: d.ink, bold: true, head: true }, all)
+            let s = g.slab(mut f, sub, Look { size: 12.0, lead: 17.0, c: d.mute }, all)
+            g.stroke(t, e, 58.0, mix(d.second, 0xFFFFFFFF, 0.62))
+            g.all(f, t, e, 58.0)
+            g.y = 58.0 + t.t.h + 4.0
+            if !sub.is_empty() { let y = g.y + 2.0; g.all(f, s, e, y); g.y = y + s.t.h }
+            g.y += 18.0
+        },
+        // A card of its own.
+        6 => {
+            let t = g.slab(mut f, title, Look { size: 25.0 * k, lead: 30.0 * k, c: over(d.art), bold: true, head: true }, all - 44.0)
+            let s = g.slab(mut f, sub, Look { size: 11.5, lead: 16.0, c: mix(over(d.art), d.art, 0.15) }, all - 44.0)
+            let tall = 24.0 + t.t.h + (if sub.is_empty() { 0.0 } else { 6.0 + s.t.h }) + 22.0
+            g.p.round(e, 40.0, all, tall, 12.0, d.art)
+            g.all(f, t, e + 22.0, 64.0)
+            if !sub.is_empty() { g.all(f, s, e + 22.0, 70.0 + t.t.h) }
+            g.y = 40.0 + tall + 14.0
+        },
+        // A page for the title alone.
+        7 => {
+            let pan = w * 0.34
+            let x0 = if g.rtl { w - pan } else { 0.0 }
+            g.p.rect(x0, 0.0, pan, h, d.art)
+            let cx = if g.rtl { w - pan } else { pan }
+            // Half rings that grow out of the edge, like sound or ripples.
+            for i in 0..5u64 { let r = 34.0 + 30.0 * i.to_f32(); let (a, b): (f32, f32) = if g.rtl { (0.0, 3.14159) } else { (3.14159, 6.28318) }; g.p.sweep(cx, h * 0.66, r, r + 9.0, a, b, mix(d.art, 0xFFFFFFFF, 0.34 - 0.05 * i.to_f32())) }
+            let (x, room) = (if g.rtl { 46.0 } else { pan + 40.0 }, w - pan - 86.0)
+            let t = g.slab(mut f, title, Look { size: 30.0 * k, lead: 36.0 * k, c: d.ink, bold: true, head: true }, room)
+            let s = g.slab(mut f, sub, Look { size: 13.0, lead: 19.0, c: d.mute }, room)
+            let y = h * 0.3
+            g.p.rect(if g.rtl { x + room - 52.0 } else { x }, y - 24.0, 52.0, 5.0, d.second)
+            g.all(f, t, x, y)
+            if !sub.is_empty() { g.all(f, s, x, y + t.t.h + 12.0) }
+            let when = g.order.when.clone()
+            let face = d.text.r
+            g.word(mut f, when, face, 10.0, d.mute, if g.rtl { x + room } else { x }, h - 72.0, if g.rtl { 2 } else { 0 })
+            g.p.turn()
+            g.sheet()
+            g.y = g.top
+        },
+        // The head of an article in a journal.
+        8 => {
+            let t = g.slab(mut f, title, Look { size: 20.0 * std.f32.max(k, 0.8), lead: 24.0 * std.f32.max(k, 0.8), c: d.ink, bold: true, align: vein.CENTRE, head: true }, all * 0.86)
+            let s = g.slab(mut f, sub, Look { size: 11.5, lead: 15.5, c: d.mute, slant: true, align: vein.CENTRE }, all * 0.8)
+            g.all(f, t, e + all * 0.07, 58.0)
+            g.y = 58.0 + t.t.h + 6.0
+            if !sub.is_empty() { let y = g.y; g.all(f, s, e + all * 0.1, y); g.y += s.t.h + 6.0 }
+            let y = g.y + 6.0
+            g.p.rect(e, y, all, 0.6, d.ink)
+            g.y = y + 16.0
+        },
+        // As little room as possible.
+        9 => {
+            let on = over(d.art)
+            let t = g.slab(mut f, title, Look { size: 16.0 * k, lead: 19.0 * k, c: on, bold: true, head: true }, all * (if sub.is_empty() { 1.0 } else { 0.6 }))
+            let s = g.slab(mut f, sub, Look { size: 8.6, lead: 11.5, c: mix(on, d.art, 0.12), align: if g.rtl { vein.START } else { vein.END } }, all * 0.36)
+            let band = std.f32.max(t.t.h, if sub.is_empty() { 0.0 } else { s.t.h }) + 20.0
+            g.p.rect(0.0, 0.0, w, band, d.art)
+            g.all(f, t, if t.t.rtl && !sub.is_empty() { e + all * 0.4 } else { e }, (band - t.t.h) / 2.0)
+            if !sub.is_empty() { g.all(f, s, if t.t.rtl { e } else { e + all * 0.64 }, (band - s.t.h) / 2.0) }
+            g.y = band + 12.0
+        },
+        // Light on dark.
+        10 => {
+            let t = g.slab(mut f, title, Look { size: 30.0 * k, lead: 36.0 * k, c: d.art, bold: true, head: true }, all)
+            let s = g.slab(mut f, sub, Look { size: 12.5, lead: 18.0, c: d.mute }, all)
+            g.all(f, t, e, 62.0)
+            g.y = 62.0 + t.t.h
+            if !sub.is_empty() { let y = g.y + 6.0; g.all(f, s, e, y); g.y = y + s.t.h }
+            let y = g.y + 12.0
+            g.p.rect(e, y, all, 1.0, d.line)
+            g.p.rect(if t.t.rtl { e + all - 90.0 } else { e }, y - 0.8, 90.0, 2.6, d.second)
+            g.y = y + 22.0
+        },
+        _ => {
+            let t = g.slab(mut f, title, Look { size: 22.0, lead: 28.0, c: d.art, bold: true }, g.wide)
+            g.flow(f, t, 0.0)
+            if !sub.is_empty() { let s = g.slab(mut f, sub, Look { size: 12.0, lead: 17.0, c: d.mute }, g.wide); g.y += 2.0; g.flow(f, s, 0.0) }
+            g.y += 18.0
+        },
+    }
+    g.begin = g.y
+    g.seat()
+}
+
+/// A marking pen drawn under each line of a slab, never quite straight.
+fn Galley.stroke(mut g: Galley, s: Slab, x: f32, y: f32, c: u32) {
+    for i in 0..s.t.lines.len() {
+        let l = s.t.lines[i]
+        let (lo, hi): (f32, f32) = (1.0e9, -1.0e9)
+        for k in l.p0..l.p1 { lo = std.f32.min(lo, s.t.pieces[k].x); hi = std.f32.max(hi, s.t.pieces[k].x + s.t.pieces[k].w) }
+        if hi <= lo { continue }
+        let (a, b, t, u) = (x + lo - 5.0, x + hi + 6.0, y + l.y + l.h * 0.46, y + l.y + l.h * 0.92)
+        let j: f32 = if i % 2 == 0 { 1.5 } else { -1.2 }
+        g.p.shape([(a + 2.0, t + j), (b, t - j), (b - 3.0, u - j * 0.6), (a, u + j * 0.5)], c)
+    }
+}
+
+/// Room for the list of what is in the document; it is filled in when the pages are known.
+fn Galley.contents(mut g: Galley, mut f: vein.Fonts, heads: Vec<(u64, str)>) {
+    let n: u64 = 0
+    let few = heads.len() <= 22
+    for h in heads { if h.0 == 2 || (few && h.0 == 3) { n += 1 } }
+    if n < 2 { return }
+    let row: f32 = if g.d.size < 9.0 { 12.0 } else { 19.0 }
+    let tall = 40.0 + n.to_f32() * row
+    let own = g.d.title == 7
+    if tall > g.bottom - g.y && !own { return }
+    let (y, x, w) = (g.y, g.left, g.wide)
+    let s = g.slab(mut f, if g.rtl { "المحتويات" } else { "Contents" }, Look { size: if own { 20.0 } else { g.d.size * 1.25 }, lead: if own { 26.0 } else { g.d.size * 1.6 }, c: if own { g.d.ink } else { g.d.art }, bold: true, head: true }, w)
+    g.all(f, s, x, y)
+    g.toc = .Some((g.p.at(), x, y + s.t.h + 10.0, w, few))
+    if own { g.next(); g.begin = g.top } else { g.y += s.t.h + 10.0 + n.to_f32() * row + 14.0; let y2 = g.y - 8.0; g.p.rect(x, y2, w, 0.7, g.d.line); g.y += 8.0 }
+}
+
+fn Galley.list_up(mut g: Galley, mut f: vein.Fonts, v: Vec<Mark>, t: (u64, f32, f32, f32, bool)) {
+    let (d, x, w, face, bold) = (g.d, t.1, t.3, g.d.text.r, g.d.text.b)
+    let small = d.size < 9.0
+    let (row, size): (f32, f32) = if small { (12.0, 8.0) } else { (19.0, 10.6) }
+    let y = t.2
+    for m in v {
+        if m.level != 2 && !(t.4 && m.level == 3) { continue }
+        if y + row > g.p.h - 40.0 { break }
+        let (main, in_): (bool, f32) = (m.level == 2, if m.level == 2 { 0.0 } else { 18.0 })
+        let rtl = g.rtl
+        let (no, c) = ("${m.page + 1}", if main { d.ink } else { d.mute })
+        let base = y + row * 0.68
+        let nw = f.width(if main { bold } else { face }, size, no)
+        let s = short(mut f, m.title, if main { bold } else { face }, size, w - in_ - nw - 30.0)
+        let sw = f.width(if main { bold } else { face }, size, s)
+        let (x0, x1) = (x + in_, x + w)
+        if rtl { g.word_in(mut f, s, if main { bold } else { face }, size, c, x + w - in_, base, 2, true); g.word(mut f, no, if main { bold } else { face }, size, c, x, base, 0) } else { g.word_in(mut f, s, if main { bold } else { face }, size, c, x0, base, 0, vein.is_rtl(s)); g.word(mut f, no, if main { bold } else { face }, size, c, x1, base, 2) }
+        let (p, q) = if rtl { (x + nw + 6.0, x + w - in_ - sw - 6.0) } else { (x0 + sw + 6.0, x1 - nw - 6.0) }
+        if q > p + 8.0 { g.p.line([(p, base - 1.0), (q, base - 1.0)], 0.7, 2.0, d.line) }
+        if !m.key.is_empty() { g.p.hop(x, y, w, row, "#${m.key}") }
+        y += row
+    }
+}
+
+/// What stands at the foot of a page, or at its head.
+fn Galley.foot(mut g: Galley, mut f: vein.Fonts, k: u64, n: u64) {
+    let (w, h, e, d, face, bold) = (g.p.w, g.p.h, g.edge, g.d, g.d.text.r, g.d.text.b)
+    let kept = g.title.clone()
+    let no = "${k + 1}"
+    let base = h - 34.0
+    let (near, far) = if g.rtl { (w - e, e) } else { (e, w - e) }
+    let (a, z): (u8, u8) = if g.rtl { (2, 0) } else { (0, 2) }
+    match d.foot {
+        1 => {
+            let s = short(mut f, kept, face, 8.0, w - 2.0 * e - 60.0)
+            g.p.rect(e, base - 16.0, w - 2.0 * e, 0.6, d.line)
+            g.word(mut f, s, face, 8.0, d.mute, near, base, a)
+            let bw = f.width(bold, 8.5, no) + 14.0
+            g.p.round(if g.rtl { e } else { w - e - bw }, base - 10.5, bw, 15.0, 4.0, d.art)
+            g.word(mut f, no, bold, 8.5, over(d.art), if g.rtl { e + bw / 2.0 } else { w - e - bw / 2.0 }, base, 1)
+        },
+        2 => if n > 1 { g.word(mut f, no, face, if d.size < 9.0 { 7.0 } else { 9.0 }, d.mute, w / 2.0, if d.size < 9.0 { h - 12.0 } else { base }, 1) },
+        3 => {
+            let c = over(d.art)
+            g.p.rect(0.0, h - 24.0, w, 24.0, d.art)
+            let s = short(mut f, kept, face, 8.0, w - 2.0 * e - 60.0)
+            g.word(mut f, s, face, 8.0, c, near, h - 9.5, a)
+            g.word(mut f, no, bold, 9.0, c, far, h - 9.5, z)
+        },
+        4 => {
+            let s = short(mut f, kept, face, 8.0, w - 2.0 * e - 60.0)
+            g.word(mut f, no, bold, 9.0, d.art, near, base, a)
+            let x = if g.rtl { near - g.side } else { near + g.side }
+            g.word(mut f, s, face, 8.0, d.mute, if g.side > 0.0 { x } else { far }, base, if g.side > 0.0 { a } else { z })
+        },
+        5 => if k > 0 {
+            let s = short(mut f, kept, face, 8.0, w - 2.0 * e - 60.0)
+            g.word(mut f, s, face, 8.0, d.mute, near, 40.0, a)
+            g.word(mut f, no, bold, 8.5, d.art, far, 40.0, z)
+            g.p.rect(e, 47.0, w - 2.0 * e, 0.6, d.line)
+        },
+        _ => {
+            if kept.len() > 110 { kept = "${kept[0..std.text.floor_char_boundary(kept, 108)]}…" }
+            g.word(mut f, kept, face, 8.0, d.mute, e, h - 36.0, 0)
+            g.word(mut f, "Page $no", face, 8.0, d.mute, w - e, h - 36.0, 2)
+        },
+    }
 }
 
 // ── Blocks ──────────────────────────────────────────────────────────────────────────────────
@@ -360,25 +665,119 @@ pub fn wanted(text: str) -> Vec<str> { let o: Vec<str> = []; let code = false; f
 
 fn arabic(s: str) -> bool { for ch in s.chars() { let c: u32 = ch; if (c >= 0x590 && c < 0x900) || (c >= 0xFB1D && c < 0xFE00) || (c >= 0xFE70 && c < 0xFF00) { return true } }; false }
 
+/// Whether a text is mostly read from the right.
+fn from_right(s: str) -> bool {
+    let (a, b): (u64, u64) = (0, 0)
+    for c in std.bytes.of_str(s[0..std.text.floor_char_boundary(s, std.num.min(s.len(), 6000))]) { if c >= 0xD8 && c <= 0xDB { a += 1 } else if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { b += 1 } }
+    a * 2 > b
+}
+
+/// Lines that begin something other than a paragraph.
+fn opens(l: str) -> bool { l.is_empty() || l.starts_with("```") || l.starts_with("~~~") || l.starts_with("|") || l.starts_with(">") || heading(l) is .Some(_) || item(l) is .Some(_) || rule(l) || picture_line(l) is .Some(_) || l.starts_with("$$$$") || l.starts_with("\\[") || turns(l) }
+
+fn turns(l: str) -> bool { l == "\\newpage" || l == "\\pagebreak" || l == "<pagebreak>" }
+
 /// Makes the pages. The letters they need may still be missing from `f`; then it is done once more.
 pub fn galley(mut f: vein.Fonts, move o: Order) -> Press {
-    let set = match o.kind { 1 => Set { r: vein.SOFT, b: vein.SOFT_BOLD, i: vein.SOFT_ITALIC, z: vein.SOFT_BOLD_ITALIC }, 2 => Set { r: vein.BOOK, b: vein.BOOK_BOLD, i: vein.BOOK_ITALIC, z: vein.BOOK_BOLD_ITALIC }, _ => Set { r: vein.PRINT_SANS, b: vein.PRINT_SANS + 1, i: vein.PRINT_SANS + 2, z: vein.PRINT_SANS + 3 } }
-    let g = Galley { p: Press.new(o.w, o.h), set, y: EDGE, bottom: o.h - EDGE, wide: o.w - 2.0 * EDGE, title: clean(o.title).trim().clone(), keys: [], says: Map.new(), order: o }
-    let lines: Vec<str> = [l.replace("\r", "") for l in g.order.text.split("\n")]
-    // Where links inside the document lead.
+    let d = designed(known_design(o.design), o.title, o.tone)
+    match o.kind { 1 => { d.text = ARIAL; d.head = ARIAL }, 2 => { d.text = SOFTS; if d.head.b != LOUD.b { d.head = SOFTS } }, 3 => { d.text = BOOKS; d.head = BOOKS }, 4 => { d.text = TIMES; d.head = TIMES }, _ => () }
+    if o.across { d.across = true }
+    if o.cols > 0 { d.cols = std.num.min(o.cols, 3); if d.cols > 1 { d.side = 0.0 } }
+    if d.across && d.cols == 1 && o.cols == 0 && d.side == 0.0 && d.title != 7 { d.cols = 2 }
+    let (w, h) = if d.across { (std.f32.max(o.w, o.h), std.f32.min(o.w, o.h)) } else { (o.w, o.h) }
+    let lines: Vec<str> = [l.replace("\r", "") for l in o.text.split("\n")]
+    let title = clean(o.title).trim().clone()
+    let small = d.size < 9.0
+    let classic = d.title == 0
+    let gap: f32 = if small { 14.0 } else { 20.0 }
+    let wide = (w - 2.0 * d.edge - d.side - (d.cols - 1).to_f32() * gap) / d.cols.to_f32()
+    let top: f32 = if classic { 72.0 } else if small { 24.0 } else if d.title == 7 { 72.0 } else if d.title == 6 { 40.0 } else { 58.0 }
+    let low: f32 = if classic { 72.0 } else if small { 22.0 } else if d.title == 7 { 50.0 } else { 58.0 }
+    let g = Galley {
+        p: Press.new(w, h), d, y: top, top, begin: top, bottom: h - low, left: d.edge + d.side, wide, lane: wide, edge: d.edge, gap, side: d.side, cols: d.cols, col: 0, rtl: from_right("$title\n${o.text}"),
+        hung: 0.0, card: .None, nums: (0, 0), parts: 0, base: 2, answers: [], asked: 0, toc: .None, title, keys: [], says: Map.new(), order: o,
+    }
+    g.seat()
+    g.sheet()
+    // Where links inside the document lead, and which level its main headings have.
     let code = false
+    let heads: Vec<(u64, str)> = []
     for l in lines {
         let x = l.trim()
         if x.starts_with("```") { code = !code }
         if code { continue }
-        if heading(x) is .Some(h) { let s = slug(h.1); if g.keys.find_index({ e => e.0 == s }) is .None { let n = g.keys.len(); g.keys.push((s, "h$n")) } }
+        if heading(x) is .Some(q) { if heads.len() == 0 && g.says_title(q.0, q.1) { continue }; let s = slug(q.1); heads.push(q); if g.keys.find_index({ e => e.0 == s }) is .None { let n = g.keys.len(); g.keys.push((s, "h$n")) } }
     }
-    let y0 = g.y
-    let title = g.title.clone()
-    g.p.mark(title, 0, y0, "top")
-    let top = g.slab(mut f, title, Look { size: 22.0, lead: 28.0, c: BRAND, bold: true, ..BODY }, g.wide)
-    g.flow(f, top, EDGE)
-    g.y += 18.0
+    if !classic { let least: u64 = 9; for q in heads { least = std.num.min(least, q.0) }; if least < 9 { g.base = least } }
+    for i in 0..heads.len() { heads[i] = (g.level(heads[i].0), heads[i].1.clone()) }
+    g.opening(mut f)
+    if if g.d.title == 7 { heads.len() > 3 } else { g.order.contents } { g.contents(mut f, heads) }
+    g.write(mut f, lines)
+    g.tell_answers(mut f)
+    if g.card is .Some(k) { g.lay_card(k.0, k.1, k.2) }
+    g.p.turn()
+    // The feet come last, and so does the list of contents: only now every page is known.
+    let pages = std.mem.replace(mut g.p.pages, Vec.new<str>())
+    let n = pages.len()
+    let hops = std.mem.replace(mut g.p.hops, Vec.new<Hop>())
+    let marks = g.p.marks.clone()
+    for k in 0..n {
+        g.p.cur = pages[k].clone()
+        g.p.fill = 1
+        g.p.pen = 1
+        g.p.mist = 254
+        if g.toc is .Some(t) { if t.0 == k { g.list_up(mut f, marks, t) } }
+        g.foot(mut f, k, n)
+        g.p.turn()
+    }
+    for q in hops { g.p.hops.push(q.clone()) }
+    std.mem.replace(mut g.p, Press.new(1.0, 1.0))
+}
+
+/// Headings count from the highest that the text uses, which is the one below the title.
+fn Galley.level(g: Galley, n: u64) -> u64 { std.num.min(n + 2 - std.num.min(g.base, n), 6) }
+
+/// Models like to say the title once more.
+fn Galley.says_title(g: Galley, level: u64, text: str) -> bool { let (s, t) = (slug(text), slug(g.title)); s == t || (level == 1 && s.len() > 3 && (t.contains(s) || s.contains(t))) }
+
+fn Galley.say(mut g: Galley, mut f: vein.Fonts, mut para: Vec<str>, lead: bool) {
+    if para.len() == 0 { return }
+    let s = std.text.join(para, " ")
+    para.clear()
+    let b = g.body()
+    if lead && g.d.lead_in == 2 && g.initial(mut f, s) { g.y += g.d.lead * 0.5; return }
+    let k = if lead && g.d.lead_in > 0 && s.len() < 600 { Look { size: b.size * 1.13, lead: b.lead * 1.13, c: mix(g.d.ink, g.d.mute, 0.25) } } else { b }
+    let t = g.slab(mut f, s, k, g.wide)
+    g.flow(f, t, 0.0)
+    g.y += if g.d.title == 0 { 8.0 } else if lead && g.d.lead_in > 0 { g.d.lead * 0.7 } else { g.d.lead * 0.5 }
+}
+
+/// A paragraph whose first letter is three lines tall. False where that can't be done.
+fn Galley.initial(mut g: Galley, mut f: vein.Fonts, s: str) -> bool {
+    let t: [u8] = s
+    if s.len() < 220 || g.wide < 260.0 || !((t[0] >= 'A' && t[0] <= 'Z')) { return false }
+    for c in t { if c == '*' || c == '_' || c == '`' || c == '$' || c == '[' || c == '=' || c == '<' || c == '\\' { return false } }
+    let b = g.body()
+    let size = b.lead * 3.0 * 1.06
+    let (face, art) = (g.d.head.b, g.d.art)
+    let cap = s[0..1].clone()
+    let iw = f.width(face, size, cap) + 7.0
+    let rest = clean(s[1..s.len()].clone())
+    let near = g.slab(mut f, rest, b, g.wide - iw)
+    if near.t.lines.len() < 4 { return false }
+    g.need(b.lead * 4.0)
+    let (x, y) = (g.left, g.y)
+    g.word_in(mut f, cap, face, size, art, x, y + b.lead * 2.0 + near.t.lines[0].base, 0, false)
+    g.put(f, near, 0, 3, x + iw, y, 0)
+    g.y += near.t.lines[2].y + near.t.lines[2].h
+    let from = near.t.lines[3].from
+    let more = g.slab(mut f, rest[from..rest.len()].trim(), b, g.wide)
+    g.flow(f, more, 0.0)
+    true
+}
+
+/// The text from its first line to its last.
+fn Galley.write(mut g: Galley, mut f: vein.Fonts, lines: Vec<str>) {
     let used: Vec<str> = []
     let para: Vec<str> = []
     // How far each open level of a list is indented.
@@ -386,24 +785,26 @@ pub fn galley(mut f: vein.Fonts, move o: Order) -> Press {
     let last: u8 = 0
     let i: u64 = 0
     let first = true
+    // The paragraph before the first heading leads into the document.
+    let lead = true
     while i < lines.len() {
         let raw = lines[i].replace("\t", "    ")
         let l = raw.trim().clone()
         let indent = raw.len() - std.text.trim_start(raw).len()
         i += 1
-        let starts_block = l.is_empty() || l.starts_with("```") || l.starts_with("~~~") || l.starts_with("|") || l.starts_with(">") || heading(l) is .Some(_) || item(l) is .Some(_) || rule(l) || picture_line(l) is .Some(_) || l.starts_with("$$$$") || l.starts_with("\\[") || l == "\\newpage" || l == "\\pagebreak" || l == "<pagebreak>"
-        if starts_block && para.len() > 0 { let s = std.text.join(para, " "); para.clear(); let k = g.slab(mut f, s, BODY, g.wide); g.flow(f, k, EDGE); g.y += 8.0 }
-        if l.is_empty() { if deep.len() == 0 { g.y += 2.0 }; continue }
-        if item(l) is .None && indent < 2 { if deep.len() > 0 { g.y += 4.0 }; deep.clear(); last = 0 }
-        if l == "\\newpage" || l == "\\pagebreak" || l == "<pagebreak>" { g.next(); continue }
+        if opens(l) && para.len() > 0 { g.say(mut f, mut para, lead); lead = false }
+        if l.is_empty() { if deep.len() == 0 && g.d.title == 0 { g.y += 2.0 }; continue }
+        if item(l) is .None && indent < 2 { if deep.len() > 0 { g.y += if g.d.size < 9.0 { 2.0 } else { 4.0 } }; deep.clear(); last = 0 }
+        if turns(l) { if !g.fresh() { g.next() }; continue }
         if l.starts_with("```") || l.starts_with("~~~") {
+            lead = false
             let fence = l[0..3].clone()
             let after = l[3..l.len()].clone().replace("`", "")
             let lang = std.text.lower(after.trim())
             let body: Vec<str> = []
             while i < lines.len() && !lines[i].trim().starts_with(fence) { body.push(lines[i].clone()); i += 1 }
             i += 1
-            match lang { "flow" | "steps" => g.steps(mut f, body), "chain" => g.chain(mut f, body), "callout" => g.callout(mut f, body), "math" | "latex" => { g.display(mut f, std.text.join(body, " ")) }, _ => g.window(mut f, if lang.is_empty() { "text" } else { lang }, body) }
+            g.block(mut f, lang, body)
             continue
         }
         if l.starts_with("$$$$") || l.starts_with("\\[") {
@@ -414,22 +815,34 @@ pub fn galley(mut f: vein.Fonts, move o: Order) -> Press {
             g.display(mut f, tex.trim())
             continue
         }
-        if picture_line(l) is .Some(p) { g.picture(mut f, p.0, p.1, p.2); continue }
+        if picture_line(l) is .Some(p) {
+            // Two narrow ones after each other stand side by side.
+            let k = i
+            while k < lines.len() && lines[k].trim().is_empty() { k += 1 }
+            if p.2 > 0 && p.2 <= 50 && k < lines.len() && g.wide > 300.0 { if picture_line(lines[k]) is .Some(q) { if q.2 > 0 && q.2 <= 50 && g.both(mut f, p, q) { i = k + 1; continue } } }
+            g.picture(mut f, p.0, p.1, p.2)
+            continue
+        }
         if l.starts_with("|") {
             let rows: Vec<str> = [l.clone()]
             while i < lines.len() && lines[i].trim().starts_with("|") { rows.push(lines[i].trim().clone()); i += 1 }
             g.table(mut f, rows)
             continue
         }
-        if rule(l) { g.need(14.0); let (y, w) = (g.y + 6.0, g.wide); g.p.rect(EDGE, y, w, 0.8, BORDER); g.y += 14.0; continue }
+        if rule(l) {
+            g.need(14.0)
+            let (x, y, w, c) = (g.left, g.y + 6.0, g.wide, g.d.line)
+            if g.d.h2 == 2 { for k in 0..3u64 { g.p.dot(x + w / 2.0 + (k.to_f32() - 1.0) * 14.0, y + 2.0, 1.7, g.d.art) }; g.y += 22.0 } else { g.p.rect(x, y, w, 0.8, c); g.y += 14.0 }
+            continue
+        }
         if heading(l) is .Some(h) {
-            // Models like to say the title once more.
-            if first { let (s, t) = (slug(h.1), slug(g.title)); if s == t || (h.0 == 1 && s.len() > 3 && (t.contains(s) || s.contains(t))) { first = false; continue } }
+            if first && g.says_title(h.0, h.1) { first = false; continue }
             first = false
+            lead = false
             let k = i
             while k < lines.len() && lines[k].trim().is_empty() { k += 1 }
             let room = if k < lines.len() { g.start_of(lines[k].trim(), lines, k) } else { 0.0 }
-            g.head(mut f, h.0, h.1, room, mut used)
+            g.head(mut f, g.level(h.0), h.1, room, mut used)
             continue
         }
         first = false
@@ -440,19 +853,20 @@ pub fn galley(mut f: vein.Fonts, move o: Order) -> Press {
                 let e = find_in(std.bytes.of_str(v[0]), 0, b"]") ?? 2
                 let name = v[0][e + 1..v[0].len()].trim().clone()
                 if name.starts_with("+") || name.starts_with("-") { name = name[1..name.len()].trim().clone() }
-                if name.is_empty() { let k = v[0][2..e].clone(); let one: u64 = if k.len() > 0 && (std.bytes.of_str(k))[0] < 0x80 { 1 } else { 0 }; name = "${std.text.upper(k[0..one])}${k[one..k.len()]}" }
-                v[0] = name
-                g.callout(mut f, v)
+                let sort = std.text.lower(v[0][2..e])
+                behead(mut v)
+                g.callout(mut f, kind_of_box(sort), name, v)
             } else { g.quote(mut f, v) }
             continue
         }
         if item(l) is .Some(it0) {
+            lead = false
             let it = it0
             // What belongs to the item but stands on lines of its own.
             while i < lines.len() {
                 let q = lines[i].replace("\t", "    ")
                 let k = q.trim()
-                if k.is_empty() || item(k) is .Some(_) || heading(k) is .Some(_) || k.starts_with("```") || k.starts_with("|") || k.starts_with(">") || rule(k) || picture_line(k) is .Some(_) || k.starts_with("$$$$") { break }
+                if opens(k.clone()) { break }
                 it.text.push(" ")
                 it.text.push(k)
                 i += 1
@@ -469,135 +883,357 @@ pub fn galley(mut f: vein.Fonts, move o: Order) -> Press {
         // Two blanks at the end break the line.
         para.push(if raw.ends_with("  ") || l.ends_with("\\") { "${if l.ends_with("\\") { l[0..l.len() - 1].clone() } else { l }}<br>" } else { l })
     }
-    if para.len() > 0 { let s = std.text.join(para, " "); let k = g.slab(mut f, s, BODY, g.wide); g.flow(f, k, EDGE) }
-    g.p.turn()
-    // The feet come last: they say nothing about how many pages there are, only which one it is.
-    let pages = std.mem.replace(mut g.p.pages, Vec.new<str>())
-    let n = pages.len()
-    let kept = g.title.clone()
-    if kept.len() > 110 { kept = "${kept[0..std.text.floor_char_boundary(kept, 108)]}…" }
-    let hops = std.mem.replace(mut g.p.hops, Vec.new<Hop>())
-    for k in 0..n {
-        g.p.cur = pages[k].clone()
-        g.p.fill = 1
-        g.p.pen = 1
-        g.p.mist = 254
-        let (base, right, face) = (g.order.h - 36.0, g.order.w - EDGE, g.set.r)
-        g.word(mut f, kept, face, 8.0, MUTED, EDGE, base, 0)
-        g.word(mut f, "Page ${k + 1}", face, 8.0, MUTED, right, base, 2)
-        g.p.turn()
-    }
-    g.p.hops = hops
-    std.mem.replace(mut g.p, Press.new(1.0, 1.0))
+    g.say(mut f, mut para, lead)
 }
 
 /// About how much room a block needs to begin, so that its heading isn't left behind.
 fn Galley.start_of(g: Galley, l: str, lines: Vec<str>, at: u64) -> f32 {
+    let k = g.d.size / 11.0
     if picture_line(l) is .Some(p) { return if g.order.pictures.get_view(p.1) is .Some(q) { g.size_of(q, p.2).1 + 30.0 } else { 40.0 } }
-    if l.starts_with("|") { return 76.0 }
-    if l.starts_with("```flow") || l.starts_with("```steps") { return 130.0 }
-    if l.starts_with("```") { return 96.0 }
+    if l.starts_with("|") { return 76.0 * k }
+    if l.starts_with("```mindmap") || l.starts_with("```chart") || l.starts_with("```donut") || l.starts_with("```pie") || l.starts_with("```line") || l.starts_with("```column") { return 190.0 * k }
+    if l.starts_with("```flow") || l.starts_with("```steps") || l.starts_with("```cards") || l.starts_with("```compare") { return 130.0 * k }
+    if l.starts_with("```") { return 96.0 * k }
     // A heading right under this one brings its own.
-    if heading(l) is .Some(_) { let k = at + 1; while k < lines.len() && lines[k].trim().is_empty() { k += 1 }; return 34.0 + (if k < lines.len() && heading(lines[k].trim()) is .None { g.start_of(lines[k].trim(), lines, k) } else { 40.0 }) }
-    46.0
+    if heading(l) is .Some(_) { let k2 = at + 1; while k2 < lines.len() && lines[k2].trim().is_empty() { k2 += 1 }; return 34.0 * k + (if k2 < lines.len() && heading(lines[k2].trim()) is .None { g.start_of(lines[k2].trim(), lines, k2) } else { 40.0 * k }) }
+    46.0 * k
 }
 
-fn Galley.head(mut g: Galley, mut f: vein.Fonts, level: u64, text: str, room: f32, mut used: Vec<str>) {
-    let k: Look = match level { 1 => Look { size: 18.0, lead: 22.0, c: BRAND, bold: true, ..BODY }, 2 => Look { size: 15.0, lead: 19.0, c: BRAND, bold: true, ..BODY }, 3 => Look { size: 12.5, lead: 16.0, bold: true, ..BODY }, _ => Look { size: 11.5, lead: 15.0, c: 0xFF2F3B4C, bold: true, ..BODY } }
-    let (before, after): (f32, f32) = match level { 1 => (6.0, 8.0), 2 => (10.0, 6.0), 3 => (8.0, 4.0), _ => (6.0, 3.0) }
-    let s = g.slab(mut f, text, k, g.wide)
+// ── Headings ────────────────────────────────────────────────────────────────────────────────
+
+/// "3. The heart" without its number, for designs that count by themselves.
+fn uncounted(s: str) -> str {
+    let t: [u8] = s
+    let i: u64 = 0
+    while i < t.len() && ((t[i] >= '0' && t[i] <= '9') || (t[i] == '.' && i > 0)) { i += 1 }
+    if i == 0 || i + 1 >= t.len() || i > 6 { return s.clone() }
+    if t[i] == ')' || t[i] == ':' { i += 1 } else if t[i - 1] != '.' && !(t[i] == ' ' && find_in(t[0..i], 0, b".") is .Some(_)) { return s.clone() }
+    if i < t.len() && t[i] == ' ' { s[i..s.len()].trim().clone() } else { s.clone() }
+}
+
+fn Galley.head(mut g: Galley, mut f: vein.Fonts, level: u64, text0: str, room: f32, mut used: Vec<str>) {
+    let d = g.d
+    let classic = d.title == 0
+    let k = if classic { 1.0 } else { d.size / 10.4 }
+    let number = ""
+    let text = text0.clone()
+    if d.numbered && level <= 3 {
+        text = uncounted(text0)
+        if level == 2 { g.nums = (g.nums.0 + 1, 0); number = "${g.nums.0}" } else if g.nums.0 > 0 { g.nums = (g.nums.0, g.nums.1 + 1); number = "${g.nums.0}.${g.nums.1}" }
+    }
+    if level == 2 { g.parts += 1 }
+    let name = slug(text0)
+    let key = if g.keys.find_index({ e => e.0 == name }) is .Some(i) && !used.contains(name) { used.push(name); g.keys[i].1.clone() } else { "" }
+    let said = bare(text)
+    // Main headings are what tells designs apart.
+    if level == 2 && !classic && g.headline(mut f, text, said, number, key, k, room) { return }
+    let look: Look = if classic { match level { 1 => Look { size: 18.0, lead: 22.0, c: d.art, bold: true }, 2 => Look { size: 15.0, lead: 19.0, c: d.art, bold: true }, 3 => Look { size: 12.5, lead: 16.0, c: d.ink, bold: true }, _ => Look { size: 11.5, lead: 15.0, c: 0xFF2F3B4C, bold: true } } } else { match level {
+        2 => Look { size: 15.5 * k, lead: 20.0 * k, c: d.ink, bold: true, head: true },
+        3 => match d.h2 { 2 => Look { size: 13.4, lead: 18.0, c: d.art, bold: true, slant: true, head: true }, 8 => Look { size: 10.4, lead: 13.4, c: d.ink, bold: true, slant: true, head: true }, 4 => Look { size: 11.4, lead: 15.5, c: d.ink, bold: true, head: true }, 9 => Look { size: 12.4, lead: 16.6, c: d.second, bold: true, head: true }, _ => Look { size: 12.0 * k, lead: 16.0 * k, c: if d.h2 == 7 { d.ink } else { d.art }, bold: true, head: true } },
+        _ => Look { size: 10.6 * k, lead: 14.4 * k, c: mix(d.ink, d.mute, 0.4), bold: true, head: true },
+    } }
+    let (before, after): (f32, f32) = if classic { match level { 1 => (6.0, 8.0), 2 => (10.0, 6.0), 3 => (8.0, 4.0), _ => (6.0, 3.0) } } else { match level { 2 => (14.0 * k, 7.0 * k), 3 => (8.0 * k, 4.0 * k), _ => (6.0 * k, 3.0 * k) } }
+    let shown = if number.is_empty() || d.h2 == 1 { text } else { "$number  $text" }
+    let s = g.slab(mut f, shown, look, g.wide)
     // A heading goes where what it names begins.
     g.need(before + s.t.h + after + room)
-    if g.y > EDGE + 1.0 { g.y += before }
-    let name = slug(text)
-    let key = if g.keys.find_index({ e => e.0 == name }) is .Some(i) && !used.contains(name) { used.push(name); g.keys[i].1.clone() } else { "" }
+    if !g.fresh() { g.y += before }
     let y = g.y
-    g.p.mark(bare(text), level, y, key)
-    g.flow(f, s, EDGE)
+    g.p.mark(said, level, y, key)
+    if d.h2 == 5 && level == 3 { let (x, w, rtl) = (g.left, std.f32.min(s.t.w, g.wide), s.t.rtl); let x0 = if rtl { x + g.wide - w } else { x }; g.p.line([(x0, y + s.t.h + 1.0), (x0 + w * 0.6, y + s.t.h + 0.2), (x0 + w, y + s.t.h + 1.2)], 1.4, 0.0, d.second); g.flow(f, s, 0.0); g.y += 3.0 + after; return }
+    g.flow(f, s, 0.0)
     g.y += after
 }
 
-fn Galley.entry(mut g: Galley, mut f: vein.Fonts, it: Item) {
-    let in_ = 18.0 + 16.0 * it.level.to_f32()
-    let s = g.slab(mut f, it.text, BODY, g.wide - in_)
-    let rtl = s.t.rtl
-    g.need(std.f32.min(s.t.h, 34.0))
-    let (y, h0) = (g.y, s.t.lines[0].h)
-    let base = y + s.t.lines[0].base
-    let mid = base - 3.9
-    let x = if rtl { EDGE + g.wide - in_ + 9.0 } else { EDGE + in_ - 9.0 }
-    let _ = h0
-    match it.kind {
-        1 => if it.level % 2 == 0 { g.p.dot(x, mid, 1.9, INK) } else { g.p.ring(x - 1.7, mid - 1.7, 3.4, 3.4, 1.7, 0.8, INK) },
-        2 => { let face = g.set.b; g.word_in(mut f, it.num, face, 11.0, INK, if rtl { x - 5.0 } else { x + 5.0 }, base, if rtl { 0 } else { 2 }, rtl) },
+/// A main heading as this design draws it. False when it has no way of its own.
+fn Galley.headline(mut g: Galley, mut f: vein.Fonts, text: str, said: str, number: str, key: str, k: f32, room: f32) -> bool {
+    let d = g.d
+    match d.h2 {
+        // Its number in a small square.
+        1 => {
+            let in_ = if number.is_empty() { 0.0 } else { 31.0 }
+            let s = g.slab(mut f, text, Look { size: 15.8, lead: 20.5, c: d.ink, bold: true, head: true }, g.wide - in_)
+            g.need(18.0 + s.t.h + 8.0 + room)
+            if !g.fresh() { g.y += 18.0 }
+            let (x, y, rtl) = (g.left, g.y, s.t.rtl)
+            g.p.mark(said, 2, y, key)
+            if in_ > 0.0 {
+                let bx = g.flip(x, 21.0, rtl)
+                g.p.round(bx, y - 0.5, 21.0, 21.0, 5.5, d.art)
+                let face = d.head.b
+                g.word(mut f, number, face, 11.5, over(d.art), bx + 10.5, y + 14.2, 1)
+            }
+            g.flow(f, s, if rtl { 0.0 } else { in_ })
+            g.y += 8.0
+        },
+        // Under a thin line that begins with a thick one.
+        2 => {
+            let s = g.slab(mut f, text, Look { size: 18.5, lead: 23.5, c: d.ink, bold: true, head: true }, g.wide)
+            g.need(24.0 + 12.0 + s.t.h + 8.0 + room)
+            if !g.fresh() { g.y += 20.0 }
+            let (x, y, w) = (g.left, g.y, g.wide)
+            g.p.mark(said, 2, y, key)
+            g.p.rect(x, y + 1.0, w, 0.7, d.line)
+            g.p.rect(g.flip(x, 40.0, s.t.rtl), y, 40.0, 2.6, d.art)
+            g.y += 13.0
+            g.flow(f, s, 0.0)
+            g.y += 7.0
+        },
+        // White on a bar of colour.
+        3 => {
+            let (pad, over_): (f32, f32) = (6.0 * k, 10.0 * k)
+            let s = g.slab(mut f, text, Look { size: 13.6 * k, lead: 17.0 * k, c: over(d.art), bold: true, head: true }, g.wide - 2.0 * over_)
+            let h = s.t.h + 2.0 * pad
+            g.need(14.0 * k + h + 8.0 * k + room)
+            if !g.fresh() { g.y += 12.0 * k }
+            let (x, y, w) = (g.left, g.y, g.wide)
+            g.p.mark(said, 2, y, key)
+            g.p.round(x, y, w, h, 5.0 * k, d.art)
+            g.p.rect(g.flip(x, 5.0 * k, s.t.rtl), y, 5.0 * k, h, d.second)
+            g.all(f, s, x + over_, y + pad)
+            g.y += h + 8.0 * k
+        },
+        // In the margin, beside what it names.
+        4 => {
+            if g.side <= 0.0 { return false }
+            let s = g.slab(mut f, text, Look { size: 11.2, lead: 14.6, c: d.art, bold: true, head: true }, g.side - 20.0)
+            g.need(24.0 + std.f32.max(s.t.h, std.f32.min(room, 200.0)))
+            if !g.fresh() { g.y = std.f32.max(g.y + 12.0, g.hung + 12.0) }
+            if g.y + s.t.h > g.bottom { g.next() }
+            let (y, w, e) = (g.y, g.p.w, g.edge)
+            g.p.mark(said, 2, y, key)
+            g.p.rect(e, y, w - 2.0 * e, 0.7, d.line)
+            g.all(f, s, if g.rtl { w - e - g.side + 20.0 } else { e }, y + 10.0)
+            g.hung = y + 10.0 + s.t.h
+            g.y += 9.0
+        },
+        // With a marking pen.
+        5 => {
+            let s = g.slab(mut f, text, Look { size: 16.0, lead: 21.5, c: d.ink, bold: true, head: true }, g.wide)
+            g.need(20.0 + s.t.h + 8.0 + room)
+            if !g.fresh() { g.y += 14.0 }
+            let (x, y) = (g.left, g.y)
+            g.p.mark(said, 2, y, key)
+            let pen = d.hues()[g.parts % 5]
+            g.stroke(s, x, y, mix(pen, 0xFFFFFFFF, 0.68))
+            g.flow(f, s, 0.0)
+            g.y += 8.0
+        },
+        // At the head of a card that holds the whole section.
+        6 => {
+            if g.card is .None && !g.fresh() { g.y += 10.0 }
+            g.shut()
+            let hue = d.hues()[(g.parts - 1) % 5]
+            let pad: f32 = 18.0
+            let s = g.slab(mut f, text, Look { size: 14.6, lead: 19.0, c: hue, bold: true, head: true }, g.wide - 2.0 * pad)
+            if g.y + 14.0 + s.t.h + 10.0 + std.f32.min(room, 260.0) + 14.0 > g.bottom && g.y > g.begin + 1.0 { g.next() }
+            let y = g.y
+            g.card = .Some((g.p.here(), y, hue))
+            g.left += pad
+            g.wide -= 2.0 * pad
+            g.bottom -= 16.0
+            g.y += 17.0
+            g.p.mark(said, 2, y, key)
+            g.flow(f, s, 0.0)
+            g.y += 7.0
+        },
+        // A number, a name, and a line under both.
+        7 => {
+            let nw = if number.is_empty() { 0.0 } else { f.width(d.head.b, 19.0, number) + 13.0 }
+            let s = g.slab(mut f, text, Look { size: 18.0, lead: 23.0, c: d.ink, bold: true, head: true }, g.wide - nw)
+            g.need(26.0 + s.t.h + 14.0 + room)
+            if !g.fresh() { g.y += 22.0 }
+            let (x, y, w, rtl, face) = (g.left, g.y, g.wide, s.t.rtl, d.head.b)
+            g.p.mark(said, 2, y, key)
+            g.word(mut f, number, face, 19.0, d.art, if rtl { x + w } else { x }, y + s.t.lines[0].base, if rtl { 2 } else { 0 })
+            g.flow(f, s, if rtl { 0.0 } else { nw })
+            let y2 = g.y + 4.0
+            g.p.rect(x, y2, w, 1.2, d.art)
+            g.y += 14.0
+        },
+        8 => {
+            let s = g.slab(mut f, if number.is_empty() { text.clone() } else { "$number.  $text" }, Look { size: 12.0, lead: 15.0, c: d.art, bold: true, head: true }, g.wide)
+            g.need(12.0 + s.t.h + 5.0 + room)
+            if !g.fresh() { g.y += 9.0 }
+            let y = g.y
+            g.p.mark(said, 2, y, key)
+            g.flow(f, s, 0.0)
+            g.y += 4.0
+        },
+        // A bright bar beside it.
         _ => {
-            g.p.ring(x - 4.6, mid - 4.4, 8.8, 8.8, 1.6, 0.9, if it.kind == 4 { GREEN } else { MUTED })
-            if it.kind == 4 { g.p.line([(x - 2.6, mid + 0.1), (x - 0.6, mid + 2.1), (x + 2.8, mid - 2.3)], 1.3, 0.0, GREEN) }
+            let s = g.slab(mut f, text, Look { size: 16.4, lead: 21.5, c: d.ink, bold: true, head: true }, g.wide - 14.0)
+            g.need(22.0 + s.t.h + 8.0 + room)
+            if !g.fresh() { g.y += 18.0 }
+            let (x, y, rtl) = (g.left, g.y, s.t.rtl)
+            g.p.mark(said, 2, y, key)
+            g.p.round(g.flip(x, 4.0, rtl), y + 1.0, 4.0, s.t.h - 2.0, 2.0, d.art)
+            g.flow(f, s, if rtl { 0.0 } else { 14.0 })
+            g.y += 8.0
         },
     }
-    g.flow(f, s, if rtl { EDGE } else { EDGE + in_ })
-    g.y += 4.0
+    true
+}
+
+/// Puts the card under what was written on it.
+fn Galley.lay_card(mut g: Galley, at: u64, y: f32, hue: u32) {
+    let (x, w, h, c, line) = (g.left - 18.0, g.wide + 36.0, std.f32.min(g.y, g.bottom + 16.0) - y + 10.0, g.d.box_, g.d.line)
+    g.p.tuck(at, x, y, w, h, 11.0, c, line)
+    // A short mark in the colour of the section, at its upper edge.
+    g.p.round(if g.rtl { x + w - 18.0 - 34.0 } else { x + 18.0 }, y - 1.5, 34.0, 4.0, 2.0, hue)
+    g.card = .None
+}
+
+/// Ends the card of a section, if there is one.
+fn Galley.shut(mut g: Galley) {
+    let .Some(k) = g.card else { return }
+    g.lay_card(k.0, k.1, k.2)
+    g.left -= 18.0
+    g.wide += 36.0
+    g.bottom += 16.0
+    g.y += 24.0
+}
+
+// ── Lists, quotes, formulas and pictures ────────────────────────────────────────────────────
+
+fn Galley.entry(mut g: Galley, mut f: vein.Fonts, it: Item) {
+    let d = g.d
+    let k = if d.title == 0 { 1.0 } else { d.size / 10.6 }
+    let in_ = (18.0 + 16.0 * it.level.to_f32()) * k
+    let b = g.body()
+    let s = g.slab(mut f, it.text, b, g.wide - in_)
+    let rtl = s.t.rtl
+    g.need(std.f32.min(s.t.h, 34.0 * k))
+    let y = g.y
+    let base = y + s.t.lines[0].base
+    let mid = base - b.size * 0.355
+    let x = if rtl { g.left + g.wide - in_ + 9.0 * k } else { g.left + in_ - 9.0 * k }
+    let c = if d.title == 0 { d.ink } else { d.art }
+    match it.kind {
+        1 => if it.level % 2 == 1 { g.p.ring(x - 1.7 * k, mid - 1.7 * k, 3.4 * k, 3.4 * k, 1.7 * k, 0.8, c) } else if d.square { g.p.rect(x - 1.8 * k, mid - 1.8 * k, 3.6 * k, 3.6 * k, c) } else { g.p.dot(x, mid, (if d.vivid { 2.2 } else { 1.9 }) * k, c) },
+        2 => { let face = d.text.b; g.word_in(mut f, it.num, face, b.size, c, if rtl { x - 5.0 * k } else { x + 5.0 * k }, base, if rtl { 0 } else { 2 }, rtl) },
+        _ => {
+            let done = if d.title == 0 { GREEN } else { d.art }
+            g.p.ring(x - 4.6 * k, mid - 4.4 * k, 8.8 * k, 8.8 * k, 1.6, 0.9, if it.kind == 4 { done } else { d.mute })
+            if it.kind == 4 { g.p.line([(x - 2.6 * k, mid + 0.1 * k), (x - 0.6 * k, mid + 2.1 * k), (x + 2.8 * k, mid - 2.3 * k)], 1.3 * k, 0.0, done) }
+        },
+    }
+    g.flow(f, s, if rtl { 0.0 } else { in_ })
+    g.y += if d.title == 0 { 4.0 } else { d.lead * 0.22 }
 }
 
 fn Galley.quote(mut g: Galley, mut f: vein.Fonts, v: Vec<str>) {
+    let d = g.d
     let text: str = ""
     for l in v { if l.is_empty() { text.push("<br><br>") } else { if !text.is_empty() && !text.ends_with(">") { text.push(" ") }; text.push(l) } }
-    let s = g.slab(mut f, text, Look { c: 0xFF3B4452, slant: true, ..BODY }, g.wide - 18.0)
+    let b = g.body()
+    // A magazine lifts what somebody said out of the text.
+    if d.h2 == 2 && text.len() < 260 && g.wide > 260.0 {
+        let s = g.slab(mut f, text, Look { size: 16.0, lead: 22.5, c: d.art, slant: true, align: vein.CENTRE, head: true }, g.wide - 70.0)
+        g.need(s.t.h + 30.0)
+        let (x, y, w) = (g.left, g.y + 6.0, g.wide)
+        g.p.rect(x + w / 2.0 - 22.0, y, 44.0, 1.4, d.art)
+        g.all(f, s, x + 35.0, y + 11.0)
+        g.p.rect(x + w / 2.0 - 22.0, y + s.t.h + 20.0, 44.0, 1.4, d.art)
+        g.y += s.t.h + 40.0
+        return
+    }
+    let in_ = if d.size < 9.0 { 10.0 } else { 18.0 }
+    let s = g.slab(mut f, text, Look { c: mix(d.ink, d.mute, 0.45), slant: true, ..b }, g.wide - in_)
     g.need(std.f32.min(s.t.h, 40.0))
-    let (y, page, rtl) = (g.y, g.p.at(), s.t.rtl)
-    g.flow(f, s, if rtl { EDGE } else { EDGE + 18.0 })
+    let (y, page, rtl) = (g.y, g.spot(), s.t.rtl)
+    g.flow(f, s, if rtl { 0.0 } else { in_ })
     // The bar stands beside all of it; on a page that it runs over to it begins at the top.
-    let from = if g.p.at() == page { y } else { EDGE }
-    let (h, x) = (g.y - from, if rtl { EDGE + g.wide - 3.0 } else { EDGE + 2.0 })
-    g.p.rect(x, from + 1.0, 2.4, h - 2.0, BORDER)
-    g.y += 10.0
+    let from = if g.spot() == page { y } else { g.begin }
+    let (h, x) = (g.y - from, g.flip(g.left + 2.0, 2.4, rtl))
+    g.p.rect(x, from + 1.0, 2.4, h - 2.0, if d.title == 0 { d.line } else { d.art })
+    g.y += if d.size < 9.0 { 6.0 } else { 10.0 }
 }
 
 fn Galley.display(mut g: Galley, mut f: vein.Fonts, tex: str) {
     if tex.is_empty() { return }
-    let m = vein.formula(mut f, tex, 13.0, true)
-    let k = std.f32.min(1.0, g.wide / std.f32.max(m.w, 1.0))
-    if k < 1.0 { m = vein.formula(mut f, tex, 13.0 * k, true) }
+    let size = g.d.size * 1.18
+    let m = vein.formula(mut f, tex, size, true)
+    let k = std.f32.min(1.0, (g.wide - 8.0) / std.f32.max(m.w, 1.0))
+    if k < 1.0 { m = vein.formula(mut f, tex, size * k, true) }
     let h = m.h + m.d + 16.0
     g.need(h)
-    let (x, y) = (EDGE + (g.wide - m.w) / 2.0, g.y + 8.0 + m.h)
+    let (x, y, c) = (g.left + (g.wide - m.w) / 2.0, g.y + 8.0 + m.h, g.d.ink)
+    // Where boxes are part of the design a formula gets one.
+    if g.d.call == 1 { let (bx, by, bw, t) = (g.left, g.y, g.wide, g.d.tint); g.p.round(bx, by, bw, h, 6.0, t) }
     g.learn(f, m)
-    g.p.formula(f, m, x, y, INK, g.says)
-    g.y += h + 4.0
+    g.p.formula(f, m, x, y, c, g.says)
+    g.y += h + 6.0
 }
 
 /// Width and height of a picture on the page.
 fn Galley.size_of(g: Galley, q: Plate, share: u64) -> (f32, f32) {
     let (pw, ph) = (std.f32.max(q.w.to_f32(), 1.0), std.f32.max(q.h.to_f32(), 1.0))
-    let part = (if share == 0 { 80u64 } else { std.num.min(std.num.max(share, 10), 100) }).to_f32() / 100.0
+    let part = (if share == 0 { if g.wide < 300.0 { 100u64 } else { 80 } } else { std.num.min(std.num.max(share, 10), 100) }).to_f32() / 100.0
     // 96 points of a screen are an inch. Who names a width gets it, though not without end.
     let w = std.f32.min(if share == 0 { pw * 0.75 } else { pw * 1.5 }, g.wide * part)
     let h = w * ph / pw
-    let most: f32 = if share >= 90 { 560.0 } else { 330.0 }
+    let most: f32 = std.f32.min(if share >= 90 { 560.0 } else { 330.0 }, g.tall() - 40.0)
     if h > most { h = most; w = h * pw / ph }
     (w, h)
 }
 
-fn Galley.picture(mut g: Galley, mut f: vein.Fonts, alt: str, src: str, share: u64) {
+fn Galley.plate_of(mut g: Galley, src: str) -> Option<Plate> {
     let i = std.mem.replace(mut g.order.pictures, Map.new<str, Plate>())
     let q: Option<Plate> = i.get_cloned_str(src)
     g.order.pictures = i
-    let .Some(v) = q else {
-        let s = g.slab(mut f, "[Picture not found: ${src.replace("[", "(").replace("]", ")")}]", Look { c: MUTED, slant: true, ..BODY }, g.wide)
-        g.flow(f, s, EDGE)
+    q
+}
+
+fn Galley.hang(mut g: Galley, v: Plate, src: str, x: f32, y: f32, w: f32, h: f32) {
+    let paged = std.text.lower(src).contains("#page=")
+    let r: f32 = if g.d.title == 0 || g.d.square || paged { 0.0 } else { 6.0 }
+    let k = g.p.plate(v.clone())
+    g.p.show_in(k, x, y, w, h, r)
+    // Paper on paper needs an edge.
+    if paged { let c = g.d.line; g.p.ring(x, y, w, h, 0.0, 0.7, c) }
+}
+
+fn Galley.caption_of(mut g: Galley, mut f: vein.Fonts, alt: str, w: f32) -> Option<Slab> { let c = g.d.mute; let k = std.f32.min(g.d.size * 0.86, 9.0); if alt.trim().is_empty() { .None } else { .Some(g.slab(mut f, alt.trim(), Look { size: k, lead: k * 1.34, c, slant: true, align: vein.CENTRE }, w)) } }
+
+fn Galley.picture(mut g: Galley, mut f: vein.Fonts, alt: str, src: str, share: u64) {
+    let .Some(v) = g.plate_of(src) else {
+        let (b, c) = (g.body(), g.d.mute)
+        let s = g.slab(mut f, "[Picture not found: ${src.replace("[", "(").replace("]", ")")}]", Look { c, slant: true, ..b }, g.wide)
+        g.flow(f, s, 0.0)
         g.y += 8.0
         return
     }
     let (w, h) = g.size_of(v, share)
-    let cap: Option<Slab> = if alt.trim().is_empty() { .None } else { .Some(g.slab(mut f, alt.trim(), Look { size: 9.0, lead: 12.0, c: MUTED, slant: true, align: vein.CENTRE, ..BODY }, g.wide)) }
+    let cap = g.caption_of(mut f, alt, g.wide)
     g.need(h + (if cap is .Some(c) { c.t.h + 8.0 } else { 4.0 }) + 4.0)
-    let k = g.p.plate(v)
-    let (x, y) = (EDGE + (g.wide - w) / 2.0, g.y + 4.0)
-    g.p.show(k, x, y, w, h)
-    // Paper on paper needs an edge.
-    if std.text.lower(src).contains("#page=") { g.p.ring(x, y, w, h, 0.0, 0.7, BORDER) }
-    g.y += h + 8.0
-    if cap is .Some(c) { let y2 = g.y; g.put(f, c, 0, c.t.lines.len(), EDGE, y2, 0); g.y += c.t.h + 10.0 } else { g.y += 6.0 }
+    let (x, y) = (g.left + (g.wide - w) / 2.0, g.y + 4.0)
+    g.hang(v, src, x, y, w, h)
+    g.y += h + 9.0
+    if cap is .Some(c) { let (x2, y2) = (g.left, g.y); g.all(f, c, x2, y2); g.y += c.t.h + 10.0 } else { g.y += 6.0 }
+}
+
+/// Two pictures side by side, each with its caption. False when one of them isn't there.
+fn Galley.both(mut g: Galley, mut f: vein.Fonts, a: (str, str, u64), b: (str, str, u64)) -> bool {
+    let (.Some(p), .Some(q)) = (g.plate_of(a.1), g.plate_of(b.1)) else { return false }
+    let gap: f32 = 16.0
+    // As tall as each other, and together as wide as the page.
+    let (ra, rb) = (p.w.to_f32() / std.f32.max(p.h.to_f32(), 1.0), q.w.to_f32() / std.f32.max(q.h.to_f32(), 1.0))
+    let h = std.f32.min((g.wide - gap) / std.f32.max(ra + rb, 0.01), 260.0)
+    let (wa, wb) = (h * ra, h * rb)
+    if wa < 60.0 || wb < 60.0 { return false }
+    let (ca, cb) = (g.caption_of(mut f, a.0, wa), g.caption_of(mut f, b.0, wb))
+    let low = std.f32.max(if ca is .Some(c) { c.t.h } else { 0.0 }, if cb is .Some(c) { c.t.h } else { 0.0 })
+    g.need(h + low + 14.0)
+    let x0 = g.left + (g.wide - wa - wb - gap) / 2.0
+    let (xa, xb) = if g.rtl { (x0 + wb + gap, x0) } else { (x0, x0 + wa + gap) }
+    let y = g.y + 4.0
+    g.hang(p, a.1, xa, y, wa, h)
+    g.hang(q, b.1, xb, y, wb, h)
+    if ca is .Some(c) { g.all(f, c, xa, y + h + 5.0) }
+    if cb is .Some(c) { g.all(f, c, xb, y + h + 5.0) }
+    g.y += h + low + 20.0
+    true
 }
 
 // ── Tables ──────────────────────────────────────────────────────────────────────────────────
@@ -663,13 +1299,19 @@ fn Galley.table(mut g: Galley, mut f: vein.Fonts, lines: Vec<str>) {
     while sides.len() < n { sides.push(vein.START) }
     // Tables in Arabic are read from the right.
     if ar { for i in 0..rows.len() { rows[i].reverse() }; sides.truncate(n); sides.reverse() }
+    let d = g.d
+    let small = d.size < 9.0
+    let first = if ar { n - 1 } else { 0 }
+    // The names at the side of a table stand out where the design has no lines between columns.
+    let strong = d.table > 0 && n > 1
     // Each column is at least as wide as its longest word. Tables with many columns get smaller
     // letters until those words fit.
     let (mins, wants): (Vec<f32>, Vec<f32>) = ([], [])
-    let look: Look = BODY
+    let look = g.body()
     let pad: f32 = 8.0
-    for s in [(10.0f32, 14.0f32, 8.0f32), (8.8, 12.2, 5.0), (7.6, 10.6, 3.0)] {
-        look = Look { size: s.0, lead: s.1, ..BODY }
+    let sizes: [(f32, f32, f32); 3] = if small { [(7.6, 10.2, 5.0), (7.0, 9.4, 3.5), (6.4, 8.8, 2.5)] } else { [(if g.wide < 300.0 { 9.0 } else { 10.0 }, if g.wide < 300.0 { 12.4 } else { 14.0 }, if g.wide < 300.0 { 6.0 } else { 8.0 }), (8.8, 12.2, 5.0), (7.6, 10.6, 3.0)] }
+    for s in sizes {
+        look = Look { size: s.0, lead: s.1, ..g.body() }
         pad = s.2
         mins = []
         wants = []
@@ -677,7 +1319,7 @@ fn Galley.table(mut g: Galley, mut f: vein.Fonts, lines: Vec<str>) {
             let (lo, hi): (f32, f32) = (0.0, 0.0)
             for i in 0..rows.len() {
                 let r = rich(clean(rows[i][j]))
-                let face = if i == 0 { g.set.b } else { g.set.r }
+                let face = if i == 0 || (strong && j == first) { d.text.b } else { d.text.r }
                 let k: f32 = if r.tex.len() > 0 { 1.35 } else { 1.04 }
                 for line in r.s.split("\n") { hi = std.f32.max(hi, f.width(face, look.size, line) * k); for w in line.split(" ") { lo = std.f32.max(lo, f.width(face, look.size, w) * k) } }
                 for x in r.tex { let m = vein.formula(mut f, x, look.size * 1.02, false); lo = std.f32.max(lo, m.w + 2.0); hi = std.f32.max(hi, m.w + 2.0) }
@@ -699,75 +1341,108 @@ fn Galley.table(mut g: Galley, mut f: vein.Fonts, lines: Vec<str>) {
         for j in 0..n { ws.push(mins[j] + v[j]) }
     }
     let laid: Vec<Vec<Slab>> = []
+    let top = match d.table { 2 => d.ink, 3 => d.art, _ => over(d.art) }
     for i in 0..rows.len() {
         let v: Vec<Slab> = []
-        for j in 0..n { let k = if i == 0 { Look { c: 0xFFFFFFFF, bold: true, align: sides[j], ..look } } else { Look { align: sides[j], ..look } }; v.push(g.slab(mut f, rows[i][j], k, ws[j] - 2.0 * pad)) }
+        for j in 0..n { let k = if i == 0 { Look { c: top, bold: true, align: sides[j], ..look } } else { Look { align: sides[j], bold: strong && j == first, ..look } }; v.push(g.slab(mut f, rows[i][j], k, ws[j] - 2.0 * pad)) }
         laid.push(v)
     }
+    let extra: f32 = if small { 6.0 } else { 11.0 }
     let tall: Vec<f32> = []
-    for r in laid { let h: f32 = 0.0; for c in r { h = std.f32.max(h, c.t.h) }; tall.push(h + 11.0) }
-    // The head goes with at least one row.
+    for r in laid { let h: f32 = 0.0; for c in r { h = std.f32.max(h, c.t.h) }; tall.push(h + extra) }
+    // The head goes with at least one row, and a short table stays in one piece.
+    let whole: f32 = 0.0
+    for h in tall { whole += h }
+    if whole < g.tall() * 0.4 { g.need(whole + 2.0) }
     g.need(tall[0] + (if rows.len() > 1 { std.f32.min(tall[1], 120.0) } else { 0.0 }) + 2.0)
     let from = g.y
     for i in 0..laid.len() {
         let rest = g.bottom - g.y
-        let page = g.bottom - EDGE - tall[0]
+        let page = g.tall() - tall[0]
         if tall[i] > rest && !(tall[i] > page && rest > 90.0) && g.y > from + 0.5 {
             g.frame(from, ws)
             g.next()
             from = g.y
             // The head is said again.
-            if i > 0 { g.row(f, laid[0], 0, ws, tall[0], pad) }
-        } else if tall[i] > rest && g.y > EDGE + 1.0 && !(tall[i] > page) { g.next(); from = g.y }
-        if tall[i] <= g.bottom - g.y + 0.5 { g.row(f, laid[i], i, ws, tall[i], pad); continue }
+            if i > 0 { g.row(f, laid[0], 0, ws, tall[0], pad, false) }
+        } else if tall[i] > rest && !g.fresh() && !(tall[i] > page) { g.next(); from = g.y }
+        if tall[i] <= g.bottom - g.y + 0.5 { g.row(f, laid[i], i, ws, tall[i], pad, i + 1 == laid.len()); continue }
         // A row that is taller than a page runs over.
         let at: Vec<u64> = [0u64 for _ in laid[i]]
         loop {
-            let room = g.bottom - g.y - 11.0
+            let room = g.bottom - g.y - extra
             let left = false
             let (y, use_) = (g.y, 0.0f32)
             let ends: Vec<u64> = []
             for j in 0..n { let t = laid[i][j].t.lines.len(); let z = at[j]; while z < t && laid[i][j].t.lines[z].y + laid[i][j].t.lines[z].h - laid[i][j].t.lines[at[j]].y <= room { z += 1 }; if z == at[j] && z < t { z += 1 }; if z > at[j] { use_ = std.f32.max(use_, laid[i][j].t.lines[z - 1].y + laid[i][j].t.lines[z - 1].h - laid[i][j].t.lines[at[j]].y) }; if z < t { left = true }; ends.push(z) }
-            if i % 2 == 0 && i > 0 { let w = g.wide; g.p.rect(EDGE, y, w, use_ + 11.0, ZEBRA) }
-            let x = EDGE
-            for j in 0..n { g.put(f, laid[i][j], at[j], ends[j], x + pad, y + 5.5, 0); x += ws[j]; at[j] = ends[j] }
-            g.y += use_ + 11.0
+            if i % 2 == 0 && i > 0 && d.table < 2 { let (x, w) = (g.left, g.wide); g.p.rect(x, y, w, use_ + extra, d.tint) }
+            let x = g.left
+            for j in 0..n { g.put(f, laid[i][j], at[j], ends[j], x + pad, y + extra / 2.0, 0); x += ws[j]; at[j] = ends[j] }
+            g.y += use_ + extra
             if !left { break }
             g.frame(from, ws)
             g.next()
             from = g.y
-            g.row(f, laid[0], 0, ws, tall[0], pad)
+            g.row(f, laid[0], 0, ws, tall[0], pad, false)
         }
-        let (y, w) = (g.y, g.wide)
-        g.p.rect(EDGE, y - 0.25, w, 0.5, BORDER)
+        let (x, y, w) = (g.left, g.y, g.wide)
+        g.p.rect(x, y - 0.25, w, 0.5, d.line)
     }
     g.frame(from, ws)
-    g.y += 12.0
+    g.y += if small { 7.0 } else { 14.0 }
 }
 
-fn Galley.row(mut g: Galley, f: vein.Fonts, r: Vec<Slab>, i: u64, ws: Vec<f32>, h: f32, pad: f32) {
-    let (y, w) = (g.y, g.wide)
-    if i == 0 { g.p.rect(EDGE, y, w, h, BRAND) } else if i % 2 == 0 { g.p.rect(EDGE, y, w, h, ZEBRA) }
-    let x = EDGE
-    for j in 0..r.len() { g.put(f, r[j], 0, r[j].t.lines.len(), x + pad, y + (h - r[j].t.h) / 2.0, 0); x += ws[j] }
-    g.p.rect(EDGE, y + h - 0.25, w, 0.5, BORDER)
+/// Ways to draw a table: 0 every line and a dark head, 1 round and light without lines between
+/// columns, 2 three lines and nothing else as in books, 3 a head in colour and thin lines.
+fn Galley.row(mut g: Galley, f: vein.Fonts, r: Vec<Slab>, i: u64, ws: Vec<f32>, h: f32, pad: f32, last: bool) {
+    let (x0, y, w, d) = (g.left, g.y, g.wide, g.d)
+    match d.table {
+        0 => if i == 0 { g.p.rect(x0, y, w, h, d.art) } else if i % 2 == 0 { g.p.rect(x0, y, w, h, d.tint) },
+        1 => if i == 0 { g.p.round(x0, y, w, h, 6.0, d.art); g.p.rect(x0, y + h / 2.0, w, h / 2.0, d.art) } else if i % 2 == 0 { if last { g.p.round(x0, y, w, h, 6.0, d.tint); g.p.rect(x0, y, w, h / 2.0, d.tint) } else { g.p.rect(x0, y, w, h, d.tint) } },
+        _ => (),
+    }
+    let x = x0
+    for j in 0..r.len() { g.all(f, r[j], x + pad, y + (h - r[j].t.h) / 2.0); x += ws[j] }
+    match d.table {
+        0 => g.p.rect(x0, y + h - 0.25, w, 0.5, d.line),
+        1 => if i > 0 && !last { g.p.rect(x0, y + h - 0.2, w, 0.4, d.line) },
+        2 => if i == 0 { g.p.rect(x0, y, w, 1.1, d.ink); g.p.rect(x0, y + h - 0.6, w, 0.6, d.ink) },
+        _ => if i == 0 { g.p.rect(x0, y + h - 1.2, w, 1.2, d.art) } else { g.p.rect(x0, y + h - 0.25, w, 0.5, d.line) },
+    }
     g.y += h
 }
 
 /// The lines between columns and around the table, from `from` to where it has come.
 fn Galley.frame(mut g: Galley, from: f32, ws: Vec<f32>) {
-    let (h, w) = (g.y - from, g.wide)
-    let x = EDGE
-    for j in 0..ws.len() - 1 { x += ws[j]; g.p.rect(x - 0.25, from, 0.5, h, BORDER) }
-    g.p.ring(EDGE, from, w, h, 0.0, 1.0, BRAND)
+    let (x0, h, w, d) = (g.left, g.y - from, g.wide, g.d)
+    match d.table {
+        0 => {
+            let x = x0
+            for j in 0..ws.len() - 1 { x += ws[j]; g.p.rect(x - 0.25, from, 0.5, h, d.line) }
+            g.p.ring(x0, from, w, h, 0.0, 1.0, d.art)
+        },
+        1 => g.p.ring(x0, from, w, h, 6.0, 0.8, d.line),
+        2 => g.p.rect(x0, from + h - 1.1, w, 1.1, d.ink),
+        _ => (),
+    }
 }
 
 // ── The window for code ─────────────────────────────────────────────────────────────────────
 
 const TREE: str = " │├└─┬┴┼┌┐┘┤"
 
+/// Ways to draw code: 0 green on black with a glow, 1 dark on a light box, 2 light on dark.
 fn Galley.window(mut g: Galley, mut f: vein.Fonts, label: str, body: Vec<str>) {
-    let (size, lead, pad, bar): (f32, f32, f32, f32) = (9.0, 12.5, 12.0, 24.0)
+    let d = g.d
+    let small = d.size < 9.0 || g.wide < 280.0
+    let (size, lead, pad): (f32, f32, f32) = if small { (7.2, 10.0, 8.0) } else { (9.0, 12.5, 12.0) }
+    let neon = d.code == 0
+    let bar: f32 = if neon { 24.0 } else if small { 0.0 } else { 19.0 }
+    let (back, edge, ink, note, name): (u32, u32, u32, u32, u32) = match d.code {
+        0 => (0xFF030604, 0xFF1B5E2A, 0xFF39FF14, 0xFF2A8F3F, 0xFF5BD66B),
+        2 => (0xFF1A1E28, 0xFF1A1E28, 0xFFE5E9F0, 0xFF8792A6, mix(d.art, 0xFFFFFFFF, 0.6)),
+        _ => (d.tint, d.line, d.ink, d.mute, d.art),
+    }
     let most = g.wide - 2.0 * pad
     // Lines as they fit; what doesn't goes on under the letters it belongs to.
     let rows: Vec<(str, u32, vein.Laid)> = []
@@ -776,7 +1451,7 @@ fn Galley.window(mut g: Galley, mut f: vein.Fonts, label: str, body: Vec<str>) {
         let lead_: u64 = 0
         for ch in l.chars() { let s = char_text(ch); if !TREE.contains(s) { break }; lead_ += s.len() }
         let x = l.trim()
-        let c = if x.starts_with("#") || x.starts_with("//") || x.starts_with("--") || x.starts_with(";") { NEON_COMMENT } else { NEON }
+        let c = if x.starts_with("#") || x.starts_with("//") || x.starts_with("--") || x.starts_with(";") { note } else { ink }
         let hang = f.width(vein.MONO, size, l[0..lead_])
         let t = vein.lay(mut f, l, [vein.Span.text(0, l.len(), vein.Sty.new(vein.MONO, size, c))], vein.How { lead: lead / size, hang: std.f32.min(hang, most * 0.5), ..vein.How.new(most) })
         rows.push((l, c, t))
@@ -792,187 +1467,20 @@ fn Galley.window(mut g: Galley, mut f: vein.Fonts, label: str, body: Vec<str>) {
         let fit = std.f32.max((g.bottom - g.y - bar - 2.0 * pad) / lead, 1.0).to_u64()
         let z = std.num.min(a + fit, all.len())
         let h = bar + 2.0 * pad + (z - a).to_f32() * lead
-        let (x, y, w) = (EDGE, g.y, g.wide)
-        g.p.ring(x - 2.0, y - 2.0, w + 4.0, h + 4.0, 14.0, 4.0, 0x2E39FF14)
-        g.p.round(x, y, w, h, 12.0, CODE_BG)
-        g.p.ring(x, y, w, h, 12.0, 1.0, CODE_EDGE)
-        g.p.dot(x + 12.0, y + 12.0, 3.0, NEON)
-        g.p.dot(x + 22.0, y + 12.0, 3.0, NEON_DIM)
-        g.p.dot(x + 32.0, y + 12.0, 3.0, CODE_EDGE)
-        g.word(mut f, "$label${if a > 0 { " (cont.)" } else { "" }}", vein.MONO, 8.0, CODE_LABEL, x + 44.0, y + 14.8, 0)
-        g.p.line([(x + 1.0, y + bar), (x + w - 1.0, y + bar)], 0.8, 0.0, CODE_EDGE)
-        for q in a..z { let (i, k) = all[q]; let r = rows[i].clone(); g.p.lines(f, r.0, r.2, k, k + 1, x + pad, y + bar + pad + (q - a).to_f32() * lead, 0x4039FF14) }
+        let (x, y, w) = (g.left, g.y, g.wide)
+        if neon { g.p.ring(x - 2.0, y - 2.0, w + 4.0, h + 4.0, 14.0, 4.0, 0x2E39FF14) }
+        let r: f32 = if neon { 12.0 } else if d.square { 0.0 } else { 7.0 }
+        g.p.round(x, y, w, h, r, back)
+        g.p.ring(x, y, w, h, r, if neon { 1.0 } else { 0.7 }, edge)
+        if neon { g.p.dot(x + 12.0, y + 12.0, 3.0, 0xFF39FF14); g.p.dot(x + 22.0, y + 12.0, 3.0, 0xFF1FA33A); g.p.dot(x + 32.0, y + 12.0, 3.0, edge) }
+        if bar > 0.0 { g.word(mut f, "$label${if a > 0 { " (cont.)" } else { "" }}", vein.MONO, 8.0, name, if neon { x + 44.0 } else { x + pad }, y + (if neon { 14.8 } else { 17.0 }), 0) }
+        if neon { g.p.line([(x + 1.0, y + bar), (x + w - 1.0, y + bar)], 0.8, 0.0, edge) }
+        for q in a..z { let (i, k) = all[q]; let r = rows[i].clone(); g.p.lines(f, r.0, r.2, k, k + 1, x + pad, y + bar + pad + (q - a).to_f32() * lead, if neon { 0x4039FF14 } else { 0 }) }
         g.y += h
         a = z
         if a < all.len() { g.next() }
     }
-    g.y += 14.0
-}
-
-// ── Steps, chains and boxes ─────────────────────────────────────────────────────────────────
-
-/// Lines of a diagram without the arrows and marks that models put before them.
-fn steps_of(body: Vec<str>) -> Vec<str> {
-    let o: Vec<str> = []
-    for l in body {
-        let s = clean(l).trim().clone()
-        loop {
-            let was = s.len()
-            for m in ["↓", "↑", "→", "←", "⇓", "⇒", "▼", "▲", "►", "◄", "│", "├", "└", "┌", "┐", "┘", "┤", "┬", "┴", "┼", "─", "━", "┃", "-", "*", "•", "|"] { if s.starts_with(m) { s = s[m.len()..s.len()].trim().clone() } }
-            if item(s) is .Some(it) { if it.kind == 2 { s = it.text } }
-            if s.len() == was { break }
-        }
-        if !s.is_empty() { o.push(s) }
-    }
-    o
-}
-
-/// A line "Title: …" at the top is a heading for the diagram.
-fn Galley.caption(mut g: Galley, mut f: vein.Fonts, mut v: Vec<str>) {
-    if v.len() == 0 || !std.text.lower(v[0]).starts_with("title:") { return }
-    let s = v[0][6..v[0].len()].trim().clone()
-    let _ = v.remove(0) catch { _ => return }
-    if !s.is_empty() { let used: Vec<str> = []; g.head(mut f, 3, s, 110.0, mut used) }
-}
-
-/// Numbered boxes joined by dashed arrows, up to five in a row.
-fn Galley.steps(mut g: Galley, mut f: vein.Fonts, body: Vec<str>) {
-    let v = steps_of(body)
-    g.caption(mut f, mut v)
-    if v.len() == 0 { return }
-    let rtl = v.find_index({ s => arabic(s) }) is .Some(_)
-    let (gap, r, pad): (f32, f32, f32) = (18.0, 11.0, 7.0)
-    // Rows as even as they can be: six are three and three, not five and one.
-    let rows = (v.len() + 4) / 5
-    let per = (v.len() + rows - 1) / rows
-    let bw = std.f32.min(if per <= 3 { 170.0 } else { 150.0 }, (g.wide - (per - 1).to_f32() * gap) / per.to_f32())
-    let a: u64 = 0
-    g.y += 4.0
-    while a < v.len() {
-        let z = std.num.min(a + per, v.len())
-        let (heads, says): (Vec<Slab>, Vec<Slab>) = ([], [])
-        let h: f32 = 0.0
-        for i in a..z {
-            let bar = find_in(std.bytes.of_str(v[i]), 0, b"|")
-            let (t, d) = if bar is .Some(k) { (v[i][0..k].trim().clone(), v[i][k + 1..v[i].len()].trim().clone()) } else { (v[i].clone(), "") }
-            let hs = g.slab(mut f, t, Look { size: 9.5, lead: 12.0, c: 0xFF1F2330, bold: true, align: vein.CENTRE, ..BODY }, bw - 2.0 * pad)
-            let ds = g.slab(mut f, d, Look { size: 8.2, lead: 10.8, c: 0xFF4B5160, align: vein.CENTRE, ..BODY }, bw - 2.0 * pad)
-            h = std.f32.max(h, r + 8.0 + hs.t.h + (if d.is_empty() { 0.0 } else { 4.0 + ds.t.h }) + 10.0)
-            heads.push(hs)
-            says.push(ds)
-        }
-        g.need(r + 2.0 + h + 6.0)
-        let top = g.y + r + 2.0
-        let n = z - a
-        let x0 = EDGE + (g.wide - n.to_f32() * bw - (n - 1).to_f32() * gap) / 2.0
-        for i in 0..n {
-            let k = if rtl { n - 1 - i } else { i }
-            let x = x0 + k.to_f32() * (bw + gap)
-            let c = STEPS[(a + i) % 5]
-            g.p.round(x, top, bw, h, 9.0, 0xFFF7F8FC)
-            g.p.ring(x, top, bw, h, 9.0, 1.3, c)
-            g.p.dot(x + bw / 2.0, top, r + 0.8, 0xFFFFFFFF)
-            g.p.dot(x + bw / 2.0, top, r, c)
-            let face = g.set.b
-            g.word(mut f, "${if a + i + 1 < 10 { "0" } else { "" }}${a + i + 1}", face, 8.5, 0xFFFFFFFF, x + bw / 2.0, top + 3.0, 1)
-            let y = top + r + 8.0
-            g.put(f, heads[i], 0, heads[i].t.lines.len(), x + pad, y, 0)
-            g.put(f, says[i], 0, says[i].t.lines.len(), x + pad, y + heads[i].t.h + 4.0, 0)
-            if i + 1 < n {
-                // From this box to the next one.
-                let mid = top + h / 2.0
-                let (p, q) = if rtl { (x - 2.0, x - gap + 2.0) } else { (x + bw + 2.0, x + bw + gap - 2.0) }
-                let d: f32 = if q > p { 1.0 } else { -1.0 }
-                g.p.line([(p, mid), (q - d * 6.0, mid)], 1.2, 2.0, MUTED)
-                g.p.shape([(q, mid), (q - d * 6.0, mid - 4.0), (q - d * 6.0, mid + 4.0)], MUTED)
-            }
-        }
-        g.y = top + h + 12.0
-        a = z
-    }
-    g.y += 4.0
-}
-
-/// Boxes joined by solid arrows, three in a row; a longer chain bends down to the next one.
-fn Galley.chain(mut g: Galley, mut f: vein.Fonts, body: Vec<str>) {
-    let v = steps_of(body)
-    g.caption(mut f, mut v)
-    if v.len() == 0 { return }
-    let rtl = v.find_index({ s => arabic(s) }) is .Some(_)
-    let gap: f32 = 28.0
-    let bw = (g.wide - 2.0 * gap) / 3.0
-    let a: u64 = 0
-    // Where the arrow from the row above begins.
-    let last: Option<(f32, f32, u64)> = .None
-    while a < v.len() {
-        let z = std.num.min(a + 3, v.len())
-        let row: Vec<Slab> = []
-        let h: f32 = 62.0
-        for i in a..z { let s = g.slab(mut f, v[i], Look { size: 10.0, lead: 13.0, c: 0xFFFFFFFF, bold: true, align: vein.CENTRE, ..BODY }, bw - 16.0); h = std.f32.max(h, s.t.h + 24.0); row.push(s) }
-        g.need(h + 4.0)
-        let (top, n) = (g.y, z - a)
-        let x0 = EDGE + (g.wide - n.to_f32() * bw - (n - 1).to_f32() * gap) / 2.0
-        let mid = top + h / 2.0
-        for i in 0..n {
-            let k = if rtl { n - 1 - i } else { i }
-            let x = x0 + k.to_f32() * (bw + gap)
-            g.p.round(x, top, bw, h, 8.0, CHAIN[(a + i) % 5])
-            g.put(f, row[i], 0, row[i].t.lines.len(), x + 8.0, top + (h - row[i].t.h) / 2.0, 0)
-            if i + 1 < n {
-                let (p, q) = if rtl { (x - 3.0, x - gap + 3.0) } else { (x + bw + 3.0, x + bw + gap - 3.0) }
-                let d: f32 = if q > p { 1.0 } else { -1.0 }
-                g.p.shape([(p, mid - 3.6), (q - d * 10.0, mid - 3.6), (q - d * 10.0, mid - 8.0), (q, mid), (q - d * 10.0, mid + 8.0), (q - d * 10.0, mid + 3.6), (p, mid + 3.6)], ARROW)
-            }
-        }
-        let first = x0 + (if rtl { n - 1 } else { 0 }).to_f32() * (bw + gap) + bw / 2.0
-        if last is .Some(l) { if l.2 == g.p.at() {
-            let half = (l.1 + top) / 2.0
-            g.p.line([(l.0, l.1 + 3.0), (l.0, half), (first, half), (first, top - 9.0)], 2.0, 0.0, ARROW)
-            g.p.shape([(first - 6.0, top - 9.0), (first + 6.0, top - 9.0), (first, top - 1.0)], ARROW)
-        } }
-        last = .Some((x0 + (if rtl { 0 } else { n - 1 }).to_f32() * (bw + gap) + bw / 2.0, top + h, g.p.at()))
-        g.y = top + h + (if z < v.len() { 34.0 } else { 14.0 })
-        a = z
-    }
-}
-
-/// A shaded box: its first line is the title, each one after it a point.
-fn Galley.callout(mut g: Galley, mut f: vein.Fonts, body: Vec<str>) {
-    let v: Vec<str> = [l.trim().clone() for l in body if !l.trim().is_empty()]
-    if v.len() == 0 { return }
-    let title = if heading(v[0]) is .Some(h) { h.1 } else { v[0].clone() }
-    let inner = g.wide - 32.0
-    let head = g.slab(mut f, title, Look { size: 13.0, lead: 17.0, c: 0xFF4A1E3E, bold: true, ..BODY }, inner)
-    let v2: Vec<(Slab, str, u8)> = []
-    for i in 1..v.len() { let it = item(v[i]); let (s, num, kind): (str, str, u8) = if it is .Some(q) { (q.text, q.num, q.kind) } else { (v[i].clone(), "", 1) }; v2.push((g.slab(mut f, s, Look { size: 10.5, lead: 15.0, c: 0xFF2A1A26, ..BODY }, inner - 14.0), num, kind)) }
-    let a: u64 = 0
-    let begun = false
-    loop {
-        // As many points as fit; the box goes on over the page.
-        let h: f32 = 24.0 + (if begun { 0.0 } else { head.t.h + (if v2.len() > 0 { 6.0 } else { 0.0 }) })
-        if a < v2.len() { g.need(h + std.f32.min(v2[a].0.t.h, 300.0) + 4.0) } else { g.need(h) }
-        let z = a
-        while z < v2.len() && (g.y + h + v2[z].0.t.h + 4.0 <= g.bottom || z == a) { h += v2[z].0.t.h + 4.0; z += 1 }
-        let (y, w) = (g.y, g.wide)
-        g.p.rect(EDGE, y, w, h, 0xFFF8E9EF)
-        g.p.ring(EDGE, y, w, h, 0.0, 0.8, 0xFFE7C3D1)
-        let cy = y + 12.0
-        if !begun { g.put(f, head, 0, head.t.lines.len(), EDGE + 16.0, cy, 0); cy += head.t.h + 6.0 }
-        begun = true
-        for i in a..z {
-            let s = v2[i].0.clone()
-            let base = cy + s.t.lines[0].base
-            let x = if s.t.rtl { EDGE + 16.0 + inner - 5.0 } else { EDGE + 21.0 }
-            if v2[i].2 == 2 { let face = g.set.b; g.word_in(mut f, v2[i].1, face, 10.5, 0xFF2A1A26, if s.t.rtl { x - 5.0 } else { x + 5.0 }, base, if s.t.rtl { 0 } else { 2 }, s.t.rtl) } else { g.p.dot(x, base - 3.7, 1.8, 0xFF4A1E3E) }
-            g.put(f, s, 0, s.t.lines.len(), if s.t.rtl { EDGE + 16.0 } else { EDGE + 30.0 }, cy, 0)
-            cy += s.t.h + 4.0
-        }
-        g.y += h
-        a = z
-        if a >= v2.len() { break }
-        g.next()
-    }
-    g.y += 14.0
+    g.y += if small { 8.0 } else { 14.0 }
 }
 
 test "marks inside a line" {

@@ -52,7 +52,7 @@ Use it with `ATRIUM_KEYSTORE` and `ATRIUM_KEYSTORE_PASSWORD` in the environment.
 
 `.github/workflows/release.yml` does the same on GitHub's own machines whenever something is pushed to `main`. It reads the version from `body/app/state.blood` (`VERSION`), and if there is no release of that version yet, it builds one and publishes it with the text in `docs/release.md`. To publish the next version, change `VERSION` and that text, and push.
 
-If a build does not work there, for example because a package has moved, it publishes the files in `dist/` instead, which were built and tried beforehand, and says so in the release. They belong to version 1.3.1; for a later version there is no such net, and the workflow fails. Put the files of that version into `dist/<version>/` if you want one.
+If a build does not work there, for example because a package has moved, it publishes the files in `dist/` instead, which were built and tried beforehand, and says so in the release. They belong to version 1.4.0; for a later version there is no such net, and the workflow fails. Put the files of that version into `dist/<version>/` if you want one.
 
 ## On Windows
 
@@ -60,7 +60,7 @@ With Blood and Microsoft's C++ build tools installed, this should do the same. I
 
 ```
 blood build atrium.win.main -o atrium.exe
-python tools\pack.py atrium.exe Atrium.exe fonts icons 1.3.1
+python tools\pack.py atrium.exe Atrium.exe fonts icons 1.4.0
 blood build autopsy.beside.main --release -o Autopsy.exe
 ```
 
@@ -76,7 +76,15 @@ A script is lines such as `goto Start here.md`, `click 300 200`, `type hello`, `
 
 The driver starts no other programs. For the search engine, `python3 tools/beside.py <settings folder> <autopsy>` does it beside it: `set ai_web on` switches it on, `plug autopsy` opens its settings, `onclip` puts something on the clipboard, `keyring` shows the keys that are kept, `live 20000` lets real time pass, and `naps 60000` counts how often the app wakes by itself.
 
+`blood build atrium.sheet.main -o sheet` lays out a Markdown file the way the AI's PDFs are laid out: `./sheet lecture.md out.pdf "The title" notebook teal`. `./sheet fuzz 0 2000 lecture.md` does it with 2000 documents shuffled from the lines of that file, in every design.
+
+For typing by voice and for updates there are stand-ins to write yourself: `set ai_google http://127.0.0.1:8096` sends the driver to a server of your own instead of Google, `speak 1` gives it sound while `live` runs, and `said` prints what stands in the chat. `fresh Atrium-Portable.zip http://127.0.0.1:8095/MedoShinwa/Atrium` lets it look for a newer version there.
+
 `blood build atrium.press.main -o press` makes a tool that prints pages of a PDF to pictures, for comparing with other readers, and damages files on purpose (`press file.pdf 1 fuzz 0 500`) to see that the reader survives.
+
+## What the update inside the app expects
+
+The app asks for `releases/latest/download/SHA256.txt` and learns the newest version from where GitHub sends it. So a release needs a tag such as `v1.5`, the files `Atrium-Setup.exe`, `Atrium-Portable.zip` and `Atrium-Android.apk` under these names, and `SHA256.txt` with their sums, as `sha256sum` writes them. The workflow makes all of that. An Android app only goes over an older one that was signed with the same key. Where releases are looked for stands in `Fresh` in `body/app/state.blood`; whoever makes an app of their own from this has to change it.
 
 ## Changing things
 

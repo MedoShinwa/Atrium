@@ -381,36 +381,46 @@ pub fn tinted(mut px: Vec<u32>, bg: u32, ink: u32) {
     }
 }
 
-/// Buttons in the line above the pages. Answers the width it used.
-priv fn film_tools(mut b: Body, p: str, right: f32, y: f32, s: f32, room: f32) -> f32 {
-    let x = right
+/// The bar above a PDF or a presentation: which page it is, the pen (or the screen to present on), the
+/// search, and the rest behind three dots.
+priv fn film_top(mut b: Body, p: str, x: f32, y: f32, w: f32, h: f32) {
+    let s = b.u.unit()
+    let by = y + (h - s) / 2.0
     let a = atrium.app.pdf_of(b.app, p)
     let deck = atrium.md.media_of(atrium.app.ext_of(p)) is .Slides
-    b.u.button("find", if deck { "Find in these slides" } else { "Find in this PDF" }, x - s, y, s, false, .Pdf("find"))
-    x -= s
-    if room > 330.0 { b.u.button("width", "Fit to the width", x - s, y, s, false, .Pdf("fit")); b.u.button("whole", if deck { "Show the whole slide" } else { "Show the whole page" }, x - 2.0 * s, y, s, false, .Pdf("whole")); x -= 2.0 * s }
-    b.u.button("plus", "Larger", x - s, y, s, false, .Pdf("in"))
-    x -= s
-    if room > 420.0 { let c = b.u.s.soft; b.u.word_mid(vein.SOFT, 12.0, "${(a.scale * 100.0 / 1.3333 + 0.5).to_i64()} %", x - 21.0, y + s / 2.0, c); x -= 42.0 }
-    b.u.button("minus", "Smaller", x - s, y, s, false, .Pdf("out"))
-    x -= s + 6.0
-    if room > 250.0 {
-        let of = " of ${a.pages}"
-        let ow = b.u.measure(vein.SOFT, 12.5, of) + 6.0
-        let soft = b.u.s.soft
-        if a.pages > 0 { let _ = b.u.word(vein.SOFT, 12.5, of, x - ow, y + s / 2.0, ow, soft) }
-        x -= ow
-        let fw: f32 = 38.0
-        let q = atrium.ui.slot("filmpage", "${a.page}", "")
-        q.enter = .Pdf("page")
-        q.size = 12.5
-        b.u.l.round(x - fw, y + 2.0, fw, s - 4.0, 5.0, b.u.s.lift)
-        b.u.field(move q, x - fw + 8.0, y + 2.0, fw - 12.0, s - 4.0)
-        b.u.tip("Go to a page")
-        x -= fw + 6.0
+    let soft = b.u.s.soft
+    let right = x + w - 8.0 - s
+    b.u.button("more", "More", right, by, s, false, .MenuPdf(p.clone()))
+    right -= s
+    b.u.button("find", if deck { "Find in these slides" } else { "Find in this PDF" }, right, by, s, false, .Pdf("find"))
+    // What one does most has its name beside it, where there is room.
+    let what: Option<(str, str, str, atrium.app.Msg)> = if deck { .Some(("present", "Present", "Present on the whole screen (F5)", .Present(p.clone()))) } else if atrium.app.hand_on(b.app) { .Some(("pen", "Annotate", "Annotate: open in the default app", .OpenOut(p.clone()))) } else { .None }
+    if what is .Some(q) {
+        let bw = if w > 420.0 { b.u.measure(vein.SOFT_BOLD, 13.0, q.1) + 42.0 } else { s }
+        right -= bw + 4.0
+        if bw > s {
+            let hot = b.u.tap(right, by, bw, s, q.3.clone())
+            b.u.tip(q.2)
+            b.u.l.round(right, by + 1.0, bw, s - 2.0, 7.0, if hot { b.u.s.lift } else { 0 })
+            b.u.l.ring(right, by + 1.0, bw, s - 2.0, 7.0, 1.0, b.u.s.line)
+            let (ink, art) = (b.u.s.ink, b.u.s.art)
+            b.u.icon(q.0, right + 11.0, by + s / 2.0 - 8.0, 16.0, art)
+            let _ = b.u.word(vein.SOFT_BOLD, 13.0, q.1, right + 33.0, by + s / 2.0, bw, ink)
+        } else { b.u.button(q.0, q.2, right, by, s, false, q.3.clone()) }
     }
-    b.u.button("thumbs", "Pages, contents and stains", x - s, y, s, a.thumbs, .Pdf("thumbs"))
-    right - x + s + 8.0
+    if a.pages == 0 { return }
+    // The page stands in the middle, unless the buttons reach that far.
+    let of = "of ${a.pages}"
+    let fw = std.f32.max(b.u.measure(vein.SOFT_BOLD, 13.0, "${a.pages}"), 16.0) + 22.0
+    let all = fw + 8.0 + b.u.measure(vein.SOFT, 13.0, of)
+    let px = std.f32.max(std.f32.min(x + (w - all) / 2.0, right - all - 12.0), x + 10.0)
+    let q = atrium.ui.slot("filmpage", "${a.page}", "")
+    q.enter = .Pdf("page")
+    q.size = 13.0
+    b.u.l.round(px, by + 2.0, fw, s - 4.0, 6.0, b.u.s.lift)
+    b.u.field(move q, px + 11.0, by + 2.0, fw - 14.0, s - 4.0)
+    b.u.tip("Go to a page")
+    let _ = b.u.word(vein.SOFT, 13.0, of, px + fw + 8.0, by + s / 2.0, all, soft)
 }
 
 priv fn film_strip(mut b: Body, i: u64, x: f32, y: f32, w: f32, h: f32) {

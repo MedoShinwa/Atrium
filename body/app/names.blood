@@ -35,7 +35,7 @@ priv const STARTS: [(str, str); 1] = [
     ("Change the keys for ", "Change the hotkey for "),
 ]
 
-priv const PLAIN: [(str, str); 215] = [
+priv const PLAIN: [(str, str); 213] = [
     ("Open a corpus first, then share it again.", "Open a vault first, then share it again."),
     ("Rosewater", "Pink white"),
     ("Black rose", "Pink black"),
@@ -46,7 +46,7 @@ priv const PLAIN: [(str, str); 215] = [
     ("A file of this corpus…", "A file of this vault…"),
     ("Make a cell of the whole talk", "Make a note of the whole talk"),
     ("Chat with cyborgs", "Chat with AI"),
-    ("Ask any cyborg for a PDF. Atrium makes it on this device, puts it in a vessel and links it in the cell you name.", "Ask any model for a PDF. Atrium makes it on this device, puts it in a folder and links it in the note you name."),
+    ("Ask any cyborg for a PDF. Atrium makes it on this computer, puts it in a vessel and links it in the cell you name.", "Ask any model for a PDF. Atrium makes it on this device, puts it in a folder and links it in the note you name."),
     ("Settings of the cyborgs", "AI settings"),
     ("They can look through your cells and PDFs, read the pages you name, and file what they make.", "It can look through your notes and PDFs, read the pages you name, and file what it makes."),
     ("An MCP server for llama.cpp and others, so that a model on any of your computers can use this corpus.", "An MCP server for llama.cpp and others, so that a model on any of your computers can use this vault."),
@@ -104,7 +104,6 @@ priv const PLAIN: [(str, str); 215] = [
     ("Blood flow", "Moving links"),
     ("Cells", "Notes"),
     ("Vessels", "Folders"),
-    ("Volume", "Size"),
     ("Circulation", "Graph view"),
     ("Circulation: graph of every link", "Graph view: every link"),
     ("Close this corpus", "Close this vault"),
@@ -143,12 +142,11 @@ priv const PLAIN: [(str, str); 215] = [
     ("Handwritten notes are switched off in Vitals, Prosthetics.", "Handwritten notes are switched off in Settings, Plugins."),
     ("Handwritten notes go in which vessel?", "Handwritten notes go in which folder?"),
     ("Headings form the spine of a cell. Start a line with # to add the first one.", "Headings make the outline of a note. Start a line with # to add the first one."),
-    ("Heart and flow", "Animation"),
+    ("Heart and flow", "Heartbeat and drops"),
+    ("The heart in the corner and the line of the pulse below.", "The logo in the corner beats, and a line runs at the foot of the window."),
     ("Heart feels your writing", "Beat follows your writing"),
     ("Resting heart rate", "Resting beat"),
     ("How fast the heart beats when you aren't typing.", "How fast it beats when you aren't typing."),
-    ("The Heart", "Vault"),
-    ("The Heart: this corpus and its pulse", "This vault"),
     ("Link to a cell", "Link to a note"),
     ("Links in and out of this cell", "Backlinks and outgoing links"),
     ("Links in and out", "Backlinks and outgoing links"),

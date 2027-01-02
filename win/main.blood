@@ -155,7 +155,7 @@ fn got(mut s: Seat, h: u64, m: u32, w: u64, l: i64) -> Option<i64> needs { glass
         0x00A1 => if w == 9 { return .Some(0) },
         0x00A2 => if w == 9 { let _ = glass.Win.post(h, 0x0112, if glass.Win.zoomed(h) != 0 { 0xF120 } else { 0xF030 }, 0); return .Some(0) },
         0x0024 => { let b: Vec<u8> = Vec.filled(8, 0u8); let k = s.k; glass.set(mut b, 0, 4, (360.0 * k).to_u64()); glass.set(mut b, 4, 4, (420.0 * k).to_u64()); glass.Win.poke(l.to_u64() + 24, b, 8); return .Some(0) },
-        0x0005 => { s.small = w == 1; if w != 1 { s.o.b.app.max = w == 2; size(mut s, h); look(mut s, h, t) } else { let _ = glass.Win.trim(glass.Win.process(), 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF) }; return .Some(0) },
+        0x0005 => { s.small = w == 1; if w != 1 { s.o.b.app.max = w == 2; size(mut s, h); look(mut s, h, t) } else { atrium.ai.live_stop(mut s.o.b); let _ = glass.Win.trim(glass.Win.process(), 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF) }; return .Some(0) },
         0x02E0 => {
             s.k = (w & 0xFFFF).to_f32() / 96.0
             let b = glass.grab(l.to_u64(), 16)
@@ -382,6 +382,7 @@ fn ask(raw: u64, h: u64, f: atrium.app.Fx) needs { glass.Win, glass.Net, Com, st
         }),
         "chat-file" => { let p = glass.pick_file(h, "Attach a file", "All files|*.*|", "", "", false); if !p.is_empty() { attach(raw, p, -1.0, -1.0) } },
         "sound" => with(raw, { mut s => beat(mut s) }),
+        "update" => { let no = renew(h, x, f.args.get_cloned(1) ?? ""); if !no.is_empty() { with(raw, { mut s => atrium.fresh.refused(mut s.o.d, mut s.o.b, no) }) } },
         "print" => print(raw, h, x),
         "prefs-out" => {
             let p = glass.pick_file(h, "Save settings", "Atrium settings|*.json|", "Atrium settings.json", "json", true)
@@ -394,6 +395,27 @@ fn ask(raw: u64, h: u64, f: atrium.app.Fx) needs { glass.Win, glass.Net, Com, st
         _ => (),
     }
 }
+
+/// Starts the new version. The installer closes Atrium itself, puts the new one in place and opens it.
+/// Without one the programs are changed here, and the new one waits until this one has ended.
+fn renew(h: u64, path: str, file: str) -> str needs { glass.Win, std.sys.Fs } {
+    if file == SETUP { return if glass.Win.run(h, glass.wide("open"), glass.wide(glass.slash(path)), glass.wide("/S /reopen"), 0, 1) > 32 { "" } else { "Windows didn't start the installer." } }
+    let exe = program()
+    let no = atrium.fresh.swap(path, exe)
+    if !no.is_empty() { return no }
+    if glass.Win.run(h, glass.wide("open"), glass.wide(glass.slash(exe)), glass.wide(UPDATED), 0, 1) <= 32 { return "Windows didn't start the new version. It is in its place and opens the next time." }
+    let _ = glass.Win.post(h, 0x0010, 0, 0)
+    ""
+}
+
+const SETUP: str = "Atrium-Setup.exe"
+/// Says to a new version that the old one may still be ending.
+const UPDATED: str = "--updated"
+
+fn program() -> str needs { glass.Win } { atrium.disk.slashes(glass.exe_path().replace("\\", "/")) }
+
+/// What this Atrium takes of a new version: the installer where it came with one, else the programs.
+fn takes(base: str) -> str needs { glass.Win, std.sys.Fs } { let here = atrium.txt.dir(program()); if base != "$here/Atrium data" && (std.sys.Fs.exists("$here/Uninstall.exe") ?? false) { SETUP } else { "Atrium-Portable.zip" } }
 
 /// Programs are shown in their folder, never started from a note.
 fn runs(p: str) -> bool { match atrium.txt.ext(p) { "exe" | "bat" | "cmd" | "com" | "msi" | "ps1" | "vbs" | "js" | "jse" | "wsf" | "scr" | "lnk" | "hta" | "reg" | "cpl" | "jar" | "pif" | "vbe" | "msc" | "url" => true, _ => false } }
@@ -709,11 +731,25 @@ pub fn main() -> u8 {
 fn live() -> u8 needs { glass.Win, glass.Net, Com, std.sys.Fs, std.sys.Clock, std.sys.Threads, std.sys.Env, atrium.disk.Walk } {
     let class = glass.wide("AtriumWindow")
     let args = std.os.args()
-    let wanted = if args.len() > 0 { args[0].clone() } else { "" }
-    let _ = glass.Win.mutex(0, 0, glass.wide("Local\\Atrium-one"))
-    if glass.Win.error() == 183 {
-        // Already open: bring that window forward and pass on what was asked.
+    let wanted = if args.len() > 0 && args[0] != UPDATED { args[0].clone() } else { "" }
+    let one = glass.Win.mutex(0, 0, glass.wide("Local\\Atrium-one"))
+    let open = glass.Win.error() == 183
+    // The version before is still saving and closing: a moment's patience.
+    if args.len() > 0 && args[0] == UPDATED {
+        let n: u64 = 0
+        while open && n < 80 {
+            let _ = glass.Win.close(one)
+            std.sys.Clock.sleep(std.time.millis(250))
+            one = glass.Win.mutex(0, 0, glass.wide("Local\\Atrium-one"))
+            open = glass.Win.error() == 183
+            n += 1
+        }
+    }
+    if open {
+        // Already open: bring that window forward and pass on what was asked. It may still be on its
+        // way, if the icon was pressed twice.
         let other = glass.Win.find(class, 0)
+        for _ in 0..20u64 { if other != 0 { break }; std.sys.Clock.sleep(std.time.millis(200)); other = glass.Win.find(class, 0) }
         if other != 0 {
             if glass.Win.iconic(other) != 0 { let _ = glass.Win.show(other, 9) }
             let _ = glass.Win.front(other)
@@ -751,6 +787,8 @@ fn live() -> u8 needs { glass.Win, glass.Net, Com, std.sys.Fs, std.sys.Clock, st
     s.o.b.app.now = glass.now()
     atrium.disk.boot(mut s.o.d, mut s.o.b, base, glass.known(5), glass.zone())
     for q in keys(base) { s.o.b.ai.keys.insert(q.0.clone(), q.1.clone()) }
+    atrium.fresh.sweep(program())
+    s.o.b.app.fresh.file = takes(base)
     for i in 0..3u8 { let (d, _) = letters(i); s.o.font(i, d) }
     let last = if s.o.d.recents.len() > 0 { s.o.d.recents[0].0.clone() } else { "" }
     let raw = std.hot.box_new<Seat>(move s)

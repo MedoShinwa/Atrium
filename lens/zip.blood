@@ -53,3 +53,11 @@ fn File.unpack_part(mut f: File, e: Part) -> Vec<u8> needs { std.sys.Fs } {
     let _ = std.compress.deflate.inflate_prefix_into(d, o, 32768, mut out) catch { _ => return out }
     out
 }
+
+/// One file out of a packed one, whole or not at all.
+pub fn unzipped(path: str, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    let f = File.raw([], path, s.len)
+    for p in f.parts() { if p.name == name { let d = f.unpack_part(p); return if d.len() == p.size { .Some(d) } else { .None } } }
+    .None
+}

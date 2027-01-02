@@ -1,0 +1,304 @@
+/// Typing by voice: while someone speaks, Google's model for live speech writes along, and the words
+/// stand on the page for the question as they come. Nothing is ever sent by itself.
+namespace atrium.ai
+
+/// The model that listens. It tells by itself which languages are spoken, also two in one sentence.
+pub const LISTENER: str = "gemini-transcribe-live-1"
+
+/// How a dictation stands: nothing, calling, listening, or waiting for the last words.
+pub const QUIET: u8 = 0
+pub const CALLING: u8 = 1
+pub const LISTENS: u8 = 2
+pub const ENDING: u8 = 3
+
+/// Google ends a line after ten minutes. Before that a new one is taken, at a pause if there is one.
+const LINE_SOON: f64 = 540000.0
+const LINE_LAST: f64 = 582000.0
+/// Sound that waits for the line: a little over ten seconds.
+const WAITS: u64 = 16000 * 2 * 12
+/// Nobody has said a word for so long: the microphone isn't left on by mistake.
+const LULL: f64 = 75000.0
+
+/// `line` is the number of the line to Google. `wait` holds the sound that came before it was open.
+/// `a..b` is the stretch of the page that the draft of the sentence being spoken stands on, `was` the
+/// whole page as it was left, and `skip` how many words of that sentence are the person's own by now.
+pub struct Live { stage: u8 = 0, chat: str = "", line: u64 = 0, sock: atrium.sock.Sock, wait: Vec<u8> = Vec.new<u8>(), dialed: f64 = 0.0, ready: f64 = 0.0, heard: f64 = 0.0, ended: f64 = 0.0, settled: f64 = 0.0, tries: u8 = 0, was: str = "", a: u64 = 0, b: u64 = 0, skip: u64 = 0, loud: f32 = 0.0 }
+
+pub fn Live.new() -> Live { Live { sock: atrium.sock.Sock.new(1) } }
+
+/// Whether speech can be written along here: with a key for Gemini, unless a server of one's own
+/// answers that can hear by itself. What is said then stays in the house.
+pub fn live_ok(b: atrium.body.Body) -> bool { !key(b, "gemini").is_empty() && (is_far(b.app) || ear(b).is_empty()) }
+
+pub fn live_on(b: atrium.body.Body, id: str) -> bool { b.ai.live.stage != QUIET && b.ai.live.chat == id }
+
+// ── Beginning and ending ────────────────────────────────────────────────────────────────────
+
+pub fn live_start(mut b: atrium.body.Body, id: str) {
+    if b.ai.live.stage != QUIET || b.ai.mic.on { return }
+    let .Some(e) = pen(b, id) else { return }
+    let now = b.app.now
+    let at = std.num.max(b.eds[e].a, b.eds[e].b)
+    b.ai.live = Live { chat: id.clone(), heard: now, was: b.eds[e].text.clone(), a: at, b: at, dialed: now, stage: CALLING, sock: atrium.sock.Sock.new(1) }
+    b.ai.mic = Mic { on: true, began: now, chat: id.clone(), loud: [], data: [] }
+    b.asks.push(atrium.app.Fx { name: "mic", args: ["on"] })
+    // The line is opened with the first sound: a phone may still have to ask whether it may listen.
+    b.dirty = true
+}
+
+fn pen(b: atrium.body.Body, id: str) -> Option<u64> { b.eds.find_index({ e => e.path == "chat:$id" }) }
+
+fn google(b: atrium.body.Body) -> str { let s = atrium.app.pref(b.app, "ai_google").trim().clone(); while s.ends_with("/") { s = s[0..s.len() - 1].clone() }; if s.is_empty() { GEMINI } else { s } }
+
+/// Opens a line. What is said meanwhile waits.
+fn call(mut b: atrium.body.Body) {
+    let .Some(u) = atrium.http.url("${google(b)}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent") else { live_fail(mut b, "The address for Google in the settings isn't one."); return }
+    let id = b.wire.next
+    b.wire.next += 1
+    b.ai.live.line = id
+    b.ai.live.sock = atrium.sock.Sock.new(std.hash.wymix(b.app.now.to_bits(), id))
+    b.ai.live.dialed = b.app.now
+    b.ai.live.ready = 0.0
+    if b.ai.live.stage != ENDING { b.ai.live.stage = CALLING }
+    b.wire.wants.push(.Dial { id, host: u.host.clone(), port: u.port, tls: u.tls })
+    b.dirty = true
+}
+
+fn mic_off(mut b: atrium.body.Body) { if b.ai.mic.on { b.ai.mic.on = false; b.ai.mic.data = []; b.asks.push(atrium.app.Fx { name: "mic", args: ["off"] }) } }
+
+/// The person has said enough. What was just said is still written down.
+pub fn live_stop(mut b: atrium.body.Body) {
+    if b.ai.live.stage == QUIET || b.ai.live.stage == ENDING { return }
+    mic_off(mut b)
+    b.dirty = true
+    b.ai.live.ended = b.app.now
+    b.ai.live.settled = 0.0
+    // Nothing was said before there was a line: then there is nothing to wait for.
+    if b.ai.live.stage == CALLING && b.ai.live.wait.len() < 16000 { live_drop(mut b); return }
+    if b.ai.live.ready > 0.0 { say_line(mut b, "{\"realtimeInput\":{\"audioStreamEnd\":true}}") }
+    b.ai.live.stage = ENDING
+}
+
+/// The app has gone to the background. While a phone asks whether Atrium may listen, it says so too.
+pub fn live_away(mut b: atrium.body.Body) { if b.ai.live.line != 0 { live_stop(mut b) } }
+
+/// Ends it here and now. The words that stand there stay as they are.
+pub fn live_drop(mut b: atrium.body.Body) {
+    if b.ai.live.stage == QUIET { return }
+    mic_off(mut b)
+    hang_up(mut b)
+    b.ai.live = Live.new()
+    b.dirty = true
+}
+
+fn hang_up(mut b: atrium.body.Body) {
+    let id = b.ai.live.line
+    if id == 0 { return }
+    if b.ai.live.ready > 0.0 { let d = b.ai.live.sock.bye(); b.wire.wants.push(.Send { id, bytes: d }) }
+    b.wire.wants.push(.Shut(id))
+    b.ai.live.line = 0
+    b.ai.live.ready = 0.0
+}
+
+fn live_fail(mut b: atrium.body.Body, why: str) { live_drop(mut b); atrium.app.drip(mut b.app, why, true) }
+
+// ── The line ────────────────────────────────────────────────────────────────────────────────
+
+fn say_line(mut b: atrium.body.Body, t: str) { let d = b.ai.live.sock.text(t); let id = b.ai.live.line; b.wire.wants.push(.Send { id, bytes: d }) }
+
+/// A tenth of a second of sound, or the word that there is none.
+fn live_sound(mut b: atrium.body.Body, d: Vec<u8>, why: str) {
+    b.dirty = true
+    if !why.is_empty() { live_fail(mut b, why); return }
+    if b.ai.live.line == 0 && b.ai.live.stage == CALLING { b.ai.live.heard = b.app.now; call(mut b) }
+    let top: i64 = 0
+    let i: u64 = 0
+    while i + 1 < d.len() { let v = d[i].to_i64() | d[i + 1].to_i64() << 8; if v > 32767 { v -= 65536 }; top = std.num.max(top, if v < 0 { -v } else { v }); i += 2 }
+    b.ai.live.loud = std.f32.max(std.f32.min(std.f32.sqrt(top.to_f32() / 16000.0), 1.0), b.ai.live.loud * 0.55)
+    if b.ai.live.ready > 0.0 { send_sound(mut b, d); return }
+    b.ai.live.wait.push_bytes(d)
+    if b.ai.live.wait.len() > WAITS { let n = b.ai.live.wait.len() - WAITS; b.ai.live.wait.drop_front(n + n % 2) }
+}
+
+fn send_sound(mut b: atrium.body.Body, d: [u8]) { say_line(mut b, "{\"realtimeInput\":{\"audio\":{\"data\":\"${atrium.mcp.b64(d)}\",\"mimeType\":\"audio/pcm;rate=16000\"}}}") }
+
+/// News from the host about a line. False when it isn't the one to Google.
+fn live_heard(mut b: atrium.body.Body, h: atrium.wire.Heard) -> bool {
+    let id = match h { .Up(id) | .Bytes { id, .. } | .Gone { id, .. } => id, _ => 0 }
+    if id == 0 || id != b.ai.live.line { return false }
+    b.dirty = true
+    let v: Vec<atrium.sock.News> = []
+    match h {
+        .Up(_) => if atrium.http.url("${google(b)}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent") is .Some(u) {
+            // The key goes into the head, where no log of addresses ever sees it.
+            let d = b.ai.live.sock.greet(u, [("x-goog-api-key", key(b, "gemini")), ("User-Agent", "Atrium/${atrium.app.VERSION}")])
+            b.wire.wants.push(.Send { id, bytes: d })
+        },
+        .Bytes { data, .. } => v = b.ai.live.sock.feed(data),
+        .Gone { why, .. } => {
+            v = b.ai.live.sock.gone()
+            if !b.ai.live.sock.open && b.ai.live.sock.status == 0 { live_fail(mut b, if why.contains("safe connection") || why.contains("Android doesn't") { why.clone() } else { "No internet." }); return true }
+        },
+        _ => (),
+    }
+    for n in v { if b.ai.live.line == id { live_news(mut b, n) } }
+    if b.ai.live.line == id { let out = b.ai.live.sock.take(); if out.len() > 0 { b.wire.wants.push(.Send { id, bytes: out }) } }
+    true
+}
+
+fn live_news(mut b: atrium.body.Body, n: atrium.sock.News) {
+    let now = b.app.now
+    match n {
+        .Open => say_line(mut b, "{\"setup\":{\"model\":\"models/$LISTENER\",\"generationConfig\":{\"responseModalities\":[\"TEXT\"]},\"inputAudioTranscription\":{\"languageCodes\":[]}}}"),
+        .Said(d) => {
+            let v = atrium.mcp.read(d) ?? std.json.Value.Null
+            if v.get_view("setupComplete") is .Some(_) {
+                b.ai.live.ready = now
+                let d2 = std.mem.replace(mut b.ai.live.wait, Vec.new<u8>())
+                let i: u64 = 0
+                while i < d2.len() { let e = std.num.min(i + 6400, d2.len()); send_sound(mut b, d2.view_of()[i..e]); i = e }
+                if b.ai.live.stage == ENDING { b.ai.live.ended = now; say_line(mut b, "{\"realtimeInput\":{\"audioStreamEnd\":true}}") } else { b.ai.live.stage = LISTENS }
+                return
+            }
+            let c = atrium.mcp.under(v, "serverContent")
+            // What is final comes first: a draft in the same message is for the next sentence.
+            let done = atrium.mcp.text(atrium.mcp.under(c, "inputTranscription"), "text")
+            if !done.is_empty() { words(mut b, done, true) }
+            let draft = atrium.mcp.text(atrium.mcp.under(c, "interimInputTranscription"), "text")
+            if !draft.is_empty() { words(mut b, draft, false) }
+            if v.get_view("goAway") is .Some(_) && b.ai.live.stage == LISTENS { renew(mut b) }
+        },
+        .Refused { status, body } => live_fail(mut b, refusal(status, std.text.from_utf8_lossy(body))),
+        .Shut { code, why } => ended(mut b, code, why),
+        .Bad(why) => live_fail(mut b, why),
+    }
+}
+
+/// Why Google says no, in few words.
+fn refusal(status: u64, why: str) -> str {
+    let w = std.text.lower(why)
+    if status == 429 || w.contains("quota") || w.contains("resource_exhausted") || w.contains("rate limit") { return "Google's limit is reached for now. Try again later." }
+    if status == 401 || status == 403 || w.contains("api key") || w.contains("permission") || w.contains("unauthenticated") { return "Google didn't accept the key." }
+    if status == 404 || w.contains("not found") || w.contains("not supported") { return "Google doesn't offer voice typing with this key." }
+    if why.trim().is_empty() || why.len() > 200 || why.contains("{") || why.contains("<") { "Voice typing stopped." } else { "Voice typing stopped: ${why.trim()}" }
+}
+
+/// Google has hung up: for good, or only because the line was old.
+fn ended(mut b: atrium.body.Body, code: u64, why: str) {
+    b.ai.live.line = 0
+    b.ai.live.ready = 0.0
+    if b.ai.live.stage == ENDING { live_drop(mut b); return }
+    // 1008 is its word for rules that were broken, 1007 and 1003 for things it can't read: asking again wouldn't help.
+    let no = code == 1008 || code == 1007 || code == 1003 || refusal(0, why).starts_with("Google")
+    if no || b.ai.live.tries >= 2 { live_fail(mut b, if why.is_empty() && !no { "The connection to Google broke off." } else { refusal(0, why) }); return }
+    b.ai.live.tries += 1
+    settle_draft(mut b)
+    call(mut b)
+}
+
+/// Takes a new line while someone is still speaking.
+fn renew(mut b: atrium.body.Body) { settle_draft(mut b); hang_up(mut b); call(mut b) }
+
+// ── The words ───────────────────────────────────────────────────────────────────────────────
+
+/// The draft becomes the person's own words, as it stands.
+fn settle_draft(mut b: atrium.body.Body) { b.ai.live.a = b.ai.live.b; b.ai.live.skip = 0 }
+
+fn split_words(s: str) -> Vec<str> { [w.clone() for w in s.replace("\n", " ").split(" ") if !w.is_empty()] }
+
+/// Puts a sentence on the page where its last draft stood. `done`: this is how it stays.
+fn words(mut b: atrium.body.Body, t0: str, done: bool) {
+    let now = b.app.now
+    b.ai.live.heard = now
+    b.ai.live.tries = 0
+    if b.ai.live.stage == ENDING { b.ai.live.settled = if done { now } else { 0.0 } }
+    let .Some(e) = pen(b, b.ai.live.chat) else { return }
+    follow_edits(mut b, b.eds[e].text.clone())
+    let text = b.eds[e].text.clone()
+    let t = t0.trim().clone()
+    // Words of this sentence that the person has changed already aren't written once more.
+    if b.ai.live.skip > 0 { let v = split_words(t); let n = std.num.min(b.ai.live.skip, v.len()); t = std.text.join([v[i].clone() for i in n..v.len()], " ") }
+    let (a, z) = (b.ai.live.a, b.ai.live.b)
+    let before = text[0..a].clone()
+    let gap = if t.is_empty() || a == 0 || before.ends_with(" ") || before.ends_with("\n") || sticks(t) { "" } else { " " }
+    let after = text[z..text.len()].clone()
+    let tail = if t.is_empty() || after.is_empty() || after.starts_with(" ") || after.starts_with("\n") || sticks(after) { "" } else { " " }
+    let put = "$gap$t$tail"
+    b.eds[e].spoken(a, z, put, now)
+    b.ai.live.was = b.eds[e].text.clone()
+    b.ai.live.b = a + put.len()
+    if done { b.ai.live.a = b.ai.live.b; b.ai.live.skip = 0 }
+    b.dirty = true
+}
+
+/// Marks that belong to the word before them.
+fn sticks(s: str) -> bool { for m in [".", ",", "!", "?", ":", ";", ")", "،", "؟", "؛", "…"] { if s.starts_with(m) { return true } }; false }
+
+/// Finds the draft again after the person has written something themselves. Where they changed the
+/// draft itself, it is theirs from then on, and what follows is put behind it.
+fn follow_edits(mut b: atrium.body.Body, text: str) {
+    if text == b.ai.live.was { return }
+    let (a, z, skip) = moved(b.ai.live.was, text, b.ai.live.a, b.ai.live.b)
+    b.ai.live.skip += skip
+    b.ai.live.a = a
+    b.ai.live.b = z
+    b.ai.live.was = text.clone()
+}
+
+/// Where the stretch `a..z` of `old` is in `now`, and how many words in it have become the person's.
+fn moved(old: str, now: str, a: u64, z: u64) -> (u64, u64, u64) {
+    let x: [u8] = old
+    let y: [u8] = now
+    let p: u64 = 0
+    while p < x.len() && p < y.len() && x[p] == y[p] { p += 1 }
+    let q: u64 = 0
+    while q < x.len() - p && q < y.len() - p && x[x.len() - 1 - q] == y[y.len() - 1 - q] { q += 1 }
+    let (end, gone, come) = (x.len() - q, x.len() - q - p, y.len() - q - p)
+    // Before the draft, or after it.
+    if end <= a { return (std.text.floor_char_boundary(now, a - gone + come), std.text.floor_char_boundary(now, z - gone + come), 0) }
+    if p >= z { return (a, z, 0) }
+    let to = std.text.floor_char_boundary(now, std.num.max(if end <= z { z - gone + come } else { p + come }, std.num.min(a, y.len())))
+    (to, to, split_words(old[a..z].clone()).len())
+}
+
+// ── Time ────────────────────────────────────────────────────────────────────────────────────
+
+/// What falls due by itself.
+fn live_tide(mut b: atrium.body.Body) {
+    let l = b.ai.live
+    if l.stage == QUIET { return }
+    let now = b.app.now
+    let (stage, chat) = (l.stage, l.chat.clone())
+    // Whoever has left the talk doesn't want to be listened to.
+    if stage != ENDING && b.app.groups.find_index({ g => g.at < g.tabs.len() && g.tabs[g.at].at is .Chat(c) && c == chat }) is .None { live_stop(mut b); return }
+    if stage == ENDING {
+        let (e, s) = (l.ended, l.settled)
+        if now - e > (if l.ready == 0.0 { 8000.0 } else if l.a == l.b { 1600.0 } else { 3000.0 }) || (s > 0.0 && now - s > 350.0 && now - e > 500.0) { live_drop(mut b) }
+        return
+    }
+    if l.line == 0 { if now - l.dialed > 60000.0 { live_drop(mut b) }; return }
+    if stage == CALLING && now - l.dialed > 15000.0 { live_fail(mut b, "Google doesn't answer."); return }
+    if now - l.heard > LULL { live_stop(mut b); atrium.app.drip(mut b.app, "The microphone is off again: nothing was heard for a while.", false); return }
+    if stage == LISTENS && (now - l.ready > LINE_LAST || now - l.ready > LINE_SOON && l.a == l.b) { renew(mut b) }
+}
+
+/// When `live_tide` has to look again.
+pub fn live_due(b: atrium.body.Body) -> f64 { if b.ai.live.stage == QUIET { 1.0e300 } else { b.app.now + (if b.ai.live.stage == ENDING { 120.0 } else { 1000.0 }) } }
+
+test "the draft is found again after the person has written something" {
+    // Typed before it, behind it, and nowhere.
+    assert moved("ab cd", "Xab cd", 3, 5) == (4, 6, 0)
+    assert moved("ab cd", "ab cd!", 3, 5) == (3, 5, 0)
+    assert moved("ab cd", "ab cd", 3, 5) == (3, 5, 0)
+    // A word of it was changed: it is no draft any more, and its words count as said.
+    assert moved("say one two", "say one twX", 4, 11) == (11, 11, 2)
+    assert moved("say one two", "say 1 two", 4, 11) == (9, 9, 2)
+    // All of it is gone.
+    assert moved("say one two", "", 4, 11) == (0, 0, 2)
+    assert moved("اهلا one", "اهلا يا one", 9, 12) == (14, 17, 0)
+}
+
+test "few words say why Google won't listen" {
+    assert refusal(429, "") == refusal(0, "You exceeded your current quota, please check your plan") && refusal(0, "API key not valid. Please pass a valid API key.") == "Google didn't accept the key."
+    assert refusal(0, "models/x is not found for API version v1beta") == "Google doesn't offer voice typing with this key." && refusal(500, "<html>") == "Voice typing stopped."
+}

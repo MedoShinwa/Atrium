@@ -37,6 +37,7 @@ pub fn listen_to(mut b: atrium.body.Body, id: str) {
 /// The host has recorded a little more, or can't.
 pub fn sound(mut b: atrium.body.Body, d: Vec<u8>, why: str) {
     if !b.ai.mic.on { return }
+    if b.ai.live.stage != QUIET { live_sound(mut b, d, why); return }
     b.dirty = true
     if !why.is_empty() { b.ai.mic.on = false; b.ai.mic.data = []; atrium.app.drip(mut b.app, why, true); return }
     b.ai.mic.data.push_bytes(d)

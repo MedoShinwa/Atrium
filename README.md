@@ -22,7 +22,7 @@ Atrium does in one program what otherwise takes a note app and a browser with th
 | Processes | 18 | **1** |
 | Installer | 250 MB (Obsidian alone) | **5 MB** |
 
-Obsidian 1.16.2 and Chrome 159 ran on Linux, Atrium's Windows program ran on the same machine under Wine. Version 1.2 was measured again and needs the same. Searching the web with Autopsy is switched off there; it is a second process with about 10 MB, and only runs while a talk is open. The model itself runs in `llama-server` either way and is not counted. [How it was measured](docs/measurements.md).
+Obsidian 1.16.2 and Chrome 159 ran on Linux, Atrium's Windows program ran on the same machine under Wine. Version 1.2 was measured again and needed the same. Searching the web with Autopsy is switched off there; it is a second process with about 10 MB, and only runs while a talk is open. The model itself runs in `llama-server` either way and is not counted. [How it was measured](docs/measurements.md).
 
 ## What it does
 
@@ -30,21 +30,24 @@ Obsidian 1.16.2 and Chrome 159 ran on Linux, Atrium's Windows program ran on the
 
 **Reading.** PDFs with highlights that are saved as Markdown, search and thumbnails. PowerPoint files can be read, searched and presented on the whole screen with laser, pen and overview. Handwritten notes on PDFs go through the PDF app of your choice.
 
-**Asking.** A chat that can look things up in your notes and PDFs, file them, and write new notes and PDFs. It works with `llama.cpp` the way its own page does, with Gemini, Claude, and other servers. [Autopsy](autopsy/README.md), a search engine that runs beside it on your own device, lets a model look things up on the web. Any number of MCP servers can be added as tools, and Atrium is an MCP server itself, so a model elsewhere can use your notes. One switch turns all of it off.
+**Asking.** A chat that can look things up in your notes and PDFs, file them, and write new notes and PDFs. The PDFs come in eleven designs, with charts, maps of ideas, comparisons, timelines and questions. With a key for Gemini you can type by voice, in several languages at once. It works with `llama.cpp` the way its own page does, with Gemini, Claude, and other servers. [Autopsy](autopsy/README.md), a search engine that runs beside it on your own device, lets a model look things up on the web. Any number of MCP servers can be added as tools, and Atrium is an MCP server itself, so a model elsewhere can use your notes. One switch turns all of it off.
 
 **Looking.** Nine themes, two of them in pink, and a new one arrives in its own way: poured, as petals, with a heartbeat, or plainly, as you like. Names can be everyday ones or those of the body, where a note is a cell and a folder a vessel.
 
 **Touch.** Made for finger, pen, mouse and keyboard. Tabs can be carried, and the window split in any direction.
 
-**On the way.** The same app is there for Android phones and tablets, with everything above. That version is new.
+**On the way.** The same app is there for Android phones and tablets, with everything above.
+
+**Up to date.** When there is a newer version, a small arrow appears at the left. One press brings it. It can be switched off.
 
 | | |
 | --- | --- |
-| ![Chat](docs/chat.png) | ![Map of links](docs/map.png) |
+| ![Chat](docs/chat.png) | ![Some of the designs for PDFs](docs/pdfs.png) |
 | ![PDF viewer](docs/pdf.png) | ![Canvas](docs/canvas.png) |
 | ![The cards at the first start](docs/welcome.png) | ![Themes on their way in](docs/turns.png) |
 | ![Themes](docs/looks.png) | ![On a phone](docs/phone.png) |
 | ![Web search for the AI](docs/plugin.png) | ![A link while it is typed](docs/links.png) |
+| ![Map of links](docs/map.png) | |
 
 These are the sample notes that come with Atrium; the answer in the chat is an example. The [manual](MANUAL.md) explains everything.
 

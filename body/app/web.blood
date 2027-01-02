@@ -254,6 +254,7 @@ fn web_try(mut b: atrium.body.Body, word: str) {
 
 fn web_news(mut b: atrium.body.Body, n: atrium.wire.News) {
     match n {
+        .Moved(_) => (),
         .Head(_) => (),
         .Bytes(x) => b.ai.web.got.push_bytes(x),
         .Failed(_) | .Done => {

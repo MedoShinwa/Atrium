@@ -1,0 +1,189 @@
+/// A line that stays open and carries messages both ways: WebSocket (RFC 6455), the side that calls.
+/// Bytes in and bytes out, like everything here.
+namespace atrium.sock
+
+pub enum News {
+    /// The other side has agreed.
+    Open
+    Said(Vec<u8>)
+    /// It answered like any web server instead.
+    Refused { status: u64, body: Vec<u8> }
+    Shut { code: u64, why: str }
+    Bad(str)
+}
+
+/// `out` is what has to be sent next: answers to pings, and the last word.
+pub struct Sock { key: str, seed: u64, buf: Vec<u8>, whole: Vec<u8>, open: bool, over: bool, out: Vec<u8>, status: u64, body: Vec<u8>, r: Option<atrium.http.Reader> }
+
+const MAGIC: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+/// No message that is meant here is anywhere near as large.
+const MOST: u64 = 8_000_000
+
+/// `seed` is any number that differs from time to time.
+pub fn Sock.new(seed: u64) -> Sock {
+    let s = Sock { key: "", seed: seed | 1, buf: [], whole: [], open: false, over: false, out: [], status: 0, body: [], r: .None }
+    let k: Vec<u8> = []
+    for _ in 0..2u8 { let v = s.chance(); for i in 0..8u64 { k.push((v >> (i * 8) & 255).to_u8()) } }
+    s.key = std.enc.base64_str(k, .Standard)
+    s
+}
+
+@overflow(wrap)
+fn Sock.chance(mut s: Sock) -> u64 { s.seed += 0x9E3779B97F4A7C15; let z = s.seed; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9; z = (z ^ (z >> 27)) * 0x94D049BB133111EB; z ^ (z >> 31) }
+
+/// What is sent first.
+pub fn Sock.greet(s: Sock, u: atrium.http.Url, heads: Vec<(str, str)>) -> Vec<u8> {
+    let o: Vec<u8> = []
+    o.push_str("GET ${u.path} HTTP/1.1\r\nHost: ${u.at()}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${s.key}\r\nSec-WebSocket-Version: 13\r\n")
+    for h in heads { o.push_str("${h.0.replace("\r", "").replace("\n", "")}: ${h.1.replace("\r", "").replace("\n", "")}\r\n") }
+    o.push_str("\r\n")
+    o
+}
+
+fn answer_to(key: str) -> str { std.enc.base64_str(std.crypto.sha1(std.bytes.of_str("$key$MAGIC")), .Standard) }
+
+/// One message as it goes out. Whoever calls has to veil what it says.
+fn Sock.frame(mut s: Sock, kind: u8, d: [u8]) -> Vec<u8> {
+    let o: Vec<u8> = Vec.with_capacity(d.len() + 14)
+    o.push(0x80 | kind)
+    if d.len() < 126 { o.push(0x80 | d.len().to_u8()) } else if d.len() < 65536 { o.push(0xFEu8); o.push((d.len() >> 8).to_u8()); o.push((d.len() & 255).to_u8()) } else { o.push(0xFFu8); for i in 0..8u64 { o.push((d.len() >> (56 - i * 8) & 255).to_u8()) } }
+    let m = s.chance()
+    let veil: [u8; 4] = [(m & 255).to_u8(), (m >> 8 & 255).to_u8(), (m >> 16 & 255).to_u8(), (m >> 24 & 255).to_u8()]
+    for c in veil { o.push(c) }
+    for i in 0..d.len() { o.push(d[i] ^ veil[i % 4]) }
+    o
+}
+
+pub fn Sock.text(mut s: Sock, t: str) -> Vec<u8> { s.frame(1, std.bytes.of_str(t)) }
+
+/// Says goodbye.
+pub fn Sock.bye(mut s: Sock) -> Vec<u8> { s.over = true; s.frame(8, [3u8, 232]) }
+
+/// Takes what has come in and tells what it means.
+pub fn Sock.feed(mut s: Sock, d: [u8]) -> Vec<News> {
+    let o: Vec<News> = []
+    if s.over { return o }
+    if s.r is .Some(_) { s.plain(d, mut o); return o }
+    s.buf.push_bytes(d)
+    if !s.open {
+        let t = std.text.from_utf8_lossy(s.buf)
+        let .Some(e) = atrium.http.spot(t, "\r\n\r\n") else { if s.buf.len() > 65536 { s.over = true; o.push(.Bad("That is no answer.")) }; return o }
+        let first = t[0..atrium.http.spot(t, "\r\n") ?? e].clone()
+        let v = [x.clone() for x in first.split(" ")]
+        s.status = if v.len() > 1 && first.starts_with("HTTP/1.") { atrium.http.number(v[1]) ?? 0 } else { 0 }
+        if s.status != 101 {
+            let all = std.mem.replace(mut s.buf, Vec.new<u8>())
+            s.r = .Some(atrium.http.Reader.new(true, 200000))
+            s.plain(all, mut o)
+            return o
+        }
+        let good = false
+        let top = t[0..e].clone()
+        for l in top.split("\r\n") { if std.text.lower(l).starts_with("sec-websocket-accept:") { good = l[21..l.len()].trim() == answer_to(s.key) } }
+        if !good { s.over = true; o.push(.Bad("The other side didn't agree as it should.")); return o }
+        s.buf.drop_front(e + 4)
+        s.open = true
+        o.push(.Open)
+    }
+    while !s.over { if !s.next(mut o) { break } }
+    o
+}
+
+/// The answer is an ordinary one: its words say why.
+fn Sock.plain(mut s: Sock, d: [u8], mut o: Vec<News>) {
+    let .Some(r0) = std.mem.replace(mut s.r, .None) else { return }
+    let r = r0
+    r.feed(d)
+    loop {
+        match r.next() {
+            .More => break,
+            .Head(_) => (),
+            .Body(b) => s.body.push_bytes(b),
+            .End | .Bad(_) => { s.over = true; o.push(.Refused { status: s.status, body: s.body.clone() }); break },
+        }
+    }
+    s.r = .Some(r)
+}
+
+/// The line has gone without a word.
+pub fn Sock.gone(mut s: Sock) -> Vec<News> {
+    if s.over { return [] }
+    s.over = true
+    if s.r is .Some(_) { [.Refused { status: s.status, body: s.body.clone() }] } else { [.Shut { code: 1006, why: "" }] }
+}
+
+/// Takes one frame off the front. False when there is none that is whole.
+fn Sock.next(mut s: Sock, mut o: Vec<News>) -> bool {
+    let b = s.buf.len()
+    if b < 2 { return false }
+    let (kind, last, n0, veiled) = (s.buf[0] & 15, s.buf[0] & 128 != 0, (s.buf[1] & 127).to_u64(), s.buf[1] & 128 != 0)
+    let (at, n): (u64, u64) = (2, n0)
+    if n0 == 126 { if b < 4 { return false }; n = s.buf[2].to_u64() << 8 | s.buf[3].to_u64(); at = 4 } else if n0 == 127 { if b < 10 { return false }; n = 0; for i in 2..10u64 { n = (n & 0xFFFFFFFFFFFF) << 8 | s.buf[i].to_u64() }; at = 10 }
+    if n > MOST || s.whole.len() + n > MOST { s.over = true; o.push(.Bad("It sent more than can be taken at once.")); return false }
+    let veil: [u8; 4] = [0u8; 4]
+    if veiled { if b < at + 4 { return false }; for i in 0..4u64 { veil[i] = s.buf[at + i] }; at += 4 }
+    if b < at + n { return false }
+    let d: Vec<u8> = std.slice.to_vec(s.buf.view_of()[at..at + n])
+    if veiled { for i in 0..d.len() { d[i] = d[i] ^ veil[i % 4] } }
+    s.buf.drop_front(at + n)
+    match kind {
+        0 | 1 | 2 => { s.whole.push_bytes(d); if last { o.push(.Said(std.mem.replace(mut s.whole, Vec.new<u8>()))) } },
+        8 => {
+            s.over = true
+            let code = if d.len() >= 2 { d[0].to_u64() << 8 | d[1].to_u64() } else { 1005 }
+            let end = s.frame(8, d.view_of()[0..std.num.min(d.len(), 2)])
+            s.out.push_bytes(end)
+            o.push(.Shut { code, why: if d.len() > 2 { std.text.from_utf8_lossy(d.view_of()[2..d.len()]) } else { "" } })
+        },
+        9 => { let p = s.frame(10, d); s.out.push_bytes(p) },
+        _ => (),
+    }
+    true
+}
+
+pub fn Sock.take(mut s: Sock) -> Vec<u8> { std.mem.replace(mut s.out, Vec.new<u8>()) }
+
+// ── Tests ───────────────────────────────────────────────────────────────────────────────────
+
+fn tell(v: Vec<News>) -> str {
+    let o: str = ""
+    for n in v { match n { .Open => o.push("open "), .Said(d) => o.push("[${std.text.from_utf8_lossy(d)}] "), .Refused { status, body } => o.push("no $status ${std.text.from_utf8_lossy(body)} "), .Shut { code, why } => o.push("shut $code $why "), .Bad(w) => o.push("bad $w ") } }
+    o
+}
+
+test "the answer to a key is the one of the standard" { assert answer_to("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" }
+
+test "messages come whole, in pieces or several at once, and pings are answered" {
+    let s = Sock.new(5)
+    assert s.key.len() == 24 && Sock.new(6).key != s.key
+    let hi: Vec<u8> = []
+    hi.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: ${answer_to(s.key)}\r\n\r\n")
+    // "Hel" and "lo" as two frames, a ping between them, then a message of 300 bytes that says so in two.
+    for c in [1u8, 3, 'H', 'e', 'l', 0x89, 1, 'x', 0x80, 2, 'l', 'o', 0x82, 126, 1, 44] { hi.push(c) }
+    for _ in 0..300u64 { hi.push('a') }
+    let all: str = ""
+    for c in hi { all.push(tell(s.feed([c]))) }
+    assert all.starts_with("open [Hello] [aaa") && all.len() == 5 + 8 + 303
+    let p = s.take()
+    assert p.len() == 7 && p[0] == 0x8A && p[1] == 0x81 && p[6] ^ p[2] == 'x' && s.take().len() == 0
+    // What goes out can be read by the same rules.
+    let t = s.text("مرحبا hello")
+    let r = Sock.new(9)
+    r.open = true
+    assert tell(r.feed(t)) == "[مرحبا hello] "
+    let long = s.text("z".repeat(70000))
+    assert tell(r.feed(long)).len() == 70003
+    assert tell(r.feed([0x88u8, 6, 4, 0, 'd', 'o', 'n', 'e'])) == "shut 1024 done " && tell(r.feed([1u8, 1, 'a'])) == "" && r.gone().len() == 0
+}
+
+test "a refusal says why" {
+    let s = Sock.new(5)
+    assert tell(s.feed(b"HTTP/1.1 429 Too Many\r\nContent-Length: 5\r\n\r\nqu")) == ""
+    assert tell(s.feed(b"ota")) == "no 429 quota "
+    let q = Sock.new(5)
+    let _ = q.feed(b"HTTP/1.1 403 No\r\n\r\nkey")
+    assert tell(q.gone()) == "no 403 key "
+    let (x, y) = (Sock.new(7), Sock.new(8))
+    assert tell(x.feed(b"HTTP/1.1 101 Ok\r\nSec-WebSocket-Accept: nonsense\r\n\r\n")).starts_with("bad ")
+    assert tell(y.gone()) == "shut 1006  "
+}

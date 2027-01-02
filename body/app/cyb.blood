@@ -67,8 +67,11 @@ fn cyborgs(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -> f3
         cy += choice(a, mut u, x, cy, w, "ai_sees", "The model can look at pictures", if a.cyb.sees { "The server says it can." } else if a.cyb.models.len() > 0 { "The server says nothing about it. llama.cpp needs --mmproj for this." } else { "Auto asks the server." }, [("auto", "Auto"), ("on", "Yes"), ("off", "No")])
     }
     if (claude || gemini) && !a.cyb.keyed.contains(if claude { "claude" } else { "gemini" }) {
-        let _ = u.words(if claude { "Get a key at Anthropic" } else { "Get a key at Google AI Studio" }, x, cy, false, .Ai { cmd: "web", arg: if claude { "https://platform.claude.com/settings/keys" } else { "https://aistudio.google.com/api-keys" } })
-        cy += (if u.touch { 42.0 } else { 34.0 }) + 14.0
+        if claude { let _ = u.words("Get a key at Anthropic", x, cy, false, .Ai { cmd: "web", arg: "https://platform.claude.com/settings/keys" }); cy += (if u.touch { 42.0 } else { 34.0 }) + 14.0 } else {
+            let live = atrium.app.pref(a, "motion") != "still"
+            if live { u.wake(30.0) }
+            cy += gem(mut u, x + 8.0, cy + 6.0, std.f32.min(w - 16.0, 400.0), std.f64.rem_euclid(a.now / 1000.0, 1000.0).to_f32(), live) + 28.0
+        }
     }
     let c = a.cyb
     let ready = if claude || gemini { c.keyed.contains(if claude { "claude" } else { "gemini" }) } else { !atrium.app.pref(a, "ai_url").is_empty() }
@@ -265,7 +268,18 @@ priv fn prints(a: atrium.app.App, mut u: atrium.ui.Ui, x: f32, y: f32, w: f32) -
     let cy = y
     let far = a.cyb.kin.find_index({ k => k.tools.find_index({ t => t.0 == "create_pdf" }) is .Some(_) }) is .Some(_)
     if far { cy += choice(a, mut u, x, cy, w, "ai_press", "Made by", "Atrium makes them on this device and files them at once. The other server is the one you connected that makes PDFs.", [("own", "Atrium"), ("far", "The other server")]) } else { cy += u.para(vein.SOFT, 12.5, u.say("Ask any cyborg for a PDF. Atrium makes it on this computer, puts it in a vessel and links it in the cell you name."), x, cy, w, u.s.soft) + 14.0 }
-    cy += choice(a, mut u, x, cy, w, "pdf_letters", "Letters", "Arial, the soft ones Atrium is written in, or those of a book.", [("arial", "Arial"), ("soft", "Soft"), ("book", "Book")])
+    cy += label(mut u, x, cy, w, "Design", "The AI picks one that suits each document, or all of them get the same.")
+    let (now, bx) = (atrium.app.pref(a, "pdf_design"), x)
+    let all: Vec<str> = [""]
+    for d in atrium.press.DESIGNS { all.push(d.clone()) }
+    for d in all {
+        let name = if d.is_empty() { "AI decides" } else { "${std.text.upper(d[0..1])}${d[1..d.len()]}" }
+        let bw = u.measure(vein.SOFT_BOLD, 13.5, name) + 30.0
+        if bx + bw > x + w + 2.0 && bx > x { bx = x; cy += if u.touch { 48.0 } else { 40.0 } }
+        bx += u.words(name, bx, cy - 6.0, now == d, .Set { key: "pdf_design", val: d.clone() }) + 7.0
+    }
+    cy += if u.touch { 52.0 } else { 46.0 }
+    cy += choice(a, mut u, x, cy, w, "pdf_letters", "Letters", "", [("design", "As the design"), ("arial", "Arial"), ("soft", "Soft"), ("book", "Book")])
     cy += choice(a, mut u, x, cy, w, "pdf_paper", "Paper", "", [("letter", "Letter"), ("a4", "A4")])
     cy - y
 }

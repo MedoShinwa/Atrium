@@ -92,7 +92,9 @@ fn land(mut q: Seat) {
 fn stale(mut q: Seat, what: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Threads, atrium.disk.Walk } {
     // A change of theme shows something else on purpose, until it is over.
     let n: u64 = 0
-    while q.o.veil is .Some(_) && n < 200 { pump(mut q, 16.0); n += 1 }
+    while (q.o.veil is .Some(_) || q.o.b.deal is .Some(d) && !d.held()) && n < 200 { pump(mut q, 16.0); n += 1 }
+    // A card in the hand lies over everything; it is no part of what is drawn anew.
+    if q.o.b.deal is .Some(_) { return }
     let a = q.o.again(vein.Box.new(0, 0, q.o.w.to_i64(), q.o.h.to_i64()))
     let (n, x0, y0, x1, y1): (u64, u64, u64, u64, u64) = (0, 100000, 100000, 0, 0)
     let far: i64 = 0
@@ -172,6 +174,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Th
         // Lines stay open from one stretch to the next, as if the shots in between took no time.
         let wired = Wired.new()
         let touch = false
+        // Whether someone speaks while the clock on the wall runs.
+        let (speaks, spoke) = (false, 0.0f64)
         let mark = std.perf.now_ns()
         for line in script.split("\n") {
             let v: Vec<str> = [p.clone() for p in line.trim().split(" ")]
@@ -308,6 +312,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Th
                 "noise" => { for i in 0..n(v, 1).to_u64() { let d: Vec<u8> = []; for k in 0..1600u64 { let a = (k * 397 + i * 91) % (400 + (i * 977) % 14000); d.push((a & 255).to_u8()); d.push((a >> 8).to_u8()) }; atrium.ai.sound(mut q.o.b, d, ""); pump(mut q, 100.0) } },
                 "look" => { pump(mut q, 10.0); atrium.disk.look(mut q.o.d, mut q.o.b) },
                 // Runs with the clock on the wall and the network, for so many milliseconds or until nobody is busy.
+                "fresh" => { q.o.b.app.fresh.file = v[1].clone(); if v.len() > 2 { q.o.b.app.fresh.house = v[2].clone() }; continue },
+                "news" => { let f = q.o.b.app.fresh; say("${rest} stage ${f.stage} ver ${f.ver} got ${f.got}/${f.size} newest ${f.newest} ask ${f.ask} | ${std.text.join([d.text.clone() for d in q.o.b.app.drips], " / ")}\n"); continue },
+                "swap" => { say("swap: ${atrium.fresh.swap(v[1], rest[v[1].len() + 1..rest.len()].clone())}\n"); continue },
+                "said" => { let t = ""; for e in q.o.b.eds { if e.path.starts_with("chat:") { t = "$t<${e.text}> ${e.a}" } }; say("${rest} stage ${q.o.b.ai.live.stage} mic ${q.o.b.ai.mic.on} $t | ${std.text.join([d.text.clone() for d in q.o.b.app.drips], " / ")}\n"); continue },
+                "speak" => { speaks = v[1] == "1"; continue },
                 "live" => {
                     let end = std.perf.now_ns() + n(v, 1).to_u64() * 1000000
                     let from = std.perf.now_ns()
@@ -317,6 +326,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Th
                     while std.perf.now_ns() < end {
                         q.now = t0 + (std.perf.now_ns() - from).to_f64() / 1000000.0
                         wired.turn(mut q.o.b)
+                        if speaks && q.o.b.ai.mic.on && q.now - spoke >= 100.0 { spoke = q.now; let d: Vec<u8> = []; let z = (q.now / 100.0).to_u64(); for k in 0..1600u64 { let a = (k * 397 + z * 91) % (400 + (z * 977) % 14000); d.push((a & 255).to_u8()); d.push((a >> 8).to_u8()) }; atrium.ai.sound(mut q.o.b, d, "") }
                         q.o.step(q.now)
                         land(mut q)
                         for a in std.mem.replace(mut q.o.b.asks, Vec.new<atrium.app.Fx>()) { if a.name == "copy" { q.clip = a.args[0].clone() }; if a.name == "new-key" { q.o.b.ai.keys.insert(a.args[0].clone(), made_key(a.args[0])) }; if a.name == "autopsy" { beside(q.o.d.base, a) } }
@@ -452,6 +462,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Th
                     continue
                 },
                 "snap" => { shot(q, v[1]) catch { _ => say("no ${v[1]}\n") }; continue },
+                // Pictures of something that moves: name, how many, how many milliseconds apart.
+                "reel" => {
+                    let (many, each) = (n(v, 2).to_u64(), n(v, 3).to_f64())
+                    for i in 0..many { if i > 0 { q.worst = 0 }; pump(mut q, each); shot(q, "${v[1]}$i.png") catch { _ => () }; say("  reel $i: ${msec(q.worst)} ms\n") }
+                    continue
+                },
                 "shot" => { pump(mut q, 40.0); stale(mut q, v[1]); shot(q, v[1]) catch { _ => say("no ${v[1]}\n") }; continue },
                 _ => say("unknown: $line\n"),
             }

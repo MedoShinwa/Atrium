@@ -45,6 +45,8 @@ pub struct Fetch {
 }
 
 pub enum News {
+    /// It is somewhere else, and is asked for there.
+    Moved(str)
     /// The answer began: its status and headers.
     Head(atrium.http.Head)
     Bytes(Vec<u8>)
@@ -150,6 +152,7 @@ fn Wire.read(mut w: Wire, i: u64, now: f64) {
                         let f = w.fetches[i].clone()
                         // Keys are for the machine they were meant for.
                         if u.host != from.host { f.heads.retain { x => { let l = std.text.lower(x.0); l != "authorization" && l != "x-api-key" } } }
+                        w.news.push((f.id, .Moved(if to.contains("://") { to.clone() } else { "${if u.tls { "https" } else { "http" }}://${u.host}$to" })))
                         f.to = u
                         f.hops += 1
                         w.dial(mut f, now)
@@ -191,7 +194,7 @@ pub fn Wire.take(mut w: Wire) -> Vec<(u64, News)> { std.mem.replace(mut w.news, 
 
 fn told(mut w: Wire) -> str {
     let o: str = ""
-    for n in w.take() { match n.1 { .Head(h) => o.push("[${h.status()}]"), .Bytes(b) => o.push(std.text.from_utf8_lossy(b)), .Done => o.push("."), .Failed(s) => o.push("!$s") } }
+    for n in w.take() { match n.1 { .Head(h) => o.push("[${h.status()}]"), .Bytes(b) => o.push(std.text.from_utf8_lossy(b)), .Done => o.push("."), .Failed(s) => o.push("!$s"), .Moved(s) => o.push("<$s>") } }
     o
 }
 
@@ -216,7 +219,7 @@ test "redirects are followed, but keys stay home" {
     let _ = w.hear(.Up(l), 1.0)
     let _ = w.hear(.Bytes { id: l, data: std.bytes.of_str("HTTP/1.1 302 Found\r\nLocation: http://other/b\r\nContent-Length: 0\r\n\r\n") }, 2.0)
     let l2 = line_of(mut w)
-    assert l2 != l && told(mut w) == "" && w.fetches[0].to.host == "other" && w.fetches[0].heads.len() == 1
+    assert l2 != l && told(mut w) == "<http://other/b>" && w.fetches[0].to.host == "other" && w.fetches[0].heads.len() == 1
     let _ = w.hear(.Up(l2), 3.0)
     let _ = w.hear(.Bytes { id: l2, data: std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\nhi") }, 4.0)
     let _ = w.hear(.Gone { id: l2, why: "" }, 5.0)

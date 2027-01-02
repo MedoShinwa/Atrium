@@ -241,6 +241,8 @@ public final class Atrium extends Activity implements Life.Face {
         case "licences": papers(); break;
         case "url": if (x.startsWith("http://") || x.startsWith("https://") || x.startsWith("mailto:") || x.startsWith("obsidian:")) startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(x)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); break;
         case "outside": lend(Intent.ACTION_VIEW, x); break;
+        // Android asks whether Atrium may be replaced, and the first time whether Atrium may ask that.
+        case "update": startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(Files.of(x), "application/vnd.android.package-archive").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)); break;
         case "share": lend(Intent.ACTION_SEND, x); break;
         case "clipfile": ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newUri(getContentResolver(), new File(x).getName(), Files.of(x))); break;
         case "show": reveal(x); break;
@@ -394,7 +396,7 @@ public final class Atrium extends Activity implements Life.Face {
 
   @Override public void onRequestPermissionsResult(int code, String[] p, int[] r) {
     boolean ok = r.length > 0 && r[0] == PackageManager.PERMISSION_GRANTED;
-    if (code == MIC) { if (ok) ear.open(); else tell(new Mail().u8(Core.SOUND).bytes(new byte[0]).text("Atrium may not use the microphone. You can allow it in the settings of Android, under Apps, Atrium, Permissions.")); }
+    if (code == MIC) { if (ok) ear.open(); else tell(new Mail().u8(Core.SOUND).bytes(new byte[0]).text("The microphone is not allowed. Allow it in Android: Settings, Apps, Atrium, Permissions.")); }
     if (code == STORE) { Runnable q = then; then = null; if (ok && q != null) q.run(); else if (!ok) say("Without access to files only a private folder can be used.", true); }
   }
 

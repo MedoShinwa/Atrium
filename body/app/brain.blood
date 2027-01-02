@@ -110,6 +110,7 @@ pub fn choose(mut b: atrium.body.Body, id: str) {
 
 fn small_news(mut b: atrium.body.Body, i: u64, n: atrium.wire.News) {
     match n {
+        .Moved(_) => (),
         .Head(h) => b.ai.small[i].status = h.status(),
         .Bytes(x) => b.ai.small[i].got.push_bytes(x),
         .Failed(why) => {
@@ -139,7 +140,13 @@ fn answered(mut b: atrium.body.Body, s: Small) {
     let kind = kind_of(b.app)
     if s.what == "models" {
         b.ai.models_at = b.app.now
-        if s.status != 200 { b.ai.models_why = atrium.talk.trouble(kind, s.status, s.got); return }
+        // A key that was just saved has had its tick; if it doesn't work, that is said as well.
+        let new = std.mem.replace(mut b.ai.key_new, false)
+        if s.status != 200 {
+            b.ai.models_why = atrium.talk.trouble(kind, s.status, s.got)
+            if new && (s.status == 400 || s.status == 401 || s.status == 403) { atrium.app.drip(mut b.app, b.ai.models_why.clone(), true) }
+            return
+        }
         b.ai.models_why = ""
         let (v, router) = if kind is .Gemini { (atrium.llama.gemini_models(s.got), false) } else { atrium.llama.models(s.got) }
         for m in b.ai.models { if v.find_index({ x => x.id == m.id }) is .Some(k) { if v[k].state is .Loading { v[k].part = m.part } } }
@@ -218,6 +225,7 @@ fn follow_models(mut b: atrium.body.Body, seen: bool) {
 
 fn feed_news(mut b: atrium.body.Body, n: atrium.wire.News) {
     match n {
+        .Moved(_) => (),
         .Head(h) => if h.status() != 200 { let f = b.ai.feed; b.wire.drop(f); b.ai.feed = 0; b.ai.feed_at = b.app.now + 60000.0 },
         .Bytes(x) => for e in b.ai.ev.feed(x) {
             let (t, id) = atrium.llama.told(mut b.ai.models, e.1)

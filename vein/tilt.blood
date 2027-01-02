@@ -1,0 +1,201 @@
+/// A card in the hand: a picture that is laid on another one, turned a little, with its shadow.
+namespace vein
+
+/// What of `s` the pictures of a turned card can reach: its box around `cx, cy`, with its shadow.
+pub fn reach(w: f32, h: f32, cx: f32, cy: f32, a: f32, more: f32) -> Box {
+    let (c, s) = (std.f32.abs(std.f32.cos(a)), std.f32.abs(std.f32.sin(a)))
+    let (x, y) = ((w * c + h * s) / 2.0 + more, (w * s + h * c) / 2.0 + more)
+    let (l, t) = (std.f32.floor(cx - x).to_i64(), std.f32.floor(cy - y).to_i64())
+    Box { x: l, y: t, w: std.f32.ceil(cx + x).to_i64() + 1 - l, h: std.f32.ceil(cy + y).to_i64() + 1 - t }
+}
+
+/// Lets a picture have round corners and a soft edge: what lies outside becomes clear.
+pub fn Surface.trim(mut s: Surface, r: f32) {
+    let (w, h) = (s.w.to_f32(), s.h.to_f32())
+    let n = std.num.min(std.f32.ceil(r).to_u64() + 1, std.num.min(s.w, s.h) / 2)
+    for j in 0..n { for i in 0..n {
+        // How far the middle of this pixel is out of the corner's circle.
+        let (dx, dy) = (r - i.to_f32() - 0.5, r - j.to_f32() - 0.5)
+        if dx <= 0.0 || dy <= 0.0 { continue }
+        let d = std.f32.sqrt(dx * dx + dy * dy) - r + 0.5
+        if d <= 0.0 { continue }
+        let a = ((1.0 - std.f32.min(d, 1.0)) * 255.0).to_u32()
+        for q in [(i, j), (s.w - 1 - i, j), (i, s.h - 1 - j), (s.w - 1 - i, s.h - 1 - j)] { let k = q.1 * s.w + q.0; s.px[k] = (s.px[k] & 0xFFFFFF) | (a << 24) }
+    } }
+    let _ = (w, h)
+}
+
+/// A part of a picture as one of its own, in the memory of `old` if there is enough of it.
+pub fn Surface.piece(s: Surface, b0: Box, move old: Vec<u32>) -> Surface {
+    let b = b0.cut(s.bounds())
+    let (w, h) = if b.w > 0 && b.h > 0 { (b.w.to_u64(), b.h.to_u64()) } else { (0u64, 0u64) }
+    let px = old
+    if px.len() > w * h { px.truncate(w * h) }
+    px.reserve(w * h - px.len())
+    while px.len() < w * h { px.push(0xFF000000) }
+    for j in 0..h {
+        let a = ((b.y - s.y).to_u64() + j) * s.w + (b.x - s.x).to_u64()
+        let _ = std.slice.copy_from(mut px.slice_mut(j * w, j * w + w), s.px.view_of()[a..a + w])
+    }
+    Surface { w, h, px, x: b.x, y: b.y }
+}
+
+/// One pixel between four: `fx, fy` are 0 to 256 of the way to the next.
+@inline @overflow(wrap)
+priv fn between(a: u32, b: u32, c: u32, d: u32, fx: u32, fy: u32) -> u32 {
+    let gx = 256 - fx
+    let gy = 256 - fy
+    let trb = (((a & 0xFF00FF) * gx + (b & 0xFF00FF) * fx) >> 8) & 0xFF00FF
+    let brb = (((c & 0xFF00FF) * gx + (d & 0xFF00FF) * fx) >> 8) & 0xFF00FF
+    let tg = (((a & 0xFF00) * gx + (b & 0xFF00) * fx) >> 8) & 0xFF00
+    let bg = (((c & 0xFF00) * gx + (d & 0xFF00) * fx) >> 8) & 0xFF00
+    0xFF000000 | (((trb * gy + brb * fy) >> 8) & 0xFF00FF) | (((tg * gy + bg * fy) >> 8) & 0xFF00)
+}
+
+/// The same for four pixels side by side.
+@inline @overflow(wrap)
+priv fn four(a: simd<u32, 4>, b: simd<u32, 4>, c: simd<u32, 4>, d: simd<u32, 4>, fx: u32, fy: u32) -> simd<u32, 4> {
+    let (rb, gm) = (std.simd.u32x4.splat(0xFF00FF), std.simd.u32x4.splat(0xFF00))
+    let (x, y, p, q) = (std.simd.u32x4.splat(fx), std.simd.u32x4.splat(fy), std.simd.u32x4.splat(256 - fx), std.simd.u32x4.splat(256 - fy))
+    let e = std.simd.u32x4.splat(8)
+    let trb = (((a & rb) * p + (b & rb) * x) >> e) & rb
+    let brb = (((c & rb) * p + (d & rb) * x) >> e) & rb
+    let tg = (((a & gm) * p + (b & gm) * x) >> e) & gm
+    let bg = (((c & gm) * p + (d & gm) * x) >> e) & gm
+    std.simd.u32x4.splat(0xFF000000) | (((trb * q + brb * y) >> e) & rb) | (((tg * q + bg * y) >> e) & gm)
+}
+
+/// How much light is left, of 256, at `x, y` from the middle of a shadow with round corners.
+@inline
+priv fn dusk(x: f32, y: f32, hw: f32, hh: f32, r0: f32, soft: f32, shade: f32) -> u32 {
+    let r = r0 + soft * 0.5
+    let (qx, qy) = (std.f32.abs(x) - hw + r, std.f32.abs(y) - hh + r)
+    let d = (if qx > 0.0 && qy > 0.0 { std.f32.sqrt(qx * qx + qy * qy) } else { std.f32.max(qx, qy) }) - r
+    if d >= soft { return 256 }
+    let k = std.f32.min((soft - d) / (soft * 1.6), 1.0)
+    256 - (k * k * (3.0 - 2.0 * k) * shade * 256.0).to_u32()
+}
+
+@inline @overflow(wrap)
+priv fn dim(c: u32, m: u32) -> u32 { 0xFF000000 | ((((c & 0xFF00FF) * m) >> 8) & 0xFF00FF) | ((((c & 0xFF00) * m) >> 8) & 0xFF00) }
+
+/// Lays `card` on `s` with its middle at `cx, cy` (pixels of the window), turned by `a`. `shade` is how
+/// dark its shadow is, 0 to 1, `soft` how far that reaches, and `round` the radius of its corners.
+@overflow(wrap)
+pub fn Surface.tilt(mut s: Surface, card: Surface, cx: f32, cy: f32, a: f32, round: f32, shade: f32, soft: f32) {
+    if card.w < 2 || card.h < 2 { return }
+    let (co, si) = (std.f32.cos(a), std.f32.sin(a))
+    let (w, h) = (card.w.to_f32(), card.h.to_f32())
+    let all = reach(w, h, cx, cy, a, if shade > 0.0 { soft + 2.0 } else { 1.0 }).cut(s.bounds())
+    if all.empty() { return }
+    let (iw, ih) = (card.w.to_i64(), card.h.to_i64())
+    // The shadow lies a little lower than the card.
+    let low = soft * 0.28
+    let (du, dv) = ((co * 65536.0).to_i64(), (-si * 65536.0).to_i64())
+    let little = std.f32.abs(si) < 0.3 && co > 0.0
+    for y in 0..all.h.to_u64() {
+        let wy = all.y + y.to_i64()
+        let row = (wy - s.y).to_u64() * s.w
+        let (dx0, dy) = (all.x.to_f32() + 0.5 - cx, wy.to_f32() + 0.5 - cy)
+        // Where the first pixel of this row lies on the card, in its own pixels.
+        let (u0, v0) = (co * dx0 + si * dy + w / 2.0 - 0.5, -si * dx0 + co * dy + h / 2.0 - 0.5)
+        // The stretch that touches the card, edges and all.
+        let (from, to): (f32, f32) = (0.0, all.w.to_f32())
+        for q in [(u0, co, w), (v0, -si, h)] {
+            if std.f32.abs(q.1) < 0.00001 { if q.0 <= -1.0 || q.0 >= q.2 { to = -1.0 }; continue }
+            let (p, e) = ((-1.0 - q.0) / q.1, (q.2 - q.0) / q.1)
+            from = std.f32.max(from, std.f32.min(p, e))
+            to = std.f32.min(to, std.f32.max(p, e))
+        }
+        let (x0, x1): (u64, u64) = if to < from { (all.w.to_u64(), all.w.to_u64()) } else { (std.f32.max(std.f32.floor(from), 0.0).to_u64(), std.num.min(std.f32.max(std.f32.ceil(to) + 1.0, 0.0).to_u64(), all.w.to_u64())) }
+        let base = row + (all.x - s.x).to_u64()
+        if shade > 0.0 { for part in [(0u64, x0), (x1, all.w.to_u64())] { for x in part.0..part.1 {
+            let m = dusk(u0 + co * x.to_f32() - si * low - w / 2.0, v0 - si * x.to_f32() - co * low - h / 2.0, w / 2.0, h / 2.0, round, soft, shade)
+            if m < 256 { s.px[base + x] = dim(s.px[base + x], m) }
+        } } }
+        let u = (u0.to_f64() * 65536.0).to_i64() + du * x0.to_i64()
+        let v = (v0.to_f64() * 65536.0).to_i64() + dv * x0.to_i64()
+        let x = x0
+        while x < x1 {
+            let (iu, iv) = (u >> 16, v >> 16)
+            // Four at a time, as if the card lay straight for so short a way: nobody can see the difference,
+            // and it takes a third of the time.
+            if little && x + 4 <= x1 {
+                let (mu, mv) = (u + du * 3 / 2 - 98304, v + dv * 3 / 2)
+                let (ju, jv) = (mu >> 16, mv >> 16)
+                if ju >= 0 && jv >= 0 && ju + 5 < iw && jv + 1 < ih {
+                    let k = jv.to_u64() * card.w + ju.to_u64()
+                    let (p, q, r, t) = (std.simd.u32x4.load_slice(card.px, k), std.simd.u32x4.load_slice(card.px, k + 1), std.simd.u32x4.load_slice(card.px, k + card.w), std.simd.u32x4.load_slice(card.px, k + card.w + 1))
+                    if std.simd.u32x4.reduce_min(p & q & r & t) >= 0xFF000000 {
+                        std.simd.u32x4.store_slice(four(p, q, r, t, ((mu >> 8) & 255).to_u32(), ((mv >> 8) & 255).to_u32()), mut s.px, base + x)
+                        u += du * 4
+                        v += dv * 4
+                        x += 4
+                        continue
+                    }
+                }
+            }
+            let at = base + x
+            let (fx, fy) = (((u >> 8) & 255).to_u32(), ((v >> 8) & 255).to_u32())
+            u += du
+            v += dv
+            x += 1
+            if iu >= 0 && iv >= 0 && iu + 1 < iw && iv + 1 < ih {
+                let k = iv.to_u64() * card.w + iu.to_u64()
+                let (p, q, r, t) = (card.px[k], card.px[k + 1], card.px[k + card.w], card.px[k + card.w + 1])
+                if p & q & r & t >= 0xFF000000 { s.px[at] = between(p, q, r, t, fx, fy); continue }
+            }
+            if shade > 0.0 {
+                let fx = (x - 1).to_f32()
+                let m = dusk(u0 + co * fx - si * low - w / 2.0, v0 - si * fx - co * low - h / 2.0, w / 2.0, h / 2.0, round, soft, shade)
+                if m < 256 { s.px[at] = dim(s.px[at], m) }
+            }
+            // At an edge each of the four counts by how clear it is.
+            let (ar, ag, ab, aa): (u32, u32, u32, u32) = (0, 0, 0, 0)
+            for j in 0..2i64 { for i in 0..2i64 {
+                let (gx, gy) = (iu + i, iv + j)
+                if gx < 0 || gy < 0 || gx >= iw || gy >= ih { continue }
+                let c = card.px[gy.to_u64() * card.w + gx.to_u64()]
+                let m = (((if i == 0 { 256 - fx } else { fx }) * (if j == 0 { 256 - fy } else { fy })) >> 8) * (c >> 24)
+                aa += m
+                ar += ((c >> 16) & 255) * m
+                ag += ((c >> 8) & 255) * m
+                ab += (c & 255) * m
+            } }
+            if aa < 256 { continue }
+            let c = (std.num.min(ar / aa, 255) << 16) | (std.num.min(ag / aa, 255) << 8) | std.num.min(ab / aa, 255)
+            s.px[at] = mix(s.px[at], c, std.num.min(aa / 255, 256))
+        }
+    }
+}
+
+test "a card that lies straight is the card, and a turned one stays whole" {
+    let card = Surface.new(40, 30)
+    for i in 0..card.px.len() { card.px[i] = 0xFF000000 | (i.to_u32() * 7919 & 0xFFFFFF) }
+    let s = Surface.new(100, 80)
+    s.tilt(card, 50.0, 40.0, 0.0, 4.0, 0.0, 10.0)
+    for y in 0..30u64 { for x in 0..40u64 { assert s.px[(y + 25) * 100 + x + 30] == card.px[y * 40 + x] } }
+    assert s.px[24 * 100 + 50] == 0xFF000000 && s.px[40 * 100 + 29] == 0xFF000000
+    // Of one colour it stays of one colour, whatever the angle, and its edges hang together.
+    for i in 0..card.px.len() { card.px[i] = 0xFF4080C0 }
+    for k in 0..40u64 {
+        let t = Surface.new(100, 80)
+        let a = (k.to_f32() - 20.0) * 0.07
+        t.tilt(card, 50.3, 39.6, a, 4.0, 0.5, 9.0)
+        let n: f32 = 0.0
+        for p in t.px { n += (p & 255).to_f32() / 192.0 }
+        assert std.f32.abs(n - 1200.0) < 14.0
+        assert t.px[40 * 100 + 50] == 0xFF4080C0
+    }
+    // Far outside nothing happens.
+    let f = Surface.new(20, 20)
+    f.tilt(card, 400.0, -300.0, 0.3, 4.0, 0.5, 9.0)
+    for p in f.px { assert p == 0xFF000000 }
+}
+
+test "round corners are clear" {
+    let c = Surface.new(50, 40)
+    for i in 0..c.px.len() { c.px[i] = 0xFFFFFFFF }
+    c.trim(10.0)
+    assert c.px[0] >> 24 == 0 && c.px[49] >> 24 == 0 && c.px[39 * 50] >> 24 == 0 && c.px[20 * 50 + 25] == 0xFFFFFFFF && c.px[11] == 0xFFFFFFFF && c.px[3 * 50 + 3] >> 24 > 150
+}

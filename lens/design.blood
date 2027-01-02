@@ -1,0 +1,179 @@
+/// Designs for PDFs. A design says how everything on the pages looks: letters, colours, the way the
+/// document begins, headings, tables, boxes, what stands at the foot. None of it needs the model that
+/// writes the text; a name and a colour are enough, and without them the title decides.
+namespace atrium.press
+
+/// Letters of a style: plain, bold, slanted, both.
+@derive(Copy)
+struct Set { r: u8, b: u8, i: u8, z: u8 }
+
+const ARIAL: Set = Set { r: 20, b: 21, i: 22, z: 23 }
+const TIMES: Set = Set { r: 24, b: 25, i: 26, z: 27 }
+const SOFTS: Set = Set { r: 0, b: 1, i: 3, z: 4 }
+const LOUD: Set = Set { r: 1, b: 2, i: 4, z: 2 }
+const BOOKS: Set = Set { r: 5, b: 6, i: 7, z: 8 }
+
+pub const DESIGNS: [str; 11] = ["lecture", "magazine", "bold", "clean", "notebook", "cards", "report", "paper", "cheatsheet", "night", "classic"]
+/// Those that suit any text, so that one can be picked without having read it.
+const ANY: [str; 6] = ["lecture", "magazine", "bold", "clean", "notebook", "cards"]
+
+/// Colours by name: the one that leads, and one that goes with it.
+const COLOURS: [(str, u32, u32); 15] = [
+    ("navy", 0xFF1F4E79, 0xFFC8553D), ("teal", 0xFF0F766E, 0xFFC2630A), ("forest", 0xFF2F6B3A, 0xFFB7791F), ("crimson", 0xFFA61E2E, 0xFF1F4E79), ("plum", 0xFF6D2E6B, 0xFFD0487A),
+    ("indigo", 0xFF4338CA, 0xFFDB2777), ("ocean", 0xFF0369A1, 0xFFE0590B), ("rust", 0xFFB4441C, 0xFF0F766E), ("gold", 0xFF94590A, 0xFF4338CA), ("slate", 0xFF334155, 0xFF0A7CB5),
+    ("rose", 0xFFBE185D, 0xFF6D3BD6), ("violet", 0xFF6D28D9, 0xFF0B8A7E), ("olive", 0xFF55671B, 0xFFB4441C), ("coffee", 0xFF6F4A2D, 0xFF0F766E), ("black", 0xFF1C1C1E, 0xFFB91C1C),
+]
+const ALSO: [(str, str); 18] = [("blue", "ocean"), ("green", "forest"), ("red", "crimson"), ("purple", "violet"), ("orange", "rust"), ("pink", "rose"), ("brown", "coffee"), ("gray", "slate"), ("grey", "slate"), ("yellow", "gold"), ("turquoise", "teal"), ("cyan", "teal"), ("maroon", "crimson"), ("burgundy", "crimson"), ("magenta", "rose"), ("lavender", "violet"), ("amber", "gold"), ("dark", "black")]
+
+/// `title`, `h2`, `table`, `call`, `code`, `foot` and `back` are numbers of ways to draw that part;
+/// what each number means stands where it is drawn. `head` are the letters of headings.
+@derive(Copy)
+struct Design {
+    id: u64, text: Set, head: Set, size: f32, lead: f32
+    paper: u32, ink: u32, mute: u32, art: u32, deep: u32, second: u32, tint: u32, line: u32, box_: u32
+    title: u8, h2: u8, table: u8, call: u8, code: u8, foot: u8, back: u8
+    edge: f32, side: f32, cols: u64, across: bool, lead_in: u8, numbered: bool, vivid: bool, square: bool
+}
+
+// ── Colours ─────────────────────────────────────────────────────────────────────────────────
+
+fn chan(c: u32, by: u32) -> f32 { ((c >> by) & 255).to_f32() }
+
+/// `a` with the share `t` of `b` in it.
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let o: u32 = 0xFF
+    for by in [16u32, 8, 0] { o = o << 8 | std.f32.max(std.f32.min(chan(a, by) + (chan(b, by) - chan(a, by)) * t + 0.5, 255.0), 0.0).to_u32() }
+    o
+}
+
+fn light(c: u32) -> f32 {
+    let v: [f32; 3] = [chan(c, 16) / 255.0, chan(c, 8) / 255.0, chan(c, 0) / 255.0]
+    for i in 0..3u64 { v[i] = if v[i] <= 0.03928 { v[i] / 12.92 } else { std.f32.pow((v[i] + 0.055) / 1.055, 2.4) } }
+    0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]
+}
+
+fn contrast(a: u32, b: u32) -> f32 { let (x, y) = (light(a), light(b)); (std.f32.max(x, y) + 0.05) / (std.f32.min(x, y) + 0.05) }
+
+/// A colour that can be read on `paper`: as near to `c` as that allows.
+fn legible(c: u32, paper: u32, want: f32) -> u32 {
+    let to: u32 = if light(paper) > 0.3 { 0xFF000000 } else { 0xFFFFFFFF }
+    let o = c | 0xFF000000
+    for _ in 0..20u8 { if contrast(o, paper) >= want { break }; o = mix(o, to, 0.1) }
+    o
+}
+
+/// White or nearly black, whichever can be read on `c`.
+fn over(c: u32) -> u32 { if contrast(0xFFFFFFFF, c) >= 3.2 { 0xFFFFFFFF } else { 0xFF16181D } }
+
+/// The same colour turned by `by` degrees on the wheel.
+fn turned(c: u32, by: f32) -> u32 {
+    let (r, g, b) = (chan(c, 16) / 255.0, chan(c, 8) / 255.0, chan(c, 0) / 255.0)
+    let (hi, lo) = (std.f32.max(r, std.f32.max(g, b)), std.f32.min(r, std.f32.min(g, b)))
+    let l = (hi + lo) / 2.0
+    let d = hi - lo
+    // Greys have no place on the wheel, so they get some colour first.
+    let s = if d < 0.04 { 0.35f32 } else { d / std.f32.max(1.0 - std.f32.abs(2.0 * l - 1.0), 0.001) }
+    let h = if d < 0.001 { 0.6f32 } else if hi == r { (g - b) / d / 6.0 } else if hi == g { ((b - r) / d + 2.0) / 6.0 } else { ((r - g) / d + 4.0) / 6.0 }
+    h += by / 360.0
+    while h < 0.0 { h += 1.0 }
+    while h >= 1.0 { h -= 1.0 }
+    let q = (1.0 - std.f32.abs(2.0 * l - 1.0)) * s
+    let k = h * 6.0
+    let two = k - 2.0 * std.f32.floor(k / 2.0)
+    let x = q * (1.0 - std.f32.abs(two - 1.0))
+    let (a, e, i): (f32, f32, f32) = match k.to_u64() { 0 => (q, x, 0.0), 1 => (x, q, 0.0), 2 => (0.0, q, x), 3 => (0.0, x, q), 4 => (x, 0.0, q), _ => (q, 0.0, x) }
+    let m = l - q / 2.0
+    let o: u32 = 0xFF
+    for v in [a + m, e + m, i + m] { o = o << 8 | std.f32.max(std.f32.min(v * 255.0 + 0.5, 255.0), 0.0).to_u32() }
+    o
+}
+
+/// A colour a person or a model named: a name, or #RRGGBB.
+fn colour(s0: str) -> Option<(u32, u32)> {
+    let s = std.text.lower(s0.trim())
+    for k in ALSO { if s == k.0 || s.ends_with(" ${k.0}") { s = k.1.clone(); break } }
+    for c in COLOURS { if s.contains(c.0) { return .Some((c.1, c.2)) } }
+    if s.starts_with("#") { s = s[1..s.len()].clone() }
+    if s.len() != 6 { return .None }
+    let v: u32 = 0
+    for c in std.bytes.of_str(s) { let d: u32 = if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 } else { return .None }; v = v << 4 | d }
+    let a = legible(0xFF000000 | v, 0xFFFFFFFF, 4.6)
+    .Some((a, legible(turned(a, 150.0), 0xFFFFFFFF, 4.0)))
+}
+
+// ── Picking one ─────────────────────────────────────────────────────────────────────────────
+
+/// The name a design goes by, for what was asked.
+pub fn known_design(s0: str) -> str {
+    let s = std.text.lower(s0.trim())
+    if s.is_empty() || s == "auto" { return "" }
+    for d in DESIGNS { if s.contains(d) { return d.clone() } }
+    for k in [("handout", "lecture"), ("study", "lecture"), ("article", "magazine"), ("editorial", "magazine"), ("book", "magazine"), ("poster", "bold"), ("modern", "bold"), ("minimal", "clean"), ("simple", "clean"), ("swiss", "clean"), ("notes", "notebook"), ("hand", "notebook"), ("card", "cards"), ("business", "report"), ("formal", "report"), ("academic", "paper"), ("journal", "paper"), ("science", "paper"), ("cheat", "cheatsheet"), ("sheet", "cheatsheet"), ("summary", "cheatsheet"), ("dark", "night"), ("plain", "classic")] { if s.contains(k.0) { return k.1.clone() } }
+    ""
+}
+
+/// A design for a document nobody named one for: the same for the same title, but never `last`.
+pub fn pick_design(title: str, last: str) -> str {
+    let h = std.hash.wyhash(std.bytes.of_str(title), 7)
+    let n = h % ANY.len()
+    if ANY[n] == last { n = (n + 1) % ANY.len() }
+    ANY[n].clone()
+}
+
+fn designed(name0: str, title: str, tone: str) -> Design {
+    let name = if name0.is_empty() { pick_design(title, "") } else { name0.clone() }
+    let h = std.hash.wyhash(std.bytes.of_str(title), 23)
+    // Colours that look well with each design.
+    let own: Vec<str> = match name {
+        "lecture" => ["teal", "indigo", "ocean", "plum", "forest"], "magazine" => ["crimson", "forest", "plum", "navy", "rust"], "bold" => ["indigo", "rose", "teal", "rust", "violet", "ocean"],
+        "clean" => ["black", "ocean", "crimson", "forest"], "notebook" => ["ocean", "violet", "rose", "forest"], "cards" => ["violet", "teal", "ocean", "rose", "indigo"],
+        "report" => ["navy", "slate", "forest", "plum"], "paper" => ["black", "navy"], "cheatsheet" => ["teal", "crimson", "indigo", "ocean"], "night" => ["teal", "violet", "rose", "ocean"], _ => ["navy"],
+    }
+    let (art, second) = colour(tone) ?? (colour(own[h % own.len()]) ?? (COLOURS[0].1, COLOURS[0].2))
+    let white: u32 = 0xFFFFFFFF
+    let o = Design {
+        id: DESIGNS.find_index({ x => x == name }) ?? 0, text: ARIAL, head: ARIAL, size: 11.0, lead: 16.0, paper: white, ink: 0xFF1B1E24, mute: 0xFF6B7280, art, deep: mix(art, 0xFF000000, 0.32), second, tint: mix(art, white, 0.91), line: mix(art, white, 0.72), box_: white,
+        title: 0, h2: 0, table: 0, call: 0, code: 0, foot: 0, back: 0, edge: 72.0, side: 0.0, cols: 1, across: false, lead_in: 0, numbered: false, vivid: false, square: false,
+    }
+    match name {
+        "lecture" => Design { text: SOFTS, head: SOFTS, size: 10.4, lead: 16.0, title: 1, h2: 1, table: 1, call: 1, code: 1, foot: 1, edge: 60.0, lead_in: 1, numbered: true, vivid: true, ..o },
+        "magazine" => Design { text: BOOKS, head: BOOKS, size: 10.8, lead: 16.6, title: 2, h2: 2, table: 2, call: 2, code: 1, foot: 2, edge: 78.0, lead_in: 2, ..o },
+        "bold" => Design { text: SOFTS, head: LOUD, size: 10.4, lead: 16.0, title: 3, h2: 3, table: 1, call: 1, code: 2, foot: 3, edge: 56.0, lead_in: 1, vivid: true, ..o },
+        "clean" => Design { text: SOFTS, head: SOFTS, size: 10.2, lead: 16.4, title: 4, h2: 4, table: 3, call: 3, code: 1, foot: 4, edge: 52.0, side: 116.0, square: true, line: 0xFFD5D8DE, tint: 0xFFF4F5F7, ..o },
+        "notebook" => Design { text: SOFTS, head: LOUD, size: 10.4, lead: 17.0, paper: 0xFFFFFEFA, title: 5, h2: 5, table: 3, call: 4, code: 1, foot: 2, back: 1, edge: 66.0, vivid: true, ..o },
+        "cards" => Design { text: SOFTS, head: SOFTS, size: 10.2, lead: 15.6, paper: mix(art, white, 0.92), title: 6, h2: 6, table: 1, call: 1, code: 2, foot: 2, edge: 40.0, vivid: true, tint: mix(art, white, 0.93), ..o },
+        "report" => Design { text: ARIAL, head: SOFTS, size: 10.6, lead: 16.0, title: 7, h2: 7, table: 0, call: 3, code: 1, foot: 5, edge: 70.0, lead_in: 1, numbered: true, square: true, ..o },
+        "paper" => Design { text: TIMES, head: TIMES, size: 10.2, lead: 12.8, title: 8, h2: 8, table: 2, call: 2, code: 1, foot: 2, edge: 50.0, cols: 2, numbered: true, square: true, ink: 0xFF111111, ..o },
+        "cheatsheet" => Design { text: SOFTS, head: SOFTS, size: 8.0, lead: 11.2, title: 9, h2: 3, table: 1, call: 1, code: 1, foot: 2, edge: 28.0, cols: 3, across: true, vivid: true, ..o },
+        "night" => {
+            let dark: u32 = 0xFF14171E
+            let a = legible(mix(art, white, 0.35), dark, 5.5)
+            Design { text: SOFTS, head: SOFTS, size: 10.4, lead: 16.2, paper: dark, ink: 0xFFE4E7EC, mute: 0xFF98A1B0, art: a, deep: mix(a, white, 0.25), second: legible(mix(second, white, 0.35), dark, 5.5), tint: mix(dark, a, 0.10), line: mix(dark, a, 0.30), box_: mix(dark, white, 0.06), title: 10, h2: 9, table: 1, call: 1, code: 0, foot: 1, edge: 60.0, lead_in: 1, vivid: true, ..o }
+        },
+        _ => Design { ink: INK, tint: ZEBRA, line: BORDER, ..o },
+    }
+}
+
+/// Five colours for things that stand side by side: different ones where the design is lively, shades
+/// of one where it is calm.
+fn Design.hues(d: Design) -> [u32; 5] {
+    if d.vivid { let v: [u32; 5] = [d.art, d.second, turned(d.art, 38.0), turned(d.second, 42.0), turned(d.art, -48.0)]; for i in 0..5u64 { v[i] = legible(v[i], d.paper, 3.6) }; return v }
+    [d.art, mix(d.art, d.ink, 0.35), mix(d.art, d.paper, 0.22), d.second, mix(d.second, d.ink, 0.3)]
+}
+
+/// Shade of `c` for what lies under text.
+fn Design.wash(d: Design, c: u32) -> u32 { if light(d.paper) > 0.3 { mix(c, 0xFFFFFFFF, 0.90) } else { mix(d.paper, c, 0.14) } }
+
+test "colours keep their distance" {
+    assert mix(0xFF000000, 0xFFFFFFFF, 0.5) == 0xFF808080 && mix(0xFF102030, 0xFF102030, 0.3) == 0xFF102030
+    assert contrast(0xFFFFFFFF, 0xFF000000) > 20.9 && contrast(legible(0xFFFFEE88, 0xFFFFFFFF, 4.5), 0xFFFFFFFF) >= 4.5
+    assert turned(0xFFFF0000, 120.0) == 0xFF00FF00 && turned(0xFFFF0000, -120.0) == 0xFF0000FF && over(0xFFFFFF00) != 0xFFFFFFFF
+    for c in COLOURS { assert contrast(c.1, 0xFFFFFFFF) >= 4.5 }
+    for n in DESIGNS { for t in ["", "#FFD400", "teal"] { let d = designed(n, "A title", t); assert DESIGNS[d.id] == n && contrast(d.art, d.paper) >= 4.0 && contrast(d.ink, d.paper) > 10.0 && contrast(d.mute, d.paper) > 4.0; for h in d.hues() { assert contrast(h, d.paper) >= 2.0 } } }
+}
+
+test "designs by name" {
+    assert known_design("Magazine style") == "magazine" && known_design("dark mode") == "night" && known_design("auto") == "" && known_design("?") == ""
+    assert colour("dark blue") is .Some(a) && a.0 == 0xFF0369A1 && colour("Teal") is .Some(_) && colour("#abc") is .None && colour("#12xy56") is .None
+    for t in ["a", "b", "c", "d", "e", "f", "g"] { let d = pick_design(t, ""); assert pick_design(t, d) != d && pick_design(t, "") == d }
+}

@@ -1,0 +1,315 @@
+/// New versions: whether there is one, bringing it here, and handing it to the system to install.
+/// A check that fails is nobody's trouble: it is written in the log and nowhere else.
+namespace atrium.fresh
+
+/// The list of files that comes with each version: the SHA-256 of each, and its name.
+const LIST: str = "SHA256.txt"
+/// How long after the start the check is made: by then the notes are there.
+const AFTER: f64 = 3000.0
+/// A phone keeps an app for days. Coming back after so long counts as opening it.
+const AWAY: f64 = 3600000.0
+/// What is written at once while a version comes in.
+const LOT: u64 = 1 << 20
+const MOST: u64 = 300_000_000
+
+/// The folder that a new version comes into.
+fn store(d: atrium.disk.Disk) -> str { "${d.base}/update" }
+
+pub fn mine(b: atrium.body.Body, id: u64) -> bool { id != 0 && (id == b.app.fresh.ask || id == b.app.fresh.load) }
+
+pub fn busy(b: atrium.body.Body) -> bool { b.app.fresh.ask != 0 || b.app.fresh.load != 0 }
+
+/// What falls due by itself: the check after the start, and not waiting for ever for an installer.
+pub fn tide(mut d: atrium.disk.Disk, mut b: atrium.body.Body) needs { std.sys.Fs } {
+    if b.app.fresh.file.is_empty() || d.base.is_empty() { return }
+    let now = b.app.now
+    if !b.app.fresh.begun {
+        b.app.fresh.begun = true
+        // What the last update left behind isn't needed any more.
+        if std.sys.Fs.exists(store(d)) ?? false { let _ = std.sys.Fs.remove_tree(store(d)) catch { std.sys.IoError { .. } => () } }
+        let was = atrium.app.pref(b.app, "ran")
+        if was != atrium.app.VERSION {
+            atrium.app.set_pref(mut b.app, "ran", atrium.app.VERSION)
+            if !was.is_empty() { log(d, b, "Updated from $was to ${atrium.app.VERSION}."); atrium.app.drip(mut b.app, "Atrium is updated to ${brief(atrium.app.VERSION)}.", false) }
+        }
+        b.app.fresh.due = now + AFTER
+    }
+    if b.app.fresh.due > 0.0 && now >= b.app.fresh.due { b.app.fresh.due = 0.0; if atrium.app.pref(b.app, "news") == "on" && b.app.fresh.stage < 2 { check(mut b) } }
+    if b.app.fresh.stage == 3 && now - b.app.fresh.since > 90000.0 { log(d, b, "The installer didn't finish."); b.app.fresh.stage = 1; b.dirty = true }
+}
+
+/// When `tide` has something to do.
+pub fn due(b: atrium.body.Body) -> f64 {
+    let f = b.app.fresh
+    if f.file.is_empty() { return 1.0e300 }
+    if !f.begun { return 0.0 }
+    std.f64.min(if f.due > 0.0 { f.due } else { 1.0e300 }, if f.stage == 3 { f.since + 90001.0 } else { 1.0e300 })
+}
+
+/// The app is in front again.
+pub fn back(mut b: atrium.body.Body) {
+    if !b.app.droid { return }
+    // Whoever comes back here hasn't installed it.
+    if b.app.fresh.stage == 3 && b.app.now - b.app.fresh.since > 1500.0 { b.app.fresh.stage = 1; b.dirty = true }
+    if b.app.fresh.begun && b.app.fresh.due == 0.0 && b.app.now - b.app.fresh.tried > AWAY { b.app.fresh.due = b.app.now + AFTER }
+}
+
+/// Asks which version is the newest. The address leads to the list of the newest one, and on the way
+/// there GitHub names its version.
+pub fn check(mut b: atrium.body.Body) {
+    // One thing at a time: a version that is on its way is the newest already.
+    if busy(b) || b.app.fresh.stage > 1 || b.app.fresh.file.is_empty() { return }
+    let .Some(u) = atrium.http.url("${b.app.fresh.house}/releases/latest/download/$LIST") else { return }
+    b.app.fresh.tried = b.app.now
+    b.app.fresh.tag = ""
+    b.app.fresh.hold = []
+    b.app.fresh.ask = b.wire.fetch(b.app.now, "GET", u, heads(), [], 200000)
+    b.dirty = true
+}
+
+fn heads() -> Vec<(str, str)> { [("Accept", "*/*"), ("User-Agent", "Atrium/${atrium.app.VERSION}")] }
+
+/// The arrow was pressed: brings the new version here, and starts it when it has arrived.
+pub fn go(mut d: atrium.disk.Disk, mut b: atrium.body.Body) needs { std.sys.Fs } {
+    if b.app.fresh.stage != 1 || b.app.fresh.load != 0 { return }
+    let .Some(u) = atrium.http.url(b.app.fresh.url) else { return }
+    // It was here already, and the person said no to the installer, or wasn't there to say yes.
+    if b.app.fresh.got > 0 && whole(d, b) { start(d, mut b); return }
+    if b.app.fresh.ask != 0 { let q = b.app.fresh.ask; b.wire.drop(q); b.app.fresh.ask = 0 }
+    let _ = std.sys.Fs.make_dir_all(store(d)) catch { std.sys.IoError { kind, .. } => { no_go(mut d, mut b, "The folder for it can't be made. ${atrium.disk.why(kind)}"); return } }
+    std.sys.Fs.write(place(d, b), []) catch { std.sys.IoError { kind, .. } => { no_go(mut d, mut b, "The file can't be written. ${atrium.disk.why(kind)}"); return } }
+    b.app.fresh.stage = 2
+    b.app.fresh.got = 0
+    b.app.fresh.size = 0
+    b.app.fresh.hold = []
+    b.app.fresh.load = b.wire.fetch(b.app.now, "GET", u, heads(), [], MOST)
+    b.dirty = true
+}
+
+fn place(d: atrium.disk.Disk, b: atrium.body.Body) -> str { "${store(d)}/${b.app.fresh.file}" }
+
+/// News from the network about one of the two.
+pub fn heard(mut d: atrium.disk.Disk, mut b: atrium.body.Body, id: u64, n: atrium.wire.News) needs { std.sys.Fs } { if id == b.app.fresh.ask { told(d, mut b, n) } else { came(mut d, mut b, n) } }
+
+fn told(d: atrium.disk.Disk, mut b: atrium.body.Body, n: atrium.wire.News) needs { std.sys.Fs } {
+    match n {
+        .Moved(to) => if b.app.fresh.tag.is_empty() { b.app.fresh.tag = tag_in(to) },
+        .Head(h) => if h.status() != 200 { let f = b.app.fresh.ask; b.wire.drop(f); blind(d, mut b, "GitHub answered with ${h.status()}.") },
+        .Bytes(x) => b.app.fresh.hold.push_bytes(x),
+        .Failed(why) => blind(d, mut b, why),
+        .Done => {
+            let list = std.text.from_utf8_lossy(b.app.fresh.hold)
+            let (tag, file) = (b.app.fresh.tag.clone(), b.app.fresh.file.clone())
+            if tag.is_empty() { blind(d, mut b, "GitHub didn't say which version is the newest."); return }
+            let later = after(tag, atrium.app.VERSION)
+            let sum = sum_of(list, file)
+            if later && sum.is_empty() { blind(d, mut b, "Version $tag has no $file."); return }
+            b.app.fresh.ask = 0
+            b.app.fresh.hold = []
+            b.app.fresh.looked = b.app.now
+            b.app.fresh.newest = !later
+            b.dirty = true
+            log(d, b, if later { "Atrium ${number(tag)} is out." } else { "Checked for a new version: ${brief(atrium.app.VERSION)} is the newest." })
+            if later && b.app.fresh.stage < 2 { b.app.fresh.stage = 1; b.app.fresh.ver = number(tag); b.app.fresh.sum = sum; b.app.fresh.url = "${b.app.fresh.house}/releases/download/$tag/$file" }
+        },
+    }
+}
+
+/// A check that came to nothing. Only the log is told.
+fn blind(d: atrium.disk.Disk, mut b: atrium.body.Body, why: str) needs { std.sys.Fs } {
+    b.app.fresh.ask = 0
+    b.app.fresh.hold = []
+    b.dirty = true
+    log(d, b, "Couldn't check for a new version: $why")
+}
+
+fn came(mut d: atrium.disk.Disk, mut b: atrium.body.Body, n: atrium.wire.News) needs { std.sys.Fs } {
+    match n {
+        .Moved(_) => (),
+        .Head(h) => if h.status() != 200 { stop(mut b); no_go(mut d, mut b, "GitHub answered with ${h.status()}.") } else { b.app.fresh.size = std.num.parse_u64(h.get("content-length")) ?? 0 },
+        .Bytes(x) => {
+            let was = b.app.fresh.part()
+            b.app.fresh.got += x.len()
+            b.app.fresh.hold.push_bytes(x)
+            if b.app.fresh.hold.len() >= LOT && !write_on(d, mut b) { stop(mut b); no_go(mut d, mut b, "The file can't be written. Is the disk full?"); return }
+            if b.app.fresh.part() != was { b.dirty = true }
+        },
+        .Failed(why) => no_go(mut d, mut b, why),
+        .Done => {
+            b.app.fresh.load = 0
+            if !write_on(d, mut b) { no_go(mut d, mut b, "The file can't be written. Is the disk full?"); return }
+            let (got, size) = (b.app.fresh.got, b.app.fresh.size)
+            if size > 0 && got != size { no_go(mut d, mut b, "Only $got of $size bytes came."); return }
+            if !whole(d, b) { no_go(mut d, mut b, "The file arrived damaged."); return }
+            start(d, mut b)
+        },
+    }
+}
+
+/// Whether the file is the one that was published, to the last bit.
+fn whole(d: atrium.disk.Disk, b: atrium.body.Body) -> bool needs { std.sys.Fs } {
+    let v = std.sys.Fs.read(place(d, b)) catch { std.sys.IoError { .. } => return false }
+    v.len() > 0 && hex(std.crypto.sha256(v)) == b.app.fresh.sum
+}
+
+/// Hands it to the system.
+fn start(d: atrium.disk.Disk, mut b: atrium.body.Body) needs { std.sys.Fs } {
+    log(d, b, "Atrium ${b.app.fresh.ver} is here. It is installed now.")
+    b.app.fresh.stage = 3
+    b.app.fresh.since = b.app.now
+    b.dirty = true
+    b.asks.push(atrium.app.Fx { name: "update", args: [place(d, b), b.app.fresh.file.clone(), b.app.fresh.ver.clone()] })
+}
+
+fn stop(mut b: atrium.body.Body) { let l = b.app.fresh.load; b.wire.drop(l) }
+
+fn write_on(d: atrium.disk.Disk, mut b: atrium.body.Body) -> bool needs { std.sys.Fs } {
+    let v = std.mem.replace(mut b.app.fresh.hold, Vec.new<u8>())
+    if v.len() == 0 { return true }
+    let fd = std.sys.Fs.open(place(d, b), .Append) catch { std.sys.IoError { .. } => return false }
+    let ok = try { std.sys.Fs.write_all(fd, v)?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close_quiet(move fd)
+    ok
+}
+
+/// The person pressed the arrow and waits for something, so this is said, in few words.
+fn no_go(mut d: atrium.disk.Disk, mut b: atrium.body.Body, why: str) needs { std.sys.Fs } {
+    b.app.fresh.load = 0
+    b.app.fresh.hold = []
+    b.app.fresh.stage = 1
+    b.dirty = true
+    log(d, b, "Couldn't update to ${b.app.fresh.ver}: $why")
+    std.sys.Fs.remove(place(d, b)) catch { std.sys.IoError { .. } => () }
+    atrium.app.drip(mut b.app, "The update didn't work. Try again later.", true)
+}
+
+/// The system couldn't start the new version.
+pub fn refused(mut d: atrium.disk.Disk, mut b: atrium.body.Body, why: str) needs { std.sys.Fs } { no_go(mut d, mut b, why) }
+
+// ── A program without an installer ──────────────────────────────────────────────────────────
+
+/// Puts the programs of a packed version where the old ones are. A program that runs can't be written
+/// over, but it can be renamed; if anything goes wrong, all of them get their names back. Answers what
+/// went wrong, or "". `exe` is the program that runs, whatever it is called by now.
+pub fn swap(zip: str, exe: str) -> str needs { std.sys.Fs } {
+    let here = atrium.txt.dir(exe)
+    let put: Vec<(str, str)> = []
+    for q in [("Atrium/Autopsy.exe", "$here/Autopsy.exe"), ("Atrium/Atrium.exe", exe.clone())] {
+        let .Some(d) = lens.unzipped(zip, q.0) else { return "${q.0} isn't in the new version." }
+        if d.len() < 100000 || d[0] != 'M' || d[1] != 'Z' { return "${q.0} of the new version isn't a program." }
+        std.sys.Fs.write("${q.1}.new", d) catch { std.sys.IoError { kind, .. } => { clear(put); return "The new files can't be written. ${atrium.disk.why(kind)}" } }
+        put.push(q.clone())
+    }
+    let done: Vec<str> = []
+    for q in put {
+        let (now, old) = (q.1.clone(), aside(q.1))
+        std.sys.Fs.remove(old) catch { std.sys.IoError { .. } => () }
+        let had = std.sys.Fs.exists(now) ?? false
+        let bad = try { if had { std.sys.Fs.rename(now, old)? }; "" } catch { std.sys.IoError { kind, .. } => atrium.disk.why(kind) }
+        if bad.is_empty() {
+            bad = try { std.sys.Fs.rename("$now.new", now)?; "" } catch { std.sys.IoError { kind, .. } => atrium.disk.why(kind) }
+            if !bad.is_empty() && had { std.sys.Fs.rename(old, now) catch { std.sys.IoError { .. } => () } }
+        }
+        if !bad.is_empty() {
+            for x in done { std.sys.Fs.rename(x, "$x.new") catch { std.sys.IoError { .. } => continue }; std.sys.Fs.rename(aside(x), x) catch { std.sys.IoError { .. } => () } }
+            clear(put)
+            return "${atrium.txt.base(now)} can't be replaced. $bad"
+        }
+        done.push(now)
+    }
+    for n in ["Manual.md", "Third-party licences.md"] { if lens.unzipped(zip, "Atrium/$n") is .Some(d) { std.sys.Fs.write_atomic("$here/$n", d) catch { std.sys.IoError { .. } => () } } }
+    ""
+}
+
+fn clear(v: Vec<(str, str)>) needs { std.sys.Fs } { for q in v { std.sys.Fs.remove("${q.1}.new") catch { std.sys.IoError { .. } => () } } }
+
+/// What the old program is called until the new one has started.
+fn aside(p: str) -> str { "${if p.ends_with(".exe") { p[0..p.len() - 4].clone() } else { p.clone() }}.old.exe" }
+
+/// Removes the programs of the version before, once they have ended.
+pub fn sweep(exe: str) needs { std.sys.Fs } {
+    for p in [aside(exe), aside("${atrium.txt.dir(exe)}/Autopsy.exe")] { if std.sys.Fs.exists(p) ?? false { std.sys.Fs.remove(p) catch { std.sys.IoError { .. } => () } } }
+}
+
+// ── Reading ─────────────────────────────────────────────────────────────────────────────────
+
+/// The version in an address such as `…/releases/download/v1.4/SHA256.txt`.
+fn tag_in(to: str) -> str {
+    let mark = "/releases/download/"
+    let i = atrium.http.spot(to, mark) ?? return ""
+    let rest = to[i + mark.len()..to.len()].clone()
+    let t = rest[0..(atrium.http.spot(rest, "/") ?? return "")].clone()
+    for c in std.bytes.of_str(t) { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '.' || c == '-' || c == '_') { return "" } }
+    t
+}
+
+/// `v1.4` is version 1.4.
+fn number(tag: str) -> str { if tag.starts_with("v") || tag.starts_with("V") { tag[1..tag.len()].clone() } else { tag.clone() } }
+
+/// 1.4.0 is called 1.4.
+pub fn brief(v: str) -> str { if v.ends_with(".0") && v.len() > 3 { v[0..v.len() - 2].clone() } else { v.clone() } }
+
+fn parts(v: str) -> [u64; 4] {
+    let o = [0u64, 0, 0, 0]
+    let k: u64 = 0
+    for p in number(v).split(".") {
+        if k >= 4 { break }
+        let n: u64 = 0
+        for c in std.bytes.of_str(p) { if c < '0' || c > '9' { break }; n = std.num.min(n * 10 + (c - '0').to_u64(), 1_000_000) }
+        o[k] = n
+        k += 1
+    }
+    o
+}
+
+/// Whether version `a` came after version `b`.
+pub fn after(a: str, b: str) -> bool {
+    let (x, y) = (parts(a), parts(b))
+    for i in 0..4u64 { if x[i] != y[i] { return x[i] > y[i] } }
+    false
+}
+
+/// The SHA-256 of a file in the list, or "".
+fn sum_of(list: str, file: str) -> str {
+    for l in list.split("\n") {
+        let v: Vec<str> = [p.clone() for p in l.replace("\r", "").replace("*", " ").split(" ") if !p.is_empty()]
+        if v.len() == 2 && v[1] == file && v[0].len() == 64 { return std.text.lower(v[0]) }
+    }
+    ""
+}
+
+fn hex(v: [u8]) -> str {
+    let d = b"0123456789abcdef"
+    let o: Vec<u8> = []
+    for c in v { o.push(d[(c >> 4).to_u64()]); o.push(d[(c & 15).to_u64()]) }
+    std.text.from_utf8_lossy(o)
+}
+
+// ── The log ─────────────────────────────────────────────────────────────────────────────────
+
+pub fn log_at(d: atrium.disk.Disk) -> str { "${d.base}/log.txt" }
+
+/// One line more in the log, which stays small.
+pub fn log(d: atrium.disk.Disk, b: atrium.body.Body, what: str) needs { std.sys.Fs } {
+    if d.base.is_empty() { return }
+    let to = log_at(d)
+    let old = std.sys.Fs.read(to) catch { std.sys.IoError { .. } => Vec.new<u8>() }
+    if old.len() > 60000 { let n = old.len() - 30000; while n < old.len() && old[n - 1] != '\n' { n += 1 }; old.drop_front(n) }
+    old.push_bytes(std.bytes.of_str("${atrium.clock.format(atrium.clock.at(b.app.now, b.app.zone), "YYYY-MM-DD HH:mm:ss")}  ${what.replace("\n", " ")}\n"))
+    std.sys.Fs.make_dir_all(d.base) catch { std.sys.IoError { .. } => return }
+    std.sys.Fs.write_atomic(to, old) catch { std.sys.IoError { .. } => () }
+}
+
+test "versions are told apart by their numbers" {
+    assert after("v1.4", "1.3.1") && after("v1.4.1", "1.4.0") && after("v1.10", "1.9.3") && after("v2", "1.99.99")
+    assert !after("v1.4", "1.4.0") && !after("v1.3.1", "1.4.0") && !after("nightly", "1.4.0") && !after("", "1.4.0")
+    assert brief("1.4.0") == "1.4" && brief("1.4.1") == "1.4.1" && number("v1.4") == "1.4"
+}
+
+test "the newest version and its sums are read" {
+    assert tag_in("https://github.com/MedoShinwa/Atrium/releases/download/v1.3.1/SHA256.txt") == "v1.3.1"
+    assert tag_in("https://github.com/login") == "" && tag_in("https://x/releases/download/v1%2F..%2F/a") == ""
+    let s = "49b8bdf082a28aabc33d32ac14d7afe42643118b47af8e9806a8ee36a9be75ec  Atrium-Android.apk\na7bf174f9ee6e3e572052f0f5424e76368b8b606bbb640fc7f4469301e123063 *Atrium-Portable.zip\r\n"
+    assert sum_of(s, "Atrium-Portable.zip").starts_with("a7bf174f") && sum_of(s, "Atrium-Setup.exe") == "" && sum_of("<html>", "x") == ""
+    assert hex(std.crypto.sha256(std.bytes.of_str("abc"))) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}

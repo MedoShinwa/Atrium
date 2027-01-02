@@ -4,7 +4,7 @@ namespace atrium.body
 pub struct Leaf { key: str, sig: u64, doc: atrium.doc.Doc, seen: u64 }
 
 /// A held pointer and what it is doing.
-pub enum Doing { Wait, Pan(u64), Field, Slide, Grip(u8), Bar { i: u64, grab: f32 }, Wall(u64), Write, Words, Handle(u8), Map(u8), Dish, Drag, Film, Read, Held, Dead }
+pub enum Doing { Wait, Deal, Pan(u64), Field, Slide, Grip(u8), Bar { i: u64, grab: f32 }, Wall(u64), Write, Words, Handle(u8), Map(u8), Dish, Drag, Film, Read, Held, Dead }
 
 pub struct Press { z: atrium.ui.Zone, x0: f32, y0: f32, x: f32, y: f32, t: f64, btn: u8, touch: bool, moved: bool, doing: Doing, trail: Vec<(f64, f32, f32)>, last: f64, mods: u8, clicks: u64 }
 
@@ -12,7 +12,7 @@ pub struct Press { z: atrium.ui.Zone, x0: f32, y0: f32, x: f32, y: f32, t: f64, 
 pub struct Comp { from: u64, to: u64, at: u64, list: Vec<(str, str, str)>, tag: bool }
 
 /// Things that move on their own, drawn last so that nothing else has to be drawn again.
-pub enum Mover { Heart { x: f32, y: f32, h: f32, top: f32, low: f32 }, Trace { x: f32, y: f32, w: f32, h: f32, wide: bool }, Drift { x: f32, y: f32, w: f32, h: f32, i: u64 }, Caret { x: f32, y: f32, h: f32 } }
+pub enum Mover { Heart { x: f32, y: f32, h: f32, top: f32, low: f32 }, Spin { x: f32, y: f32, h: f32, top: f32, low: f32 }, Trace { x: f32, y: f32, w: f32, h: f32, wide: bool }, Drift { x: f32, y: f32, w: f32, h: f32, i: u64 }, Caret { x: f32, y: f32, h: f32 } }
 
 /// What was found in a page that is being read. `go`: the view has yet to go to the one that is meant;
 /// `met`: it has been there; `from`: words that were picked out when the search began.
@@ -28,6 +28,11 @@ pub struct Swell { map: u8, x: f32, y: f32, left: f32 }
 
 pub struct Body {
     swell: Option<Swell>
+    /// A card of the greeting that is being moved, until when a touchpad is not listened to, and whether
+    /// the first card has shown that it moves.
+    deal: Option<Deal> = .None
+    deal_deaf: f64 = 0.0
+    nudged: bool = false
     /// Turns of the wheel and spreads of two fingers over text that were too small to count yet.
     grow: f32
     /// Lines and their heights of a page as it was before it was laid out anew.
@@ -166,13 +171,13 @@ pub fn frame(mut b: Body, w: u64, h: u64) {
         b.app.narrow = narrow
         if narrow { b.app.left = false; b.app.right = false } else if b.app.stage is .Ready { b.app.left = true }
     }
-    if b.app.tour_t < 0.0 { b.app.tour_t = now }
+    if b.app.tour_t < 0.0 && b.deal is .None { b.app.tour_t = now }
     b.u.touch = b.app.touch
     b.u.plain = atrium.app.is_plain(b.app)
     b.u.droid = b.app.droid
     b.u.bare = b.app.droid && !(b.app.stage is .Ready)
     atrium.app.prepare(mut b.app)
-    if b.app.modal is .Some(.Vitals(t)) && (t.starts_with("ai") || t == "pros") || b.app.pal is .Some(_) { atrium.ai.face(mut b) }
+    if b.app.modal is .Some(.Vitals(t)) && (t.starts_with("ai") || t == "pros") || b.app.modal is .Some(.Tour(_)) || b.app.pal is .Some(_) { atrium.ai.face(mut b) }
     b.lays.clear()
     chat_scrolled(mut b)
     b.u.begin(w, h)
@@ -191,18 +196,18 @@ pub fn frame(mut b: Body, w: u64, h: u64) {
     let bar = atrium.view.bar_h(b.u)
     match b.app.stage {
         .Welcome => {
-            b.movers.push(.Drift { x: 0.0, y: bar, w: ww, h: hh - bar, i: 0 })
+            if atrium.app.pref(b.app, "alive") == "on" { b.movers.push(.Drift { x: 0.0, y: bar, w: ww, h: hh - bar, i: 0 }) }
             atrium.view.welcome(b.app, mut b.u)
             let (x, y, s) = atrium.view.big_heart(b.app, b.u)
             // With the page, when a low window makes that scroll.
             let i = b.u.scroll_of("welcome")
-            if s > 0.0 { b.movers.push(.Heart { x, y: y - b.u.whole(b.u.scrolls[i].at), h: s, top: bar, low: hh }) }
+            if s > 0.0 { let up = b.u.whole(b.u.scrolls[i].at); mark(mut b, x, y - up, s, bar, hh) }
             atrium.view.title_bar(b.app, mut b.u, b.active)
         },
         .Loading => {
             atrium.view.loading(b.app, mut b.u)
             let (x, y, s) = atrium.view.big_heart(b.app, b.u)
-            b.movers.push(.Heart { x, y, h: s, top: 0.0, low: hh })
+            mark(mut b, x, y, s, 0.0, hh)
             atrium.view.title_bar(b.app, mut b.u, b.active)
         },
         .Ready => ready(mut b, bar),
@@ -243,6 +248,14 @@ priv fn move_one(mut b: Body, i: u64, now: f64) {
             atrium.view.heart(mut b.u, x, y, h, if still { 0.0 } else { atrium.view.squeeze(now, b.app.bpm) })
             b.u.l.pop_clip()
         },
+        // Something is going on, told without a heart.
+        .Spin { x, y, h, top, low } => if y + h > top && y < low {
+            b.u.l.clip_to(0.0, top, b.u.w, low - top)
+            let (art, line) = (b.u.s.art, b.u.s.line)
+            b.u.l.ring(x + 1.0, y + 1.0, h - 2.0, h - 2.0, h / 2.0 - 1.0, 2.0, line)
+            atrium.view.arc(mut b.u, x + h / 2.0, y + h / 2.0, h / 2.0 - 2.0, if still { 0.0 } else { std.f64.fract(now / 1100.0).to_f32() }, 0.28, 2.2, art)
+            b.u.l.pop_clip()
+        },
         .Trace { x, y, w, h, wide } => {
             if wide { atrium.flow.trace(mut b.wide, mut b.scene, now, w.to_f64(), h.to_f64(), b.app.bpm, still) } else { atrium.flow.trace(mut b.small, mut b.scene, now, w.to_f64(), h.to_f64(), b.app.bpm, still) }
             atrium.view.scene(mut b.u, b.scene, x, y)
@@ -258,6 +271,17 @@ priv fn move_one(mut b: Body, i: u64, now: f64) {
         .Caret { x, y, h } => if !moving(b) || std.f64.rem_euclid(now - b.last_key, 1060.0) < 560.0 { atrium.ui.caret(mut b.u, x, y, h) },
     }
 }
+
+/// The app's own sign. It beats by itself where that is wanted, and else lies still with the page.
+fn mark(mut b: Body, x: f32, y: f32, h: f32, top: f32, low: f32) {
+    if atrium.app.beats(b.app) { b.movers.push(.Heart { x, y, h, top, low }); return }
+    b.u.l.clip_to(0.0, top, b.u.w, low - top)
+    atrium.view.heart(mut b.u, x, y, h, 0.0)
+    b.u.l.pop_clip()
+}
+
+/// A small sign that something is going on: a heart that beats, or a ring that turns.
+fn busy_mark(mut b: Body, x: f32, y: f32, h: f32, top: f32, low: f32) { b.movers.push(if atrium.app.beats(b.app) { .Heart { x, y, h, top, low } } else { .Spin { x, y, h, top, low } }) }
 
 /// The tab that is being carried, when it is a tab.
 pub fn carried_tab(b: Body) -> Option<u64> { if b.u.drag.starts_with("tab:") { .Some(std.num.parse_u64(b.u.drag[4..b.u.drag.len()].clone()) ?? 0) } else { .None } }
@@ -358,7 +382,7 @@ priv fn ready(mut b: Body, bar: f32) {
     let sh: f32 = if focus || b.app.droid && b.app.narrow { 0.0 } else { atrium.view.status_h(b.u) }
     let th: f32 = if b.app.touch && atrium.app.pref(b.app, "touchbar") != "off" { 52.0 } else { 0.0 }
     let low = h - sh - th
-    let rib = if focus || (b.app.narrow && b.app.touch && !b.app.left) { 0.0 } else { atrium.view.rib_w(b.u) }
+    let rib = if focus { 0.0 } else { atrium.view.rib_w(b.u) }
     let lw: f32 = vein.within32(b.u.lw, 180.0, w * 0.5)
     let rw: f32 = vein.within32(b.u.rw, 200.0, w * 0.5)
     let x0 = rib
@@ -397,12 +421,6 @@ priv fn ready(mut b: Body, bar: f32) {
         if b.app.left {
             let pw = if b.app.narrow { std.f32.min(w - rib - 40.0, 330.0) } else { lw }
             atrium.view.left_panel(b.app, mut b.u, rib, bar, pw, low - bar, true)
-            if b.app.left_tab == "heart" {
-                // It goes along when the page is scrolled, and no further up than the page.
-                let top = bar + (if b.app.touch { 48.0 } else { 38.0 })
-                let i = b.u.scroll_of("heart")
-                b.movers.push(.Heart { x: rib + 18.0, y: top + 6.0 - b.u.whole(b.u.scrolls[i].at), h: 74.0, top, low })
-            }
         }
         if b.app.right {
             let pw = if b.app.narrow { std.f32.min(w - 40.0, 330.0) } else { rw }
@@ -413,10 +431,10 @@ priv fn ready(mut b: Body, bar: f32) {
     if th > 0.0 { atrium.view.touch_bar(b.app, mut b.u, low, th) }
     if sh > 0.0 {
         atrium.view.status(b.app, mut b.u, h - sh)
-        b.movers.push(.Trace { x: 10.0, y: h - sh + 2.0, w: 98.0, h: sh - 4.0, wide: false })
+        if atrium.app.beats(b.app) { b.movers.push(.Trace { x: 10.0, y: h - sh + 2.0, w: 98.0, h: sh - 4.0, wide: false }) }
     }
     atrium.view.title_bar(b.app, mut b.u, b.active)
-    b.movers.push(.Heart { x: 14.0, y: bar / 2.0 - 11.5, h: 23.0, top: 0.0, low: bar })
+    mark(mut b, 14.0, bar / 2.0 - 11.5, 23.0, 0.0, bar)
     let c = b.u.s.line
     b.u.l.rect(0.0, bar - 1.0, w, 1.0, c)
 }
@@ -463,7 +481,7 @@ priv fn pane(mut b: Body, g: u64, k: u64, x: f32, y0: f32, w: f32, h0: f32) {
 }
 
 priv fn backdrop(mut b: Body, x: f32, y: f32, w: f32, h: f32, k: u64) {
-    if k < 4 && atrium.app.pref(b.app, "flow") != "off" { b.movers.push(.Drift { x, y, w, h, i: k * 2 }) }
+    if k < 4 && atrium.app.flows(b.app) { b.movers.push(.Drift { x, y, w, h, i: k * 2 }) }
 }
 
 priv fn outside(mut b: Body, p: str, x: f32, y: f32, w: f32, h: f32, say0: str) {
@@ -549,6 +567,7 @@ priv fn tabs(mut b: Body, g0: u64, x: f32, y: f32, w: f32, h: f32) {
 
 priv fn crumbs(mut b: Body, g: u64, t: atrium.app.Tab, p: str, x: f32, y: f32, w: f32) -> f32 {
     let h: f32 = if b.app.touch { 46.0 } else { 36.0 }
+    if atrium.md.paged(atrium.app.ext_of(p)) { film_top(mut b, p, x, y, w, h); return h }
     let s = b.u.unit()
     let by = y + (h - s) / 2.0
     // A thin pane keeps what has no other place; going back also has its keys.
@@ -565,21 +584,6 @@ priv fn crumbs(mut b: Body, g: u64, t: atrium.app.Tab, p: str, x: f32, y: f32, w
         if w < 440.0 { v = [("Write", !(t.mode is .Read), atrium.app.Msg.SetMode(.Live)), ("Read", t.mode is .Read, atrium.app.Msg.SetMode(.Read))] }
         let ch: f32 = if b.app.touch { 36.0 } else { 28.0 }
         right -= b.u.choose(v, right - 8.0, y + (h - ch) / 2.0) + 14.0
-    }
-    if atrium.md.media_of(e) is .Slides {
-        b.u.button("present", "Present on the whole screen (F5)", right - s, by, s, false, .Present(p.clone()))
-        right -= s
-        if w > 330.0 && atrium.app.hand_on(b.app) { b.u.button("out", "Open in the default app", right - s, by, s, false, .OpenOut(p.clone())); right -= s }
-        right -= film_tools(mut b, p, right, by, s, right - x - na - 16.0)
-    }
-    if e == "pdf" {
-        if w > 620.0 { b.u.button("present", "Present on the whole screen (F5)", right - s, by, s, false, .Present(p.clone())); right -= s }
-        if atrium.app.hand_on(b.app) {
-            b.u.button("pen", "Annotate: open in the default app", right - s, by, s, false, .OpenOut(p.clone()))
-            right -= s
-            if w > 330.0 { b.u.button("leaf-plus", "Add a page", right - s, by, s, false, .HandPage(p.clone())); right -= s }
-        }
-        right -= film_tools(mut b, p, right, by, s, right - x - na - 16.0)
     }
     let d = atrium.txt.dir(p)
     let c = b.u.s.faint
@@ -632,7 +636,7 @@ priv fn note(mut b: Body, g: u64, k: u64, t: atrium.app.Tab, p: str, x: f32, y: 
     let (py, ph) = (y + fh, h - fh)
     // Cells drift only where there is no text.
     let margin = (w - sheet) / 2.0 - 34.0
-    if atrium.app.pref(b.app, "flow") != "off" && margin > 40.0 && k < 4 {
+    if atrium.app.flows(b.app) && margin > 40.0 && k < 4 {
         b.movers.push(.Drift { x, y: py, w: margin, h: ph, i: k * 2 })
         b.movers.push(.Drift { x: x + w - margin - 12.0, y: py, w: margin, h: ph, i: k * 2 + 1 })
     }

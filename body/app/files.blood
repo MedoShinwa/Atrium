@@ -540,7 +540,8 @@ pub fn load_workspace(mut a: App, s: str) {
     let r = js(v, "right")
     a.left = !l.is_empty() && !a.narrow
     a.right = !r.is_empty() && !a.narrow
-    if !l.is_empty() { a.left_tab = l }
+    // The window of the heart is gone; who had it open gets the files.
+    if !l.is_empty() { a.left_tab = if l == "heart" { "tree" } else { l } }
     if !r.is_empty() { a.right_tab = r }
     if v.get_view("open") is .Some(d) {
         for i in 0..d.len() { if d.at_view(i) is .Some(x) { if x.as_str() is .Some(p) { if is_dir(a, p) { a.open_dirs.insert(p, true) } } } }

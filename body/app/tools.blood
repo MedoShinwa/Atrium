@@ -700,6 +700,7 @@ fn next_link(mut b: atrium.body.Body, mut j: Job) {
 /// News about the download of a job.
 pub fn heard(mut d: atrium.disk.Disk, mut b: atrium.body.Body, mut j: Job, n: atrium.wire.News) needs { std.sys.Fs, atrium.disk.Walk } {
     match n {
+        .Moved(_) => (),
         .Head(h) => { let st = h.status(); if st != 200 { let f = j.fetch; b.wire.drop(f); j.fetch = 0; lost(mut b, mut j, "The link answered with error $st.") } else if j.tool == "save_pdf" { j.q = h.get("content-disposition") } },
         .Bytes(x) => j.got.push_bytes(x),
         .Done => { j.fetch = 0; if j.tool == "save_pdf" { arrived(mut d, mut b, mut j) } else { scribe_got(mut b, mut j) } },

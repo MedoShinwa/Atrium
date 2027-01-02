@@ -7,11 +7,15 @@ pub fn heart_rate(mut a: App) {
     let rest = std.num.parse_f64(pref(a, "bpm")) ?? 64.0
     let now = a.now
     a.typed.retain { t => now - t < 8000.0 }
+    if !beats(a) { a.bpm = rest; return }
     let want = if pref(a, "effort") == "on" { rest + std.f64.min(a.typed.len().to_f64() * 1.6, 58.0) } else { rest }
     a.bpm += (want - a.bpm) * 0.35
     if std.f64.abs(want - a.bpm) < 0.6 { a.bpm = want }
     if a.bpm != rest && a.stage is .Ready { fx(mut a, "timer", ["900", "heart"]) }
 }
+
+/// Shows the large tick for a moment.
+pub fn hail(mut a: App, what: str) { a.hail = (a.now, what.clone()); fx(mut a, "timer", ["${atrium.view.HAIL.to_i64()}", "hailed"]) }
 
 pub fn num(s: str) -> f64 { std.num.parse_f64(s) ?? 0.0 }
 pub fn nat(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
@@ -38,7 +42,7 @@ pub fn host(mut a: App, name: str, v: Vec<str>) {
             load_workspace(mut a, arg(v, 0))
             push_keys(mut a)
             arrived(mut a)
-            if a.modal is .Some(.Tour(1)) { tour(mut a, 2) }
+            if a.modal is .Some(.Tour(atrium.view.HOME_CARD)) { tour(mut a, atrium.view.HOME_CARD + 1) }
         },
         "left" => { let f = blank(a); a = f },
         "failed" => { if !(a.stage is .Ready) { a.stage = .Welcome }; drip(mut a, arg(v, 0), true) },
@@ -57,7 +61,7 @@ pub fn host(mut a: App, name: str, v: Vec<str>) {
             a.saving = if a.saving > 0 { a.saving - 1 } else { 0 }
             if atrium.index.find(a.ix, arg(v, 0)) is .Some(i) { a.ix.files[i].mtime = num(arg(v, 1)) }
             if pref(a, "sort") == "new" { a.rows_rev = 0 }
-            if a.saving == 0 { fx(mut a, "sound", ["beat"]) }
+            if a.saving == 0 && pref(a, "alive") == "on" { fx(mut a, "sound", ["beat"]) }
         },
         "unwrote" => {
             a.saving = if a.saving > 0 { a.saving - 1 } else { 0 }
@@ -154,13 +158,15 @@ priv fn blank(a: App) -> App {
     fresh.touch = a.touch
     fresh.droid = a.droid
     fresh.board = a.board
+    fresh.fresh = a.fresh.clone()
+    fresh.hail = a.hail.clone()
     fresh.bpm = a.bpm
     fresh.next = a.next
     fresh.drips = a.drips.clone()
     fresh.left = !a.narrow
     fresh.right = !a.narrow
     // The greeting goes on over whatever is opened from it.
-    if a.modal is .Some(.Tour(n)) { fresh.modal = .Some(.Tour(n)); fresh.tour_t = a.tour_t; fresh.tour_dir = a.tour_dir }
+    if a.modal is .Some(.Tour(n)) { fresh.modal = .Some(.Tour(n)); fresh.tour_t = a.tour_t }
     fresh
 }
 
@@ -269,6 +275,8 @@ priv fn timer(mut a: App, t: str) {
     match t {
         "workspace" => if a.stage is .Ready { fx(mut a, "config", ["workspace", workspace_json(a)]) },
         "assay" => assay(mut a),
+        // The tick has been seen; in the greeting the next card follows by itself.
+        "hailed" => { a.hail = (0.0, ""); if a.modal is .Some(.Tour(atrium.view.AI_CARD)) { tour(mut a, atrium.view.AI_CARD + 1) } },
         "circ" => { a.circ.rev = 0; a.circ.fitted = false },
         _ => (),
     }

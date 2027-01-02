@@ -3,7 +3,11 @@ namespace atrium.run
 
 /// `parts` are the pieces of the window that were just painted. There is no copy of the whole
 /// window: Windows keeps one of its own, and a second would be the largest thing in memory.
-pub struct World { b: atrium.body.Body, d: atrium.disk.Disk, parts: Vec<vein.Surface>, room: Vec<u64>, n: u64, big: f64, tidy: f64, w: u64, h: u64, last: f64, painted: bool, busy: bool, smooth: bool, glides: bool, cost: [u64; 3], veil: Option<atrium.veil.Veil> = .None }
+pub struct World { b: atrium.body.Body, d: atrium.disk.Disk, parts: Vec<vein.Surface>, room: Vec<u64>, n: u64, big: f64, tidy: f64, w: u64, h: u64, last: f64, painted: bool, busy: bool, smooth: bool, glides: bool, cost: [u64; 3], veil: Option<atrium.veil.Veil> = .None, deck: Option<Deck> = .None }
+
+/// Two pictures while a card of the greeting moves: the card, and the whole window as it is under it.
+/// `at` is where the card lies at rest, `was` the part of the window it covered last.
+struct Deck { card: vein.Surface, under: vein.Surface, at: vein.Box, was: vein.Box, pose: atrium.body.Pose, whole: bool }
 
 /// How long the pieces of a large change are kept for the next one.
 const KEEP: f64 = 1200.0
@@ -16,6 +20,8 @@ pub fn World.resize(mut o: World, w: u64, h: u64, k: f32) {
     if o.w == w && o.h == h && o.b.u.k == z { return }
     o.lift()
     o.b.turn = .None
+    if o.b.deal is .Some(_) { atrium.body.deal_end(mut o.b) }
+    o.deck = .None
     o.w = w
     o.h = h
     if o.b.u.k != z { o.b.leaves.clear(); o.b.eds = [Ed_fresh(e) for e in o.b.eds] }
@@ -110,6 +116,8 @@ pub fn World.glance(mut o: World, now: f64) {
     o.b.u.l.dirty.clear()
     let dt = o.since(now)
     o.last = now
+    if o.b.deal is .Some(_) { if o.dealt(now) { return } }
+    if o.deck is .Some(_) && o.b.deal is .None { o.deck = .None; o.b.u.l.forget(); o.b.dirty = true }
     o.smooth = o.glides || now - o.b.u.led < 80.0
     o.glides = false
     if o.b.u.coast(dt) { o.b.dirty = true; o.smooth = true }
@@ -131,6 +139,7 @@ pub fn World.glance(mut o: World, now: f64) {
         o.b.app.now = now
         let t0 = std.perf.now_ns()
         atrium.body.frame(mut o.b, o.w, o.h)
+        if o.b.u.again { atrium.body.frame(mut o.b, o.w, o.h) }
         o.cost[0] += std.perf.now_ns() - t0
         // Something measured or focused this time may want another pass.
         if !o.b.u.want.is_empty() && o.b.u.input is .None { let k = o.b.u.want.clone(); atrium.body.frame(mut o.b, o.w, o.h); if o.b.u.want == k { o.b.u.want = "" } }
@@ -167,6 +176,71 @@ pub fn World.glance(mut o: World, now: f64) {
     o.painted = o.n > 0
     // What a large change needed is kept for the next one, but not when only small things move.
     if o.held() { if sum * 4 >= o.space() { o.big = now } else if now - o.big >= KEEP { o.ease() } }
+}
+
+/// A card of the greeting goes a step on. Nothing else is drawn meanwhile. False when it has arrived.
+fn World.dealt(mut o: World, now: f64) -> bool {
+    let .Some(d0) = std.mem.replace(mut o.b.deal, .None) else { return false }
+    let d = d0
+    if o.w * o.h == 0 { o.b.deal = .Some(d); return false }
+    if d.fresh {
+        let q = atrium.view.card_box(o.b.u)
+        let k = o.b.u.k
+        let (x, y) = ((q.0 * k + 0.5).to_i64(), (q.1 * k + 0.5).to_i64())
+        let all = vein.Box.new(0, 0, o.w.to_i64(), o.h.to_i64())
+        let at = vein.Box.new(x, y, ((q.0 + q.2) * k + 0.5).to_i64() - x, ((q.1 + q.3) * k + 0.5).to_i64() - y).cut(all)
+        // One is taken from what is on screen, the other from what will be: a card that is thrown from the
+        // first, one that comes back from the second.
+        let up = d.comes()
+        let part = if up { all } else { at }
+        let seen = if o.veil is .Some(_) && o.parts.len() > 0 { o.parts[0].piece(part, []) } else { o.again(part) }
+        o.veil = .None
+        o.b.turn = .None
+        // The next picture is drawn as if nothing moved, and its clock stands at the beginning.
+        let t = o.b.app.tour_t
+        o.b.app.tour_t = now
+        o.b.app.now = now
+        atrium.body.frame(mut o.b, o.w, o.h)
+        if o.b.u.again { atrium.body.frame(mut o.b, o.w, o.h) }
+        o.b.app.tour_t = t
+        o.b.u.l.compare()
+        o.b.u.l.dirty.clear()
+        let next = o.again(if up { at } else { all })
+        let (card, under) = if up { (next, seen) } else { (seen, next) }
+        card.trim(q.4 * k)
+        o.deck = .Some(Deck { card, under, at, was: vein.Box.new(0, 0, o.w.to_i64(), o.h.to_i64()), pose: atrium.body.Pose { x: 0.0, y: 0.0, a: 0.0, lift: 0.0 }, whole: true })
+        d.fresh = false
+    }
+    o.b.dirty = false
+    let (pose, over) = d.step(now)
+    let held = d.held()
+    o.b.deal = .Some(d)
+    if over { atrium.body.deal_end(mut o.b); return false }
+    let .Some(c0) = std.mem.replace(mut o.deck, .None) else { return false }
+    let c = c0
+    if !c.whole && c.pose == pose { o.deck = .Some(c); if !held { o.smooth = true; o.b.u.wake(1.0) }; return true }
+    let k = o.b.u.k
+    let (cx, cy) = (c.at.x.to_f32() + c.at.w.to_f32() / 2.0 + pose.x * k, c.at.y.to_f32() + c.at.h.to_f32() / 2.0 + pose.y * k)
+    let (soft, r) = (30.0 * k, atrium.view.card_box(o.b.u).4 * k)
+    let to = vein.reach(c.at.w.to_f32(), c.at.h.to_f32(), cx, cy, pose.a, soft * 1.5 + 3.0)
+    let all = vein.Box.new(0, 0, o.w.to_i64(), o.h.to_i64())
+    let area = if c.whole { all } else { c.was.join(to).cut(all) }
+    if o.parts.len() == 0 { o.parts.push(vein.Surface.new(0, 0)); o.room.push(0) }
+    let s = c.under.piece(area, std.mem.replace(mut o.parts[0].px, Vec.new<u32>()))
+    let n = s.px.len()
+    s.tilt(c.card, cx, cy, pose.a, r, pose.lift * 0.5, soft)
+    o.parts[0] = s
+    o.room[0] = std.num.max(o.room[0], n)
+    o.n = 1
+    o.painted = true
+    o.big = now
+    c.was = to.cut(all)
+    c.pose = pose
+    c.whole = false
+    o.deck = .Some(c)
+    o.smooth = true
+    o.b.u.wake(1.0)
+    true
 }
 
 /// The whole window as it was last drawn.
